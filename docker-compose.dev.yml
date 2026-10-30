@@ -1,0 +1,68 @@
+# Development override for the Tailscale Network Dashboard.
+#
+# Usage: ./docker-start-dev.sh   (or: docker compose -f docker-compose.dev.yml up)
+#
+# Unlike the production setup, this file does NOT bake code into an image:
+#  - the repo is bind-mounted into the container, so edits on the host
+#    take effect immediately (Vite HMR for the frontend, tsx --watch
+#    restart for the backend) with no `docker compose build` step;
+#  - node_modules lives in a named volume so container-native binaries
+#    are used instead of any host-installed ones;
+#  - browser-entered Tailscale credentials are persisted (0600) into the
+#    dev-app-data volume, so container restarts and code changes NEVER
+#    log you out — the whole point of this file. Production stays
+#    strictly in-memory (see PERSIST_BROWSER_CREDS below).
+#
+# This file is intentionally self-contained (it duplicates the small
+# service definition from docker-compose.yml) so the production path
+# keeps working byte-for-byte identically with plain `docker compose up`.
+
+services:
+  app:
+    # Stock Node image: no registry login needed for local dev, and the
+    # correct linux/amd64-or-arm64 variant is picked automatically.
+    image: node:24-alpine
+    working_dir: /app
+    # Install once into the named volume, then run the dev server with
+    # backend auto-restart on file changes.
+    command: >
+      sh -c "test -d node_modules/.bin || npm ci --no-audit --no-fund;
+             npm run dev:watch"
+    volumes:
+      # Live source: edit on the host, running code updates in place.
+      - .:/app
+      # Container-native dependencies (never the host's node_modules).
+      - node_modules:/app/node_modules
+      # Survives `docker compose down` and container recreations.
+      - dev-app-data:/app/.data
+    ports:
+      - "${HOST_PORT:-5000}:${PORT:-5000}"
+    environment:
+      - NODE_ENV=development
+      - PORT=${PORT:-5000}
+      - TAILSCALE_API_KEY=${TAILSCALE_API_KEY:-}
+      - TAILSCALE_TAILNET=${TAILSCALE_TAILNET:-}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      # Persist browser-entered Tailscale credentials to
+      # /app/.data/browser-tailscale.json (mode 0600) so backend restarts
+      # and recreated containers keep you logged in.
+      # NEVER set this on a shared/production host: there, credentials
+      # stay strictly in server memory.
+      - PERSIST_BROWSER_CREDS=1
+      # Set VITE_FILE_POLL=1 if hot-reload ever stops picking up host
+      # file changes (some Docker Desktop file-sharing setups need
+      # polling instead of filesystem events).
+      - VITE_FILE_POLL=${VITE_FILE_POLL:-}
+    restart: "no"
+    healthcheck:
+      # Plain node has no shell/wget/curl: probe with node itself.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:5000/api/network/stats').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  node_modules:
+  dev-app-data:
