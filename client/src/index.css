@@ -68,7 +68,9 @@
 
 @layer components {
   .network-node {
-    transition: transform 0.2s ease-in-out;
+    transition:
+      transform 0.2s ease-in-out,
+      opacity 0.22s ease-in-out;
     cursor: pointer;
     /* Scale about the node's own center. Without this, CSS transforms
        on SVG elements default to the viewBox origin, so :hover would
@@ -92,11 +94,19 @@
   }
 
   .network-connection {
-    transition: stroke-width 0.2s ease-in-out;
+    transition:
+      stroke-width 0.2s ease-in-out,
+      opacity 0.22s ease-in-out;
   }
 
-  .network-connection:hover {
+  /* The invisible fat hit stroke sits above the visible line, so :hover
+     on the line itself never matches — widen via the hovered group. */
+  g:hover > .network-connection {
     stroke-width: 3px;
+  }
+
+  .network-badge {
+    transition: opacity 0.22s ease-in-out;
   }
 
   .status-indicator {

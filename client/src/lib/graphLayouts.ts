@@ -1047,7 +1047,7 @@ export function computeCommunityLayout(
  * Outward offset of edge endpoints from node-body borders. Zero: lines
  * begin (and end) exactly touching the node bodies instead of floating
  * with a gap. Arrowhead tips overshoot the vertex by one marker unit
- * (refX 9 of a 10-wide viewport), so with zero gap the tip tucks just
+ * (refX 8 of a 9-wide viewport), so with zero gap the tip tucks just
  * inside the opaque body and the head reads as touching the border.
  */
 export const BORDER_GAP = 0;
@@ -1482,13 +1482,17 @@ export function nudgeBadgeCenter(
 // nodes (no separate caption text, so captions can never collide).
 // ---------------------------------------------------------------------------
 
-export const NODE_NAME_FONT_SIZE = 12;
-export const NODE_IP_FONT_SIZE = 10;
-export const NODE_NAME_LINE_H = 15;
-export const NODE_IP_LINE_H = 14;
-const NODE_PAD_X = 11;
-const NODE_PAD_TOP = 8;
-const NODE_PAD_BOTTOM = 8;
+export const NODE_NAME_FONT_SIZE = 11;
+export const NODE_IP_FONT_SIZE = 9;
+export const NODE_NAME_LINE_H = 14;
+export const NODE_IP_LINE_H = 13;
+const NODE_PAD_X = 10;
+const NODE_PAD_TOP = 7;
+const NODE_PAD_BOTTOM = 7;
+
+/** Lines longer than this many characters may stand alone; shorter
+ *  fragments are glued to a neighbor (see wrapNodeName). */
+const MIN_WRAP_LINE_LEN = 5;
 
 /**
  * Strip the redundant tailnet domain: Tailscale names are always
@@ -1504,28 +1508,51 @@ export function shortNodeName(name: string): string {
  * Wrap a short name into lines: break after each hyphen and before
  * each upper-case letter that follows a lower-case letter or digit
  * (camelCase boundary). Acronym runs (e.g. "VMHost") stay intact.
+ *
+ * Readability guard: a break is skipped whenever it would leave a
+ * line of five or fewer characters — stubby fragments (e.g. "east"
+ * in "talos-east", "max" in "iphone-12-pro-max") stay glued to a
+ * neighbor instead of dangling on their own line.
  */
 export function wrapNodeName(name: string): string[] {
   const short = shortNodeName(name);
-  const lines: string[] = [];
-  let cur = "";
+  // 1) Split into atomic fragments at every break opportunity.
+  const frags: string[] = [];
+  let frag = "";
   for (let i = 0; i < short.length; i++) {
     const ch = short[i];
-    cur += ch;
+    frag += ch;
     const next = short[i + 1];
     if (ch === "-") {
-      lines.push(cur);
-      cur = "";
+      frags.push(frag);
+      frag = "";
     } else if (
       next !== undefined &&
       /[a-z0-9]/.test(ch) &&
       /[A-Z]/.test(next)
     ) {
-      lines.push(cur);
-      cur = "";
+      frags.push(frag);
+      frag = "";
     }
   }
-  if (cur) lines.push(cur);
+  if (frag) frags.push(frag);
+  if (frags.length === 0) return [short];
+  // 2) Rejoin: only break once the accumulating line exceeds
+  // MIN_WRAP_LINE_LEN, so no emitted line is stubby short.
+  const lines: string[] = [];
+  let line = "";
+  for (let i = 0; i < frags.length; i++) {
+    line += frags[i];
+    if (line.length > MIN_WRAP_LINE_LEN && i < frags.length - 1) {
+      lines.push(line);
+      line = "";
+    }
+  }
+  if (line) lines.push(line);
+  // 3) A trailing stub (the tail fragment was short) merges backwards.
+  if (lines.length > 1 && lines[lines.length - 1].length <= MIN_WRAP_LINE_LEN) {
+    lines[lines.length - 2] += lines.pop()!;
+  }
   return lines.length > 0 ? lines : [short];
 }
 
@@ -1862,12 +1889,12 @@ export function spreadEdgeEnds(
 
 /**
  * Line length (in SVG units) one full arrowhead reaches back from its
- * vertex: the marker viewport is 10 wide with refX 9, and markerUnits
- * default to strokeWidth, so a head occupies 9 × strokeWidth of line.
+ * vertex: the marker viewport is 9 wide with refX 8, and markerUnits
+ * default to strokeWidth, so a head occupies 8 × strokeWidth of line.
  */
-export const FULL_MARKER_REACH = 9;
-/** Same for the 0.6× small variant (6-wide viewport, refX 5.4). */
-export const SMALL_MARKER_REACH = 5.4;
+export const FULL_MARKER_REACH = 8;
+/** Same for the 0.6× small variant (5.4-wide viewport, refX 4.8). */
+export const SMALL_MARKER_REACH = 4.8;
 /** Minimum bare line kept visible between arrowheads / behind a tail. */
 export const MARKER_END_PAD = 3;
 
@@ -1931,8 +1958,8 @@ export type HeadTriangle = [
 
 /**
  * Full-size marker head triangle for a line end. The tip sits 1 marker
- * unit past the vertex along the line; the base sits 9 units back with
- * ±3.5 units half-height (`flip` selects the start head, which points
+ * unit past the vertex along the line; the base sits 8 units back with
+ * ±3 units half-height (`flip` selects the start head, which points
  * back along the line). Marker units scale with strokeWidth.
  */
 export function markerHeadTriangle(
@@ -1946,7 +1973,7 @@ export function markerHeadTriangle(
 ): HeadTriangle {
   const reach = small ? SMALL_MARKER_REACH : FULL_MARKER_REACH;
   const over = small ? 0.6 : 1;
-  const half = small ? 2.1 : 3.5;
+  const half = small ? 1.8 : 3;
   const sx = flip ? -ux : ux;
   const sy = flip ? -uy : uy;
   const tip: [number, number] = [
