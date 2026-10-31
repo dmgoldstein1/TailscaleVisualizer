@@ -15,6 +15,10 @@ services:
       - TAILSCALE_OAUTH_FILE=${TAILSCALE_OAUTH_FILE:-}
       - DATABASE_URL=${DATABASE_URL:-}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      # Optional policy-engine sidecar (see the `policy` profile below).
+      - POLICY_ENGINE_URL=${POLICY_ENGINE_URL:-}
+      # Policy writes stay off unless explicitly enabled.
+      - ALLOW_POLICY_WRITE=${ALLOW_POLICY_WRITE:-false}
     restart: unless-stopped
     healthcheck:
       # DHI runtime has no shell/wget — exec-form node probe (matches Dockerfile)
@@ -23,6 +27,30 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+
+  # Optional: Python policy engine sidecar. Enables the 59-rule analyzer in
+  # the web image, which has no Python runtime. Start with:
+  #
+  #   POLICY_ENGINE_URL=http://policy-engine:8787 docker compose --profile policy up --build
+  #
+  # The build context is the sibling analyzer checkout, so the image contains
+  # only the engine (no node_modules, no web app). Without the profile, the app
+  # runs in local-spawn mode when Python is installed, and degrades to
+  # "analysis unavailable" otherwise.
+  policy-engine:
+    profiles: ["policy"]
+    build:
+      context: ../tailscale_access_controls
+      dockerfile: policy-engine.Dockerfile
+    expose:
+      - "8787"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
 
   # Optional: PostgreSQL database
   # Uncomment if you want to use a persistent database instead of in-memory storage

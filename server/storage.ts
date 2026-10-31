@@ -8,9 +8,20 @@ import type {
   NetworkStats,
   NetworkTopology,
 } from "@shared/schema";
+import type {
+  PolicyAnalysis,
+  PolicyAnalysisResult,
+  PolicySource,
+  PolicyState,
+} from "@shared/policy";
 import { getTailscaleClient, isTailscaleConfigured } from "./tailscale";
 import type { TailscaleDevice } from "./tailscale";
-import { expandAclToLinks } from "./acl";
+import { expandAclToLinks, type AclPolicyFile } from "./acl";
+import {
+  analyzePolicy,
+  getPolicyEngineStatus,
+  hashPolicy,
+} from "./policy-engine";
 
 export interface IStorage {
   // Device operations
@@ -40,6 +51,17 @@ export interface IStorage {
   // ACL-permitted links (directed device pairs from the tailnet policy)
   getAclState(): Promise<AclState>;
   refreshAclFromTailscale(): Promise<void>;
+
+  // Policy analysis (findings, reachability, comments, quarantine)
+  getPolicyState(): Promise<PolicyState>;
+  analyzePolicyText(
+    text: string,
+    fresh?: boolean,
+  ): Promise<{
+    analysis: PolicyAnalysisResult;
+    matchesLive: boolean;
+    hash: string;
+  }>;
 }
 
 export class MemStorage implements IStorage {
@@ -51,6 +73,19 @@ export class MemStorage implements IStorage {
   private aclLinks: AclLink[] = [];
   private aclWarnings: string[] = [];
   private aclUpdatedAt: Date | null = null;
+
+  // The live policy is kept as raw HuJSON, not normalized JSON: comments are
+  // part of what the analyzer reviews, and they must survive a write-back.
+  private policyText: string | null = null;
+  private policyEtag: string | null = null;
+  private policyHash: string | null = null;
+  private policySource: PolicySource = "none";
+  private policyAnalysis: PolicyAnalysis | null = null;
+  private policyError: string | null = null;
+  private policyWarnings: string[] = [];
+  private policyUpdatedAt: Date | null = null;
+  private policyRetry: NodeJS.Timeout | null = null;
+  private policyRetryAttempts = 0;
   // True while the store holds generated sample data. Flips to false as
   // soon as real data arrives (API sync or manual import) and back to true
   // only if sample data is (re)loaded. Guards demo-only behaviors like
@@ -195,9 +230,12 @@ export class MemStorage implements IStorage {
   }
 
   /**
-   * Best-effort tailnet ACL fetch + expansion into permitted device
-   * pairs. Never throws: failures are recorded in `aclWarnings` and any
-   * previously computed links are kept.
+   * Best-effort tailnet policy fetch: raw HuJSON for the analyzer, parsed
+   * value for ACL edge expansion, plus findings/reachability for the UI.
+   *
+   * Never throws: failures are recorded in the warning arrays and any
+   * previously computed links are kept. If raw HuJSON or the analyzer is
+   * unavailable, the JSON policy endpoint still supplies edges.
    */
   async refreshAclFromTailscale(
     tailscaleDevices?: TailscaleDevice[]
@@ -210,16 +248,96 @@ export class MemStorage implements IStorage {
           "Tailscale API is not configured: no permitted-link data.",
         ];
         this.aclUpdatedAt = null;
+        this.resetPolicyState(
+          "none",
+          "Tailscale API is not configured: no policy to analyze.",
+        );
         return;
       }
-      const [devices, policy] = await Promise.all([
-        tailscaleDevices ?? client.getDevices(),
-        client.getAclPolicy(),
-      ]);
-      const { links, warnings } = expandAclToLinks(policy, devices);
-      this.aclLinks = links;
-      this.aclWarnings = warnings;
-      this.aclUpdatedAt = new Date();
+
+      const devices = tailscaleDevices ?? (await client.getDevices());
+      const inventory = {
+        devices: devices.map((device) => ({
+          name: device.name,
+          tags: device.tags ?? [],
+        })),
+      };
+
+      let policy: AclPolicyFile | null = null;
+      let rawFetched = false;
+
+      try {
+        const raw = await client.getAclPolicyRaw();
+        rawFetched = true;
+        this.policyText = raw.text;
+        this.policyEtag = raw.etag;
+        this.policyHash = hashPolicy(raw.text);
+        this.policySource = "tailscale";
+        this.policyUpdatedAt = new Date();
+        this.policyWarnings = [];
+
+        const analysis = await analyzePolicy(raw.text, { inventory });
+        if (analysis.ok && analysis.report && analysis.policy) {
+          this.policyAnalysis = {
+            report: analysis.report,
+            policy: analysis.policy,
+            comments: analysis.comments ?? [],
+            quarantine: analysis.quarantine ?? {
+              applicable: false,
+              ok: true,
+              errors: [],
+              messages: [],
+              inventory_checked: false,
+            },
+          };
+          this.policyError = null;
+          policy = analysis.policy as unknown as AclPolicyFile;
+          this.clearPolicyRetry();
+          if (analysis.report.truncated_input) {
+            this.policyWarnings.push(
+              "Policy input was recovered from a console paste or truncation; the analysis may be incomplete.",
+            );
+          }
+          if (analysis.report.extraction_notes.length > 0) {
+            this.policyWarnings.push(...analysis.report.extraction_notes);
+          }
+        } else {
+          this.policyAnalysis = null;
+          this.policyError =
+            analysis.error ?? "Policy analysis did not return a report.";
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.policyError = `Could not analyze tailnet policy: ${msg}`;
+        // The sidecar may still be starting (Compose brings services up in
+        // parallel). Retry once the transport is likely ready; parse errors
+        // take the `ok:false` path above and are not retried.
+        this.schedulePolicyRetry();
+      }
+
+      // Fallback: when raw HuJSON or the analyzer failed, the parsed JSON
+      // endpoint still lets the topology render permitted edges.
+      if (!policy) {
+        try {
+          policy = await client.getAclPolicy();
+          if (!rawFetched) {
+            this.policySource = "tailscale";
+            this.policyUpdatedAt = new Date();
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          this.policyWarnings.push(
+            `Could not load the parsed ACL policy for edge expansion: ${msg}`,
+          );
+        }
+      }
+
+      if (policy) {
+        const { links, warnings } = expandAclToLinks(policy, devices);
+        this.aclLinks = links;
+        this.aclWarnings = warnings;
+        this.aclUpdatedAt = new Date();
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       this.aclWarnings = [`Could not load tailnet ACL policy: ${msg}`];
@@ -234,6 +352,83 @@ export class MemStorage implements IStorage {
     };
   }
 
+  async getPolicyState(): Promise<PolicyState> {
+    const engine = getPolicyEngineStatus();
+    return {
+      available: this.policyText !== null,
+      source: this.policySource,
+      updatedAt: this.policyUpdatedAt
+        ? this.policyUpdatedAt.toISOString()
+        : null,
+      etag: this.policyEtag,
+      hash: this.policyHash,
+      policyText: this.policyText,
+      analysis: this.policyAnalysis,
+      error: this.policyError,
+      warnings: [...this.policyWarnings],
+      engine,
+      writable: process.env.ALLOW_POLICY_WRITE === "true",
+    };
+  }
+
+  async analyzePolicyText(
+    text: string,
+    fresh = false,
+  ): Promise<{
+    analysis: PolicyAnalysisResult;
+    matchesLive: boolean;
+    hash: string;
+  }> {
+    const devices = await this.getDevices();
+    const inventory = {
+      devices: devices.map((device) => ({
+        name: device.name,
+        tags: device.tags,
+      })),
+    };
+    const analysis = await analyzePolicy(text, { inventory, fresh });
+    const hash = hashPolicy(text);
+    return {
+      analysis,
+      matchesLive: this.policyHash !== null && this.policyHash === hash,
+      hash,
+    };
+  }
+
+  private resetPolicyState(source: PolicySource, warning: string): void {
+    this.clearPolicyRetry();
+    this.policyText = null;
+    this.policyEtag = null;
+    this.policyHash = null;
+    this.policySource = source;
+    this.policyAnalysis = null;
+    this.policyError = null;
+    this.policyWarnings = warning ? [warning] : [];
+    this.policyUpdatedAt = null;
+  }
+
+  private schedulePolicyRetry(): void {
+    if (this.policyRetry) return;
+    // A sidecar that is still starting is the common case. Two retries cover
+    // it without hammering the API (each retry refetches the device list)
+    // when the engine is genuinely down or misconfigured.
+    if (this.policyRetryAttempts >= 2) return;
+    this.policyRetryAttempts += 1;
+    this.policyRetry = setTimeout(() => {
+      this.policyRetry = null;
+      void this.refreshAclFromTailscale();
+    }, 5_000);
+    // Never keep the process alive for a retry (tests, CLI tools).
+    this.policyRetry.unref?.();
+  }
+
+  private clearPolicyRetry(): void {
+    this.policyRetryAttempts = 0;
+    if (!this.policyRetry) return;
+    clearTimeout(this.policyRetry);
+    this.policyRetry = null;
+  }
+
   private async loadSampleData(): Promise<void> {
     // Generated demo content — demo-only behaviors stay enabled.
     this.demoMode = true;
@@ -242,6 +437,10 @@ export class MemStorage implements IStorage {
       "No tailnet ACL policy loaded: connect with a Tailscale API key to see permitted links.",
     ];
     this.aclUpdatedAt = null;
+    this.resetPolicyState(
+      "demo",
+      "No tailnet policy loaded. Paste a policy in the Policy panel to analyze it locally.",
+    );
     // Create coordinator device
     const coordinator = await this.createDevice({
       name: "coordinator",
@@ -522,6 +721,10 @@ export class MemStorage implements IStorage {
         "Manual device lists carry no tailnet ACL policy: no permitted links.",
       ];
       this.aclUpdatedAt = null;
+      this.resetPolicyState(
+        "manual",
+        "Manual device imports carry no tailnet policy. Paste one in the Policy panel to analyze it locally.",
+      );
       
       this.devices.clear();
       this.connections.clear();

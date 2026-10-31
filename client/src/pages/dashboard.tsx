@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { Search, Bell, Sun, Moon, Network, RefreshCw, Settings, ChartColumn, ChevronRight, ChevronLeft, PanelLeftOpen } from "lucide-react";
+import { Search, Bell, Sun, Moon, Network, RefreshCw, Settings, ChartColumn, ChevronRight, ChevronLeft, PanelLeftOpen, ShieldCheck } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
@@ -19,6 +19,7 @@ import { Sidebar } from "@/components/Sidebar";
 import { DeviceModal } from "@/components/DeviceModal";
 import { DeviceChart } from "@/components/DeviceChart";
 import { TailscaleSettingsDialog } from "@/components/TailscaleSettingsDialog";
+import { PolicyPanel } from "@/components/PolicyPanel";
 import type { TailscaleConfigStatus } from "@/components/TailscaleSettingsDialog";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { useTheme } from "@/components/ThemeProvider";
@@ -33,6 +34,7 @@ import type {
   Device,
   NetworkTopology as NetworkTopologyType,
   AclState,
+  PolicyState,
 } from "@shared/schema";
 
 interface Notification {
@@ -49,6 +51,7 @@ export default function Dashboard() {
   const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [policyOpen, setPolicyOpen] = useState(false);
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const { toast } = useToast();
@@ -113,6 +116,12 @@ export default function Dashboard() {
     queryKey: ["/api/network/acl"],
   });
 
+  // Tailnet policy analysis: findings, reachability, comments, quarantine.
+  const { data: policyState } = useQuery<PolicyState>({
+    queryKey: ["/api/policy"],
+  });
+  const policyErrorCount = policyState?.analysis?.report?.counts?.error ?? 0;
+
   const refreshMutation = useMutation({
     mutationFn: () => apiRequest("POST", "/api/network/refresh"),
     onSuccess: () => {
@@ -176,7 +185,18 @@ export default function Dashboard() {
         // Membership changes can alter which ACL edges apply.
         if (message.type === "initial_topology") {
           void queryClient.invalidateQueries({ queryKey: ["/api/network/acl"] });
+          void queryClient.invalidateQueries({ queryKey: ["/api/policy"] });
         }
+      }
+
+      if (message.type === "policy_updated") {
+        void queryClient.invalidateQueries({ queryKey: ["/api/policy"] });
+        void queryClient.invalidateQueries({ queryKey: ["/api/network/acl"] });
+        pushNotification({
+          title: "Policy updated",
+          description: "Tailnet policy refreshed and re-analyzed",
+          variant: "info",
+        });
       }
 
       const entry = activityFromUpdate(message);
@@ -245,6 +265,24 @@ export default function Dashboard() {
                 className="pl-9 w-64"
               />
             </div>
+
+            <Button
+              variant="outline"
+              size="icon"
+              className="relative"
+              onClick={() => setPolicyOpen(true)}
+              title="Tailnet policy analysis"
+            >
+              <ShieldCheck className="h-4 w-4" />
+              {policyErrorCount > 0 && (
+                <Badge
+                  variant="destructive"
+                  className="absolute -top-2 -right-2 h-5 min-w-5 rounded-full px-1 flex items-center justify-center text-xs"
+                >
+                  {policyErrorCount}
+                </Badge>
+              )}
+            </Button>
 
             <Button
               variant="outline"
@@ -508,6 +546,13 @@ export default function Dashboard() {
       <TailscaleSettingsDialog
         isOpen={settingsOpen}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* Tailnet policy analysis */}
+      <PolicyPanel
+        isOpen={policyOpen}
+        onClose={() => setPolicyOpen(false)}
+        state={policyState}
       />
     </div>
   );

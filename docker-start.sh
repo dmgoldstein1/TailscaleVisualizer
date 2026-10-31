@@ -62,12 +62,21 @@ if [ ! -f .env ]; then
     echo ""
 fi
 
-# Build and start the container
+# Build and start the container. When the sibling policy analyzer checkout is
+# present, enable its sidecar profile automatically so the dashboard gets the
+# full policy analysis. Set POLICY_ENGINE_URL yourself to use an external one.
+COMPOSE_PROFILE_ARGS=()
+if [ -z "${POLICY_ENGINE_URL:-}" ] && [ -f ../tailscale_access_controls/tailscale-policy/scripts/policy_service.py ]; then
+    export POLICY_ENGINE_URL="http://policy-engine:8787"
+    COMPOSE_PROFILE_ARGS=(--profile policy)
+    echo "🧠 Policy engine enabled (${POLICY_ENGINE_URL})"
+fi
+
 echo "🏗️  Building Docker image..."
-docker compose build
+docker compose "${COMPOSE_PROFILE_ARGS[@]}" build
 
 echo "🚀 Starting container..."
-docker compose up -d
+docker compose "${COMPOSE_PROFILE_ARGS[@]}" up -d
 
 if [ $? -eq 0 ]; then
     echo ""

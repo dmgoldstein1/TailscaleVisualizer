@@ -20,6 +20,7 @@ import {
   type TailscaleAuth,
 } from "./tailscale";
 import { importFromTailscaleExport } from "./tailscale-manual";
+import { formatPolicy } from "./policy-engine";
 import {
   clearBrowserTailscaleConfig,
   setBrowserTailscaleConfig,
@@ -50,6 +51,24 @@ const tailscaleCredentialsSchema = z.union([
 // Only allow updating mutable device fields via PATCH.
 // insertDeviceSchema omits id/lastSeen/x/y already; .partial() makes all optional.
 const updateDeviceSchema = insertDeviceSchema.partial();
+
+// Policy bodies are bounded by the 100kb JSON parser limit. The analyzer
+// rejects anything that is not a policy object; these only reject malformed
+// requests before spawning the engine.
+const policyTextSchema = z.object({
+  text: z.string().min(1).max(100_000),
+});
+
+const policyCheckSchema = z.object({
+  text: z.string().min(1).max(100_000).optional(),
+  fresh: z.boolean().optional(),
+});
+
+const policyApplySchema = z.object({
+  text: z.string().min(1).max(100_000),
+  etag: z.string().max(500).nullable().optional(),
+  confirm: z.boolean(),
+});
 
 function parseId(req: Request, res: Response): number | null {
   const parsed = idParamSchema.safeParse(req.params);
@@ -155,6 +174,139 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Failed to fetch ACL links:", error);
       res.status(500).json({ error: "Failed to fetch ACL links" });
+    }
+  });
+
+  // Live policy state: raw HuJSON, analysis, comments, quarantine, engine.
+  app.get("/api/policy", async (_req, res) => {
+    try {
+      res.json(await storage.getPolicyState());
+    } catch (error) {
+      console.error("Failed to fetch policy state:", error);
+      res.status(500).json({ error: "Failed to fetch policy state" });
+    }
+  });
+
+  // Analyze the live policy or a draft (body.text). Pure local analysis;
+  // never writes to Tailscale. `fresh` bypasses the in-process cache.
+  app.post("/api/policy/check", async (req, res) => {
+    try {
+      const parsed = policyCheckSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: "Invalid policy check request",
+          details: parsed.error.issues,
+        });
+        return;
+      }
+
+      let text = parsed.data.text;
+      if (text === undefined) {
+        const state = await storage.getPolicyState();
+        if (!state.policyText) {
+          res.status(404).json({
+            error: "No policy loaded",
+            detail:
+              "Connect to Tailscale or pass { text } with a HuJSON policy to analyze.",
+          });
+          return;
+        }
+        text = state.policyText;
+      }
+
+      const result = await storage.analyzePolicyText(text, parsed.data.fresh);
+      res.json(result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error("Failed to analyze policy:", message);
+      res.status(500).json({ error: "Failed to analyze policy", detail: message });
+    }
+  });
+
+  // Reformat HuJSON in place (returned as text), preserving comments via
+  // the upstream hujsonfmt. Refuses rather than dropping comments.
+  app.post("/api/policy/format", async (req, res) => {
+    try {
+      const parsed = policyTextSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: "Invalid policy format request" });
+        return;
+      }
+      const result = await formatPolicy(parsed.data.text);
+      if (!result.ok) {
+        res.status(422).json({ error: result.error ?? "Format failed" });
+        return;
+      }
+      res.json({ text: result.text });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      res.status(500).json({ error: "Failed to format policy", detail: message });
+    }
+  });
+
+  // Validate + run policy tests against Tailscale without changing the
+  // live policy. Requires a credential with policy_file read access.
+  app.post("/api/policy/validate", async (req, res) => {
+    try {
+      const parsed = policyTextSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({ error: "Invalid policy validate request" });
+        return;
+      }
+      const client = getTailscaleClient();
+      if (!client) {
+        res.status(400).json({ error: "Tailscale API is not configured" });
+        return;
+      }
+      res.json(await client.validateAclPolicy(parsed.data.text));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      res.status(502).json({ ok: false, message });
+    }
+  });
+
+  // Apply a policy. Deliberately gated: requires ALLOW_POLICY_WRITE=true
+  // and an explicit `confirm: true`, and sends If-Match when an ETag is
+  // supplied so a concurrent edit becomes a 412 instead of a silent overwrite.
+  app.post("/api/policy/apply", async (req, res) => {
+    try {
+      if (process.env.ALLOW_POLICY_WRITE !== "true") {
+        res.status(403).json({
+          error: "Policy writes are disabled",
+          detail:
+            "Start the server with ALLOW_POLICY_WRITE=true to enable applying policies.",
+        });
+        return;
+      }
+      const parsed = policyApplySchema.safeParse(req.body ?? {});
+      if (!parsed.success || parsed.data.confirm !== true) {
+        res.status(400).json({
+          error: "Invalid apply request",
+          detail: "Body must include the policy text and confirm: true.",
+        });
+        return;
+      }
+      const client = getTailscaleClient();
+      if (!client) {
+        res.status(400).json({ error: "Tailscale API is not configured" });
+        return;
+      }
+
+      await client.setAclPolicyHuJson(parsed.data.text, parsed.data.etag);
+      await storage.refreshAclFromTailscale();
+
+      const state = await storage.getPolicyState();
+      broadcastUpdate({ type: "policy_updated", data: state });
+      await storage.getNetworkTopology().then((topology) => {
+        broadcastUpdate({ type: "initial_topology", data: topology });
+      });
+
+      res.json({ ok: true, message: "Policy applied and re-analyzed." });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const status =
+        error instanceof TailscaleApiError && error.status === 412 ? 412 : 502;
+      res.status(status).json({ ok: false, message });
     }
   });
 
@@ -541,6 +693,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const stats = await storage.getNetworkStats();
       const devices = await storage.getDevices();
+      const policy = await storage.getPolicyState();
+      const policyCounts = policy.analysis?.report.counts;
+      const quarantine = policy.analysis?.quarantine;
+      const quarantineViolations =
+        quarantine?.applicable === true ? quarantine.errors.length : 0;
 
       // Generate Prometheus metrics format (label values escaped)
       const metrics = [
@@ -572,6 +729,24 @@ export async function registerRoutes(app: Express): Promise<Server> {
           (device) =>
             `tailscale_device_info{name="${escapePromLabel(device.name)}",hostname="${escapePromLabel(device.hostname)}",type="${escapePromLabel(device.deviceType)}",os="${escapePromLabel(device.os)}",status="${escapePromLabel(device.status)}"} 1`,
         ),
+        ``,
+        `# HELP tailscale_policy_loaded Whether a tailnet policy is available for analysis`,
+        `# TYPE tailscale_policy_loaded gauge`,
+        `tailscale_policy_loaded ${policy.available ? 1 : 0}`,
+        ``,
+        `# HELP tailscale_policy_engine_available Whether the local policy analyzer is reachable`,
+        `# TYPE tailscale_policy_engine_available gauge`,
+        `tailscale_policy_engine_available ${policy.engine.mode === "unavailable" ? 0 : 1}`,
+        ``,
+        `# HELP tailscale_policy_findings Policy findings by severity`,
+        `# TYPE tailscale_policy_findings gauge`,
+        `tailscale_policy_findings{severity="error"} ${policyCounts?.error ?? 0}`,
+        `tailscale_policy_findings{severity="warn"} ${policyCounts?.warn ?? 0}`,
+        `tailscale_policy_findings{severity="info"} ${policyCounts?.info ?? 0}`,
+        ``,
+        `# HELP tailscale_policy_quarantine_violations Quarantine guard errors; 0 when the guard does not apply`,
+        `# TYPE tailscale_policy_quarantine_violations gauge`,
+        `tailscale_policy_quarantine_violations ${quarantineViolations}`,
       ];
 
       res.set("Content-Type", "text/plain");

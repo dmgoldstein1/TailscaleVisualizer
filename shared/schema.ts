@@ -8,6 +8,9 @@ import {
 } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
+import type { PolicyState } from "./policy";
+
+export * from "./policy";
 
 export const devices = pgTable("devices", {
   id: serial("id").primaryKey(),
@@ -96,6 +99,7 @@ export interface DeviceUpdate {
     | "device_connected"
     | "device_disconnected"
     | "stats_updated"
-    | "initial_topology";
-  data: Device | NetworkStats | NetworkTopology;
+    | "initial_topology"
+    | "policy_updated";
+  data: Device | NetworkStats | NetworkTopology | PolicyState;
 }

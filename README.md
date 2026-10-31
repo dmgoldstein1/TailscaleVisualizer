@@ -120,9 +120,77 @@ Browser-entered credentials live in server memory only — a container restart c
 
 - **Network Topology** tab — interactive map of devices and connections. Zoom in/out, reset view, click a node for details.
 - **Device Chart** tab — status donut and per-type bars (live, follows search), plus a compact device list; click a row for details.
-- **Header** — live connection dot (green = WebSocket connected), tailnet name (coordinator hostname, device domain, or configured tailnet — never the demo fallback with real data), device search (name/hostname/IP), refresh button (re-pulls from the Tailscale API), **settings (gear) button for entering Tailscale API key or OAuth client credentials in the browser**, dark/light toggle, notifications bell (static count).
+- **Header** — live connection dot (green = WebSocket connected), tailnet name (coordinator hostname, device domain, or configured tailnet — never the demo fallback with real data), device search (name/hostname/IP), **policy shield button (opens the analyzer)**, refresh button (re-pulls from the Tailscale API), **settings (gear) button for entering Tailscale API key or OAuth client credentials in the browser**, dark/light toggle, notifications bell (static count).
 - **Sidebar** — online/offline/unstable counts, status filters, device-type counts, live recent-activity feed (seeded from current devices, appended on every WebSocket device update).
 - **Device modal** — click any device: status, IP, last seen, OS, hostname, tags. SSH/Ping buttons are stubs (they only log; no connection is opened).
+- **Policy panel** (shield icon) — analyzes the live HuJSON policy with the sibling `tailscale_access_controls` engine: findings by severity, tag reachability, every comment with line numbers, the quarantine guard checked against the live device inventory, and a comment-preserving editor with local analyze / Tailscale validate / optional apply.
+
+## Policy analysis
+
+The visualizer embeds the Python policy analyzer from
+`tailscale_access_controls/tailscale-policy` instead of reimplementing its
+grammar and 59 rules in TypeScript. The analyzer is the single source of truth;
+`server/policy-engine.ts` adapts it to the web server.
+
+- **Live policy is fetched as raw HuJSON** (`Accept: application/hujson`), not
+  normalized JSON, so comments survive and findings point at real line numbers.
+  The same parsed value expands ACL/grants into topology edges.
+- **Local mode (default)** — the server spawns
+  `python3 scripts/bridge.py` and speaks JSON over stdio. It looks for the
+  analyzer at `TAILSCALE_POLICY_ROOT`, `./policy-engine`, or the sibling
+  `../tailscale_access_controls/tailscale-policy`. Override the interpreter with
+  `TAILSCALE_POLICY_PYTHON`.
+- **HTTP sidecar mode** — set `POLICY_ENGINE_URL` (e.g.
+  `http://policy-engine:8787`) and run the stdlib service
+  (`scripts/policy_service.py`). This is how the Python-free DHI web image gets
+  analysis:
+
+  ```bash
+  POLICY_ENGINE_URL=http://policy-engine:8787 \
+    docker compose --profile policy up --build
+  ```
+
+  `./docker-start.sh` enables this profile automatically when the sibling
+  analyzer checkout is present, and the dev Compose file always starts the
+  sidecar.
+
+  The sidecar build uses the sibling analyzer checkout as its context
+  (`../tailscale_access_controls`), so the web image stays Python-free and the
+  engine image contains no Node. Formatting stays local-only because it needs
+  `hujsonfmt`.
+- **Quarantine** — the guard runs with the live device inventory on every policy
+  refresh, so tag-exclusivity violations appear in the panel and in metrics.
+- **Writes are off by default.** Validation and local analysis are read-only.
+  Applying requires `ALLOW_POLICY_WRITE=true`, an explicit confirmation, and
+  sends `If-Match` with the fetched ETag so a concurrent edit returns `412`
+  instead of overwriting it.
+
+If Python (or the sidecar) is unavailable, the dashboard still renders the
+policy and ACL edges; the panel reports that analysis is unavailable rather
+than silently pretending the policy is clean.
+
+The policy file contains user, group, tag, and host identifiers. Treat the
+dashboard as an admin surface: it is not a public status page, and the policy
+endpoints return the raw file to any client that can reach the server. Keep the
+policy-engine sidecar on the internal Compose network too: it has no
+authentication and accepts policy text from any caller that can reach it.
+
+### Policy API
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/policy` | Raw policy, analysis, comments, quarantine, engine status, ETag, write flag |
+| `POST` | `/api/policy/check` | Analyze the live policy or a draft (`{text}`); never writes |
+| `POST` | `/api/policy/format` | Reformat HuJSON via `hujsonfmt`, preserving comments |
+| `POST` | `/api/policy/validate` | Validate + run policy tests through Tailscale (no change) |
+| `POST` | `/api/policy/apply` | Replace the live policy (requires `ALLOW_POLICY_WRITE=true` and `confirm:true`) |
+
+```bash
+curl http://localhost:5000/api/policy | python3 -m json.tool | head -40
+curl -X POST http://localhost:5000/api/policy/check \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"{\"tagOwners\":{\"tag:a\":[\"autogroup:admin\"]},\"grants\":[{\"src\":[\"tag:a\"],\"dst\":[\"tag:a\"],\"ip\":[\"*\"]}]}"}'
+```
 
 ## API reference
 
@@ -169,6 +237,7 @@ Connect to `ws://localhost:5000/ws` (or `wss://` behind TLS). The server sends `
 
 - `initial_topology` on connect (full `{ devices, connections, stats }`)
 - `device_status`, `device_connected`, `device_disconnected`, `stats_updated`
+- `policy_updated` after a policy refresh or apply (full policy state)
 
 ### Prometheus + Grafana
 
@@ -177,6 +246,9 @@ Scrape `http://<host>:5000/metrics`. Series exported:
 - `tailscale_total_devices`, `tailscale_online_devices`, `tailscale_offline_devices`, `tailscale_unstable_devices`
 - `tailscale_devices_by_status{status="connected|disconnected|unstable"}`
 - `tailscale_device_info{name,hostname,type,os,status}` (value `1` per device; label values are Prometheus-escaped)
+- `tailscale_policy_loaded`, `tailscale_policy_engine_available`
+- `tailscale_policy_findings{severity="error|warn|info"}`
+- `tailscale_policy_quarantine_violations`
 
 Minimal `prometheus.yml` job:
 

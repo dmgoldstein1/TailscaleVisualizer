@@ -47,6 +47,10 @@ services:
       - TAILSCALE_OAUTH_FILE=${TAILSCALE_OAUTH_FILE:-}
       - DATABASE_URL=${DATABASE_URL:-}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      # Policy analyzer sidecar (defined below). The dev app image is Node
+      # only, so analysis runs in the Python container over HTTP.
+      - POLICY_ENGINE_URL=${POLICY_ENGINE_URL:-http://policy-engine:8787}
+      - ALLOW_POLICY_WRITE=${ALLOW_POLICY_WRITE:-false}
       # Persist browser-entered Tailscale credentials to
       # /app/.data/browser-tailscale.json (mode 0600) so backend restarts
       # and recreated containers keep you logged in.
@@ -65,6 +69,25 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
+
+  # Python policy engine (sibling checkout, read-only). Stdlib-only, so a
+  # stock Python image is enough; no build step and no hujsonfmt (formatting
+  # is a local-mode feature).
+  policy-engine:
+    image: python:3.13-alpine
+    working_dir: /policy-engine
+    command: ["python3", "scripts/policy_service.py", "--host", "0.0.0.0", "--port", "8787"]
+    volumes:
+      - ../tailscale_access_controls/tailscale-policy:/policy-engine:ro
+    expose:
+      - "8787"
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
 
 volumes:
   node_modules:

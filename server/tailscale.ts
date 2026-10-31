@@ -169,11 +169,11 @@ export class TailscaleClient {
     return `Bearer ${await this.tokenSource!.getAccessToken()}`;
   }
 
-  private async makeRequest<T>(
+  private async request(
     endpoint: string,
     options: RequestInit = {},
     retriedAuth = false,
-  ): Promise<T> {
+  ): Promise<globalThis.Response> {
     const url = `${this.baseUrl}${endpoint}`;
 
     // Timeout guard — Tailscale API should respond quickly; don't hang event loop
@@ -208,7 +208,7 @@ export class TailscaleClient {
       !retriedAuth
     ) {
       this.tokenSource!.invalidate();
-      return this.makeRequest<T>(endpoint, options, true);
+      return this.request(endpoint, options, true);
     }
 
     if (!response.ok) {
@@ -231,7 +231,16 @@ export class TailscaleClient {
 
     // NOTE: responses are intentionally never cached — every poll reads
     // live presence straight from the API.
-    return response.json();
+    return response;
+  }
+
+  private async makeRequest<T>(
+    endpoint: string,
+    options: RequestInit = {},
+    retriedAuth = false,
+  ): Promise<T> {
+    const response = await this.request(endpoint, options, retriedAuth);
+    return (await response.json()) as T;
   }
 
   async getDevices(): Promise<TailscaleDevice[]> {
@@ -275,7 +284,84 @@ export class TailscaleClient {
       `/tailnet/${encodeURIComponent(this.tailnet)}/acl`,
       { headers: { Accept: "application/json" } },
     );
-  }  async updateDevice(
+  }
+
+  /**
+   * Fetch the policy file as raw HuJSON, preserving comments and formatting.
+   * The policy analyzer needs the exact source text; requesting JSON would
+   * throw that provenance away. The ETag supports optimistic-concurrency
+   * writes via `If-Match`.
+   */
+  async getAclPolicyRaw(): Promise<{ text: string; etag: string | null }> {
+    const response = await this.request(
+      `/tailnet/${encodeURIComponent(this.tailnet)}/acl`,
+      { headers: { Accept: "application/hujson" } },
+    );
+    return {
+      text: await response.text(),
+      etag: response.headers.get("etag"),
+    };
+  }
+
+  /**
+   * Ask Tailscale to validate and test a hypothetical policy. This never
+   * changes the live policy. The API returns 200 with an empty body on
+   * success, and 200 with a `{message, data}` body on a policy/test failure.
+   */
+  async validateAclPolicy(
+    huJson: string,
+  ): Promise<{ ok: boolean; message: string; details?: unknown }> {
+    const response = await this.request(
+      `/tailnet/${encodeURIComponent(this.tailnet)}/acl/validate`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/hujson" },
+        body: huJson,
+      },
+    );
+    const body = await response.text();
+    if (!body.trim() || body.trim() === "{}") {
+      return { ok: true, message: "Tailscale validation passed." };
+    }
+    try {
+      const parsed = JSON.parse(body) as {
+        message?: unknown;
+        data?: unknown;
+      };
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        return {
+          ok: false,
+          message: parsed.message,
+          details: parsed.data,
+        };
+      }
+      return { ok: true, message: "Tailscale validation passed.", details: parsed };
+    } catch {
+      return { ok: false, message: body.trim().slice(0, 2000) };
+    }
+  }
+
+  /**
+   * Replace the live policy. HuJSON is sent verbatim so comments survive.
+   * When an ETag is supplied it is sent as `If-Match`, turning a concurrent
+   * edit into a 412 instead of silently overwriting someone else's change.
+   */
+  async setAclPolicyHuJson(
+    huJson: string,
+    etag?: string | null,
+  ): Promise<{ etag: string | null }> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/hujson",
+    };
+    if (etag) headers["If-Match"] = etag;
+    const response = await this.request(
+      `/tailnet/${encodeURIComponent(this.tailnet)}/acl`,
+      { method: "POST", headers, body: huJson },
+    );
+    return { etag: response.headers.get("etag") };
+  }
+
+  async updateDevice(
     deviceId: string,
     updates: Partial<TailscaleDevice>,
   ): Promise<TailscaleDevice> {
