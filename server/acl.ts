@@ -244,7 +244,20 @@ export function expandAclToLinks(
   const grantNets = (grant: GrantRule): { proto: string; ports: string }[] => {
     const out: { proto: string; ports: string }[] = [];
     for (const e of grant.ip ?? []) {
-      const m = String(e).match(/^(.*):([^:]*)$/);
+      const raw = String(e).trim();
+      if (!raw) continue;
+      if (!raw.includes(":")) {
+        // Bare `"*"` means all protocols and ports; a bare protocol
+        // name (e.g. `"tcp"`) means all of its ports. Dropping these
+        // would silently lose whole grants (grants with `ip: ["*"]`
+        // are unrestricted, not caps-only).
+        if (raw === "*") out.push({ ports: "*", proto: "*" });
+        else if (/^[A-Za-z*]+$/.test(raw))
+          out.push({ ports: "*", proto: raw.toLowerCase() });
+        else out.push({ ports: raw.replace(/\s/g, "") || "*", proto: "*" });
+        continue;
+      }
+      const m = raw.match(/^(.*):([^:]*)$/);
       if (!m) continue;
       const ports = m[2].replace(/\s/g, "") || "*";
       const proto = (m[1].trim() || "*").toLowerCase();

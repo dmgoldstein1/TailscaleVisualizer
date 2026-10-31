@@ -1,4 +1,6 @@
 import type {
+  AclLink,
+  AclState,
   Device,
   InsertDevice,
   Connection,
@@ -7,6 +9,8 @@ import type {
   NetworkTopology,
 } from "@shared/schema";
 import { getTailscaleClient, isTailscaleConfigured } from "./tailscale";
+import type { TailscaleDevice } from "./tailscale";
+import { expandAclToLinks } from "./acl";
 
 export interface IStorage {
   // Device operations
@@ -32,6 +36,10 @@ export interface IStorage {
 
   // Combined operations
   getNetworkTopology(): Promise<NetworkTopology>;
+
+  // ACL-permitted links (directed device pairs from the tailnet policy)
+  getAclState(): Promise<AclState>;
+  refreshAclFromTailscale(): Promise<void>;
 }
 
 export class MemStorage implements IStorage {
@@ -40,6 +48,19 @@ export class MemStorage implements IStorage {
   private networkStats: NetworkStats;
   private currentDeviceId = 1;
   private currentConnectionId = 1;
+  private aclLinks: AclLink[] = [];
+  private aclWarnings: string[] = [];
+  private aclUpdatedAt: Date | null = null;
+  // True while the store holds generated sample data. Flips to false as
+  // soon as real data arrives (API sync or manual import) and back to true
+  // only if sample data is (re)loaded. Guards demo-only behaviors like
+  // the random status simulator.
+  private demoMode = true;
+
+  /** Whether the store currently holds generated sample data. */
+  isDemoMode(): boolean {
+    return this.demoMode;
+  }
 
   constructor() {
     this.networkStats = {
@@ -72,7 +93,7 @@ export class MemStorage implements IStorage {
       } catch (error: any) {
         if (error.message?.includes('403')) {
           console.error("\n🔐 TAILSCALE API ERROR: 403 Forbidden");
-          console.error("Your API key lacks required permissions.");
+          console.error("Your credentials lack required permissions.");
           console.error("\n✅ SOLUTION:");
           console.error("1. Visit: https://login.tailscale.com/admin/settings/keys");
           console.error("2. Delete your current API key");
@@ -80,15 +101,16 @@ export class MemStorage implements IStorage {
           console.error("   - devices:read");
           console.error("   - devices:write"); 
           console.error("   - network:read");
-          console.error("4. Update your TAILSCALE_API_KEY environment variable");
+          console.error("   (or an OAuth client with the matching scopes)");
+          console.error("4. Update your TAILSCALE_API_KEY / OAuth credentials");
           console.error("5. Restart the application\n");
         } else if (error.message?.includes('401')) {
           console.error("\n🔑 TAILSCALE API ERROR: 401 Unauthorized");
-          console.error("Invalid API key or tailnet name.");
+          console.error("Invalid API key, OAuth client, or tailnet name.");
           console.error("\n✅ SOLUTION:");
-          console.error("1. Check TAILSCALE_API_KEY is correct");
+          console.error("1. Check TAILSCALE_API_KEY or OAuth client credentials are correct");
           console.error("2. Check TAILSCALE_TAILNET matches your organization name");
-          console.error("3. Verify API key is not expired\n");
+          console.error("3. Verify the credential is not expired\n");
         } else {
           console.error("Failed to sync with Tailscale API:", error);
         }
@@ -105,6 +127,23 @@ export class MemStorage implements IStorage {
   }
 
   private async syncWithTailscale(): Promise<void> {
+    const tailscaleDevices = await this.syncDevicesFromTailscale();
+
+    // Pull the ACL policy alongside the device sync (best effort: a
+    // policy failure must never break the device sync).
+    await this.refreshAclFromTailscale(tailscaleDevices);
+  }
+
+  /**
+   * Sync devices/connections/stats from the API only (no ACL fetch).
+   * Used by the high-frequency presence poller; the ACL policy changes
+   * rarely, so it is refreshed on full syncs and on membership changes.
+   */
+  async refreshFromTailscaleApiOnly(): Promise<void> {
+    await this.syncDevicesFromTailscale();
+  }
+
+  private async syncDevicesFromTailscale(): Promise<TailscaleDevice[]> {
     const client = getTailscaleClient();
     if (!client) {
       throw new Error("Tailscale client not available");
@@ -112,6 +151,11 @@ export class MemStorage implements IStorage {
 
     const tailscaleDevices = await client.getDevices();
     const stats = client.generateNetworkStats(tailscaleDevices);
+
+    // The fetch succeeded: this is real data from here on. (Clearing
+    // happens after the fetch on purpose, so a failed API call never
+    // wipes the last good snapshot.)
+    this.demoMode = false;
 
     // Clear existing data
     this.devices.clear();
@@ -146,9 +190,58 @@ export class MemStorage implements IStorage {
 
     // Update network stats
     this.networkStats = stats;
+
+    return tailscaleDevices;
+  }
+
+  /**
+   * Best-effort tailnet ACL fetch + expansion into permitted device
+   * pairs. Never throws: failures are recorded in `aclWarnings` and any
+   * previously computed links are kept.
+   */
+  async refreshAclFromTailscale(
+    tailscaleDevices?: TailscaleDevice[]
+  ): Promise<void> {
+    try {
+      const client = getTailscaleClient();
+      if (!client) {
+        this.aclLinks = [];
+        this.aclWarnings = [
+          "Tailscale API is not configured: no permitted-link data.",
+        ];
+        this.aclUpdatedAt = null;
+        return;
+      }
+      const [devices, policy] = await Promise.all([
+        tailscaleDevices ?? client.getDevices(),
+        client.getAclPolicy(),
+      ]);
+      const { links, warnings } = expandAclToLinks(policy, devices);
+      this.aclLinks = links;
+      this.aclWarnings = warnings;
+      this.aclUpdatedAt = new Date();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.aclWarnings = [`Could not load tailnet ACL policy: ${msg}`];
+    }
+  }
+
+  async getAclState(): Promise<AclState> {
+    return {
+      links: [...this.aclLinks],
+      warnings: [...this.aclWarnings],
+      updatedAt: this.aclUpdatedAt ? this.aclUpdatedAt.toISOString() : null,
+    };
   }
 
   private async loadSampleData(): Promise<void> {
+    // Generated demo content — demo-only behaviors stay enabled.
+    this.demoMode = true;
+    this.aclLinks = [];
+    this.aclWarnings = [
+      "No tailnet ACL policy loaded: connect with a Tailscale API key to see permitted links.",
+    ];
+    this.aclUpdatedAt = null;
     // Create coordinator device
     const coordinator = await this.createDevice({
       name: "coordinator",
@@ -409,6 +502,9 @@ export class MemStorage implements IStorage {
         await this.syncWithTailscale();
         return;
       } catch (error) {
+        // Never wipe a live tailnet on a transient failure: only fall
+        // through to manual/sample data when the store is empty.
+        if (this.devices.size > 0) throw error;
         console.log("API refresh failed, trying manual import...");
       }
     }
@@ -420,6 +516,12 @@ export class MemStorage implements IStorage {
     
     if (manualDevices.length > 0) {
       console.log(`Refreshing from manual configuration (${manualDevices.length} devices)`);
+      this.demoMode = false;
+      this.aclLinks = [];
+      this.aclWarnings = [
+        "Manual device lists carry no tailnet ACL policy: no permitted links.",
+      ];
+      this.aclUpdatedAt = null;
       
       this.devices.clear();
       this.connections.clear();

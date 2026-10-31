@@ -1,6 +1,7 @@
 node_modules
 dist
 .DS_Store
+.data/
 server/public
 vite.config.ts.*
 *.tar.gz
@@ -17,7 +18,11 @@ id_rsa*
 id_ed25519*
 secrets/
 credentials.json
+# Real credential files (e.g. oauth_read_only.env) live only on disk —
+# .env.example stays tracked as the documented template.
+*.env
 coverage
 *.log
 npm-debug.log*
 migrations
+.shots/

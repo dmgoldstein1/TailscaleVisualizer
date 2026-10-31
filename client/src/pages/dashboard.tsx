@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { Search, Bell, Sun, Moon, Network, RefreshCw, Settings, ChartColumn, ChevronRight } from "lucide-react";
+import { Search, Bell, Sun, Moon, Network, RefreshCw, Settings, ChartColumn, ChevronRight, ChevronLeft, PanelLeftOpen } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
@@ -32,6 +32,7 @@ import {
 import type {
   Device,
   NetworkTopology as NetworkTopologyType,
+  AclState,
 } from "@shared/schema";
 
 interface Notification {
@@ -51,6 +52,21 @@ export default function Dashboard() {
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const { toast } = useToast();
+  // Collapsible Network Overview bar so the chart gets more viewport.
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("topo.sidebar") !== "closed";
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("topo.sidebar", sidebarOpen ? "open" : "closed");
+    } catch {
+      // Private-mode storage may throw; the bar just defaults to open.
+    }
+  }, [sidebarOpen]);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
@@ -81,10 +97,20 @@ export default function Dashboard() {
 
   const { data: topology, refetch } = useQuery<NetworkTopologyType>({
     queryKey: ["/api/network/topology"],
+    // Backstop for missed real-time pushes: re-read server state every
+    // minute. Cheap (no Tailscale API call); the server polls the API
+    // itself and broadcasts immediately when anything changes.
+    refetchInterval: 60000,
   });
 
   const { data: configStatus } = useQuery<TailscaleConfigStatus>({
     queryKey: ["/api/config/tailscale"],
+  });
+
+  // ACL-permitted links (directed pairs from the tailnet policy file).
+  // Refreshed on demand and whenever the topology snapshot changes.
+  const { data: aclState } = useQuery<AclState>({
+    queryKey: ["/api/network/acl"],
   });
 
   const refreshMutation = useMutation({
@@ -147,6 +173,10 @@ export default function Dashboard() {
         message.type === "initial_topology"
       ) {
         void refetch();
+        // Membership changes can alter which ACL edges apply.
+        if (message.type === "initial_topology") {
+          void queryClient.invalidateQueries({ queryKey: ["/api/network/acl"] });
+        }
       }
 
       const entry = activityFromUpdate(message);
@@ -325,13 +355,39 @@ export default function Dashboard() {
         </div>
       </header>
 
-      <div className="flex">
-        {/* Sidebar */}
-        <Sidebar
-          stats={topology.stats}
-          devices={topology.devices}
-          activities={activities}
-        />
+      <div className="flex items-stretch">
+        {/* Sidebar (collapsible) */}
+        {sidebarOpen ? (
+          <div className="relative">
+            <Sidebar
+              stats={topology.stats}
+              devices={topology.devices}
+              activities={activities}
+            />
+            <Button
+              variant="outline"
+              size="icon"
+              aria-label="Collapse Network Overview bar"
+              title="Collapse Network Overview bar"
+              onClick={() => setSidebarOpen(false)}
+              className="absolute -right-4 top-1/2 -translate-y-1/2 z-10 h-8 w-8 rounded-full bg-card shadow"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </Button>
+          </div>
+        ) : (
+          <div className="flex flex-col items-center border-r bg-card/50 px-1 py-4">
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="Expand Network Overview bar"
+              title="Expand Network Overview bar"
+              onClick={() => setSidebarOpen(true)}
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </Button>
+          </div>
+        )}
 
         {/* Main Content */}
         <main className="flex-1 flex flex-col">
@@ -361,6 +417,9 @@ export default function Dashboard() {
                     <NetworkTopology
                       devices={filteredDevices}
                       connections={topology.connections}
+                      aclLinks={aclState?.links ?? []}
+                      aclWarnings={aclState?.warnings ?? []}
+                      aclUpdatedAt={aclState?.updatedAt ?? null}
                       onDeviceClick={setSelectedDevice}
                     />
                   </div>

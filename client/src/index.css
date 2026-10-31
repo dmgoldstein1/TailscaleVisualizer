@@ -15,7 +15,7 @@
   --card-foreground: hsl(20, 14.3%, 4.1%);
   --border: hsl(20, 5.9%, 90%);
   --input: hsl(20, 5.9%, 90%);
-  --primary: hsl(264, 83%, 57%);
+  --primary: hsl(217, 91%, 60%);
   --primary-foreground: hsl(213, 100%, 99%);
   --secondary: hsl(60, 4.8%, 95.9%);
   --secondary-foreground: hsl(24, 9.8%, 10%);
@@ -27,7 +27,7 @@
   --radius: 0.5rem;
 
   /* Custom Tailscale colors */
-  --tailscale-purple: hsl(264, 83%, 57%);
+  --tailscale-blue: hsl(217, 91%, 60%);
   --connected-green: hsl(158, 64%, 52%);
   --warning-yellow: hsl(43, 96%, 56%);
   --error-red: hsl(0, 84%, 60%);
@@ -44,7 +44,7 @@
   --card-foreground: hsl(249, 10%, 95%);
   --border: hsl(217, 33%, 17%);
   --input: hsl(217, 33%, 17%);
-  --primary: hsl(264, 83%, 57%);
+  --primary: hsl(217, 91%, 60%);
   --primary-foreground: hsl(213, 100%, 99%);
   --secondary: hsl(217, 33%, 17%);
   --secondary-foreground: hsl(249, 10%, 95%);
@@ -116,12 +116,12 @@
     animation: pulse 2s infinite;
   }
 
-  .bg-tailscale-purple {
-    background-color: var(--tailscale-purple);
+  .bg-tailscale-blue {
+    background-color: var(--tailscale-blue);
   }
 
-  .text-tailscale-purple {
-    color: var(--tailscale-purple);
+  .text-tailscale-blue {
+    color: var(--tailscale-blue);
   }
 
   .bg-connected-green {

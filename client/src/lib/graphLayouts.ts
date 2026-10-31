@@ -26,6 +26,11 @@ import type { Device, Connection } from "@shared/schema";
  *  - focus-plus-context (§2D) via neighborsOf()
  *  - semantic zoom     (§2D) via the scale-aware renderer
  *  - stable layout     (§2E) via caller-preserved positions + nodeOffsets
+ *
+ * LEGIBILITY CONTRACT: every visualization built on this engine must
+ * satisfy GRAPH_LEGIBILITY.md (repo root) — no text on text, no text on
+ * nodes, verified by scripts/verify-layouts*.mjs. Read that file before
+ * changing any layout, placement, badge, label, or node-body code.
  */
 
 export const VIEW_W = 800;
@@ -255,12 +260,28 @@ function centerFallback(
   return m;
 }
 
+/** Measures a node's rendered body (used so layouts clear tall nodes). */
+export type NodeMeasurer = (d: Device) => { w: number; h: number };
+
+const FALLBACK_NODE_H = 54;
+/** Column headers live above this viewBox y; rows must start below it. */
+const HEADER_CLEAR_Y = 64;
+
+function measuredHeight(
+  d: Device | undefined,
+  measure?: NodeMeasurer,
+): number {
+  if (!d) return FALLBACK_NODE_H;
+  return measure ? measure(d).h : FALLBACK_NODE_H;
+}
+
 /** 1–2. Layered placement shared by hierarchical + orthogonal. */
 export function computeLayeredPositions(
   devices: Device[],
   connections: Connection[],
   w = VIEW_W,
   h = VIEW_H,
+  measure?: NodeMeasurer,
 ): Map<number, XY> {
   if (devices.length === 0) return new Map();
   const adj = buildAdjacency(devices, connections);
@@ -285,10 +306,32 @@ export function computeLayeredPositions(
   const padTop = 70;
   const padBottom = 70;
   const usableH = h - padTop - padBottom;
-  const gapY = layers.length > 1 ? usableH / (layers.length - 1) : 0;
+  const byId = new Map(devices.map((d) => [d.id, d] as const));
+  // Stack layers by true node heights so tall rounded-rect nodes in
+  // adjacent layers can never overlap; fall back to even spacing when
+  // the stack would overflow the viewBox.
+  const maxH = layers.map((layer) =>
+    Math.max(...layer.map((id) => measuredHeight(byId.get(id), measure))),
+  );
+  const layerGap = 26;
+  const totalH =
+    maxH.reduce((s, v) => s + v, 0) + layerGap * (layers.length - 1);
+  const layerCenterY: number[] = [];
+  if (layers.length === 1) {
+    layerCenterY.push(h / 2);
+  } else if (totalH <= usableH) {
+    let y = padTop;
+    layers.forEach((_, li) => {
+      layerCenterY.push(y + maxH[li] / 2);
+      y += maxH[li] + layerGap;
+    });
+  } else {
+    const gapY = usableH / (layers.length - 1);
+    layers.forEach((_, li) => layerCenterY.push(padTop + li * gapY));
+  }
   const pos = new Map<number, XY>();
   layers.forEach((layer, li) => {
-    const y = layers.length === 1 ? h / 2 : padTop + li * gapY;
+    const y = layerCenterY[li];
     layer.forEach((id, i) => {
       const x =
         layer.length === 1
@@ -331,21 +374,275 @@ export function computeRadialPositions(
   return pos;
 }
 
-/** 2. Fruchterman–Reingold force-directed placement (deterministic seed). */
+/**
+ * Enumerate maximal complete subgraphs (Bron–Kerbosch with pivot,
+ * deterministic tie-breaking). Only cliques of 3+ nodes are returned —
+ * a pair is just an edge, which force-directed placement already draws
+ * straight. Capped as a safety valve; tailnets are small in practice.
+ */
+export function maximalCliques(
+  ids: number[],
+  adj: Map<number, Set<number>>,
+): number[][] {
+  const cliques: number[][] = [];
+  const order = new Map(ids.map((id, i) => [id, i]));
+  const rank = (id: number): number => order.get(id) ?? 0;
+
+  const bronKerbosch = (
+    r: number[],
+    p: Set<number>,
+    x: Set<number>,
+  ): void => {
+    if (cliques.length > 5000) return;
+    if (p.size === 0 && x.size === 0) {
+      if (r.length >= 3) cliques.push([...r]);
+      return;
+    }
+    const union = [...p, ...x].sort((a, b) => rank(a) - rank(b));
+    let pivot = union[0];
+    let best = -1;
+    for (const u of union) {
+      const nb = adj.get(u);
+      let c = 0;
+      for (const v of p) if (nb?.has(v)) c++;
+      if (c > best) {
+        best = c;
+        pivot = u;
+      }
+    }
+    const pivNb = adj.get(pivot) ?? new Set<number>();
+    const cands = [...p]
+      .sort((a, b) => rank(a) - rank(b))
+      .filter((v) => !pivNb.has(v));
+    for (const v of cands) {
+      const nb = adj.get(v) ?? new Set<number>();
+      bronKerbosch(
+        [...r, v],
+        new Set([...p].filter((u) => nb.has(u))),
+        new Set([...x].filter((u) => nb.has(u))),
+      );
+      p.delete(v);
+      x.add(v);
+    }
+  };
+
+  bronKerbosch([], new Set(ids), new Set());
+  // Largest first; ties broken deterministically by smallest member.
+  cliques.sort(
+    (a, b) => b.length - a.length || Math.min(...a) - Math.min(...b),
+  );
+  return cliques;
+}
+
+/**
+ * Snap every mutually-connected node cluster onto a geometrically
+ * regular n-gon. Each node is claimed by its largest clique only, so
+ * overlapping cliques resolve deterministically. Members keep their
+ * angular order around the force-layout centroid (minimal, stable move)
+ * and the radius fits the largest member body plus padding, so the
+ * polygon never self-overlaps.
+ */
+export function snapCliquesToPolygons(
+  pts: { id: number; x: number; y: number }[],
+  adj: Map<number, Set<number>>,
+  half: (id: number) => { hw: number; hh: number },
+  w = VIEW_W,
+  h = VIEW_H,
+  previous?: Map<number, XY>,
+): Map<number, number> {
+  const byId = new Map(pts.map((p) => [p.id, p]));
+  const cliques = maximalCliques(
+    pts.map((p) => p.id),
+    adj,
+  );
+  const claimed = new Set<number>();
+  const lockedTo = new Map<number, number>();
+  cliques.forEach((clique, gi) => {
+    const free = clique.filter((id) => !claimed.has(id));
+    if (free.length < 3) return;
+    for (const id of free) claimed.add(id);
+    const n = free.length;
+    // Slot assignment must be position-coherent across solves: order
+    // members by their angle around the PREVIOUS solve's clique center
+    // when every member has one, so the same device keeps the same
+    // neighborhood on the polygon when the clique grows or shrinks (a
+    // device reconnecting must not re-scramble the whole arrangement).
+    // Otherwise fall back to this solve's own force positions.
+    let cx = 0;
+    let cy = 0;
+    let prevCenter: { cx: number; cy: number } | null = null;
+    if (previous && previous.size > 0) {
+      let have = 0;
+      let sx = 0;
+      let sy = 0;
+      for (const id of free) {
+        const p = previous.get(id);
+        if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          have += 1;
+          sx += p.x;
+          sy += p.y;
+        }
+      }
+      if (have === n) {
+        prevCenter = { cx: sx / n, cy: sy / n };
+      }
+    }
+    if (prevCenter) {
+      cx = prevCenter.cx;
+      cy = prevCenter.cy;
+    } else {
+      for (const id of free) {
+        const p = byId.get(id)!;
+        cx += p.x;
+        cy += p.y;
+      }
+      cx /= n;
+      cy /= n;
+    }
+    const pointFor = (id: number): XY =>
+      prevCenter && previous
+        ? (previous.get(id) ?? byId.get(id)!)
+        : byId.get(id)!;
+    const ordered = free
+      .map((id) => {
+        const p = pointFor(id);
+        return { id, a: Math.atan2(p.y - cy, p.x - cx) };
+      })
+      .sort((u, v) => u.a - v.a || u.id - v.id);
+    if (prevCenter) {
+      // Phase anchor: slot 0 sits at angle −π/2 while atan2 sorts from
+      // −π/…π, and ascending order alone would rotate the ring by one
+      // slot on every solve. Rotate so the member closest to the
+      // starting phase keeps slot 0 — with identical inputs this makes
+      // the polygon byte-identical to the previous solve.
+      const phaseDelta = (a: number) =>
+        Math.abs(Math.atan2(Math.sin(a + Math.PI / 2), Math.cos(a + Math.PI / 2)));
+      let best = 0;
+      let bestDelta = Number.POSITIVE_INFINITY;
+      ordered.forEach((m, i) => {
+        const d = phaseDelta(m.a);
+        if (d < bestDelta) {
+          bestDelta = d;
+          best = i;
+        }
+      });
+      if (best > 0) ordered.push(...ordered.splice(0, best));
+    }
+    let maxB = 0;
+    for (const id of free) {
+      const h = half(id);
+      maxB = Math.max(maxB, Math.hypot(h.hw, h.hh));
+    }
+    const rIdeal = (2 * maxB + 12) / (2 * Math.sin(Math.PI / n));
+    // Only a fitting polygon is locked: shrinking one to force it
+    // on-canvas would stack its bodies, which the no-overlap invariant
+    // forbids. An oversized clique stays unlocked and de-overlaps
+    // symmetrically instead (still overlap-free, just not perfectly
+    // regular).
+    const rFit = Math.max(0, Math.min(w, h) / 2 - maxB - 8);
+    const fits = rIdeal <= rFit + 1e-9;
+    const r = fits ? rIdeal : rFit;
+    // Nudge the center just enough that the whole polygon (plus the
+    // largest member body) fits inside the viewBox — a pure translation,
+    // so regularity is preserved exactly.
+    const need = r + maxB + 8;
+    const ccx = 2 * need <= w ? Math.min(Math.max(cx, need), w - need) : w / 2;
+    const ccy = 2 * need <= h ? Math.min(Math.max(cy, need), h - need) : h / 2;
+    ordered.forEach((m, k) => {
+      const a = -Math.PI / 2 + (k / n) * 2 * Math.PI;
+      const p = byId.get(m.id)!;
+      p.x = ccx + Math.cos(a) * r;
+      p.y = ccy + Math.sin(a) * r;
+      if (fits) lockedTo.set(m.id, gi);
+    });
+  });
+  return lockedTo;
+}
+
+/** 2. Size-aware Fruchterman–Reingold force-directed placement.
+ *
+ *  Differences from the textbook version, all motivated by legibility:
+ *  - repulsion is rectangle-aware: overlapping node bodies push apart
+ *    along the smaller-penetration axis instead of point-repelling,
+ *  - a deterministic circular seed is always used (stored coordinates
+ *    are effectively random per backend restart and produced a
+ *    different jumble on every load),
+ *  - a final de-overlap pass guarantees no two node bodies touch,
+ *  - nodes are clamped with per-node margins so wide/tall bodies are
+ *    never cut off at the viewBox edge,
+ *  - `previous` seeds the solve from an earlier arrangement of the same
+ *    devices (incremental layout, §2E): when topology changes — e.g. a
+ *    device reconnecting joins the mesh — nodes relax from where they
+ *    already are instead of teleporting back to the circular seed.
+ */
 export function computeForcePositions(
   devices: Device[],
   connections: Connection[],
   w = VIEW_W,
   h = VIEW_H,
+  measure?: NodeMeasurer,
+  previous?: Map<number, XY>,
 ): Map<number, XY> {
   if (devices.length === 0) return new Map();
-  const seed = centerFallback(devices, w, h);
-  const pts = devices.map((d) => ({ id: d.id, ...seed.get(d.id)! }));
+  const devById = new Map(devices.map((d) => [d.id, d] as const));
+  const half = (id: number): { hw: number; hh: number } => {
+    if (!measure) return { hw: 30, hh: 30 };
+    const b = measure(devById.get(id)!);
+    return { hw: b.w / 2 + 10, hh: b.h / 2 + 10 };
+  };
+  const clamp = (p: { x: number; y: number }, id: number) => {
+    const { hw, hh } = half(id);
+    const loX = Math.min(hw + 8, w / 2);
+    const hiX = Math.max(w - hw - 8, w / 2);
+    const loY = Math.min(hh + 8, h / 2);
+    const hiY = Math.max(h - hh - 8, h / 2);
+    p.x = Math.max(loX, Math.min(hiX, p.x));
+    p.y = Math.max(loY, Math.min(hiY, p.y));
+  };
+  const seedR = Math.min(w, h) * 0.3;
+  // Deterministic device order (stable tailnet id): the API/storage order
+  // is not guaranteed, and iteration order would otherwise leak into the
+  // result, producing a different arrangement for the same tailnet.
+  const ordered = [...devices].sort((a, b) =>
+    a.tailscaleId < b.tailscaleId
+      ? -1
+      : a.tailscaleId > b.tailscaleId
+        ? 1
+        : a.id - b.id,
+  );
+  const pts = ordered.map((d, i) => {
+    // Incremental layout: prefer the device's position from the previous
+    // solve so changes adjust from the current arrangement. New devices
+    // (or devices with no stored position) fall back to the circle.
+    const prev = previous?.get(d.id);
+    if (prev && Number.isFinite(prev.x) && Number.isFinite(prev.y)) {
+      return { id: d.id, x: prev.x, y: prev.y };
+    }
+    const a = ordered.length > 1 ? (i / ordered.length) * 2 * Math.PI : 0;
+    return {
+      id: d.id,
+      x: w / 2 + Math.cos(a) * seedR,
+      y: h / 2 + Math.sin(a) * seedR,
+    };
+  });
   const adj = buildAdjacency(devices, connections);
   const n = pts.length;
   const area = w * h;
-  const k = Math.sqrt(area / Math.max(n, 1));
-  let temp = Math.min(w, h) / 8;
+  // Dense tailnets need a shorter natural edge length, otherwise
+  // repulsion from dozens of neighbors overwhelms attraction and every
+  // node ends up pinned to the viewBox walls.
+  const avgDeg =
+    n > 1
+      ? [...adj.values()].reduce((s, s2) => s + s2.size, 0) / n
+      : 0;
+  const k = Math.sqrt(area / Math.max(n, 1)) / Math.sqrt(1 + avgDeg);
+  // Incremental solves start from the last arrangement: they only need
+  // to RELAX toward the new equilibrium, not re-explore from scratch —
+  // a smaller starting temperature and iteration count keep bystander
+  // nodes anchored near where they already are.
+  const incremental = previous !== undefined && previous.size > 0;
+  const iterations = incremental ? 60 : 150;
+  let temp = Math.min(w, h) * (incremental ? 0.05 : 0.125);
   const cooling = 0.94;
   const edgeSet = new Set(
     connections.map((c) => `${c.fromDeviceId}>${c.toDeviceId}`),
@@ -354,31 +651,58 @@ export function computeForcePositions(
     edgeSet.has(`${a}>${b}`) || edgeSet.has(`${b}>${a}`);
   const byId = new Map(pts.map((p) => [p.id, p]));
 
-  for (let iter = 0; iter < 120; iter++) {
+  for (let iter = 0; iter < iterations; iter++) {
     const disp = new Map<number, XY>();
     for (const p of pts) disp.set(p.id, { x: 0, y: 0 });
-    // Repulsion (all pairs).
+    // Rectangle-aware repulsion (all pairs).
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
         const a = pts[i];
         const b = pts[j];
         let dx = a.x - b.x;
         let dy = a.y - b.y;
-        let dist = Math.hypot(dx, dy) || 0.01;
-        const f = (k * k) / dist;
-        dx = (dx / dist) * f;
-        dy = (dy / dist) * f;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
+          dx = a.id <= b.id ? 0.5 : -0.5;
+        }
+        const dist = Math.hypot(dx, dy) || 0.01;
+        const ah = half(a.id);
+        const bh = half(b.id);
+        const ox = ah.hw + bh.hw - Math.abs(dx);
+        const oy = ah.hh + bh.hh - Math.abs(dy);
+        let fx: number;
+        let fy: number;
+        if (ox > 0 && oy > 0) {
+          // Bodies overlap: shove apart along the smaller penetration.
+          if (ox < oy) {
+            const s = dx >= 0 ? 1 : -1;
+            fx = s * ox * 8;
+            fy = 0;
+          } else {
+            const s = dy >= 0 ? 1 : -1;
+            fx = 0;
+            fy = s * oy * 8;
+          }
+        } else {
+          const f = (k * k) / dist;
+          fx = (dx / dist) * f;
+          fy = (dy / dist) * f;
+        }
         const da = disp.get(a.id)!;
         const db = disp.get(b.id)!;
-        da.x += dx;
-        da.y += dy;
-        db.x -= dx;
-        db.y -= dy;
+        da.x += fx;
+        da.y += fy;
+        db.x -= fx;
+        db.y -= fy;
       }
     }
-    // Attraction (edges) + mild gravity to center for isolates.
+    // Attraction (edges) + degree-aware gravity: sparsely connected
+    // nodes feel a much stronger pull to the middle, otherwise full-mesh
+    // repulsion exiles them to arbitrary far corners (and the "pattern"
+    // of the map changes with every backend restart).
     for (const p of pts) {
       const d = disp.get(p.id)!;
+      const deg = adj.get(p.id)?.size ?? 0;
+      const pull = 0.06 * (1 + 10 / (1 + deg));
       for (const nb of adj.get(p.id) ?? []) {
         const q = byId.get(nb);
         if (!q || !hasEdge(p.id, nb)) continue;
@@ -391,9 +715,10 @@ export function computeForcePositions(
         d.x -= dx;
         d.y -= dy;
       }
-      // Gravity keeps disconnected nodes from drifting off-canvas.
-      d.x += (w / 2 - p.x) * 0.02;
-      d.y += (h / 2 - p.y) * 0.02;
+      // Gravity keeps sparsely linked nodes near the map instead of
+      // letting the mesh fling them to arbitrary corners.
+      d.x += (w / 2 - p.x) * pull;
+      d.y += (h / 2 - p.y) * pull;
     }
     for (const p of pts) {
       const d = disp.get(p.id)!;
@@ -401,10 +726,61 @@ export function computeForcePositions(
       const capped = Math.min(len, temp);
       p.x += (d.x / len) * capped;
       p.y += (d.y / len) * capped;
-      p.x = Math.max(50, Math.min(w - 50, p.x));
-      p.y = Math.max(50, Math.min(h - 50, p.y));
+      clamp(p, p.id);
     }
     temp *= cooling;
+  }
+  // Complete subgraphs read far better as geometric shapes than as force
+  // wobble, so snap each clique onto a regular n-gon next (the final
+  // de-overlap below then only touches genuinely colliding bodies).
+  const lockedTo = snapCliquesToPolygons(
+    pts,
+    adj,
+    half,
+    w,
+    h,
+    previous,
+  );
+  // De-overlap pass: separate any node bodies that still touch, so the
+  // final picture never stacks rounded rects on each other. Polygon
+  // members hold their exact vertices: when a locked node collides,
+  // only the unlocked partner moves (full step instead of half).
+  for (let iter = 0; iter < 300; iter++) {
+    let moved = false;
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const a = pts[i];
+        const b = pts[j];
+        const ah = half(a.id);
+        const bh = half(b.id);
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const ox = ah.hw + bh.hw - Math.abs(dx);
+        const oy = ah.hh + bh.hh - Math.abs(dy);
+        if (ox > 0 && oy > 0) {
+          moved = true;
+          const aLock = lockedTo.get(a.id);
+          const bLock = lockedTo.get(b.id);
+          // Polygon members hold their exact vertices: when a locked
+          // node collides, only the unlocked partner moves (full step
+          // instead of half). Same-polygon pairs cannot overlap by
+          // construction (the radius fits the largest member body).
+          const aMoves = aLock === undefined || aLock !== bLock;
+          const bMoves = bLock === undefined || aLock !== bLock;
+          if (ox < oy) {
+            const dir = dx >= 0 ? 1 : -1;
+            if (aMoves) a.x -= dir * (bMoves ? ox / 2 + 0.5 : ox + 1);
+            if (bMoves) b.x += dir * (aMoves ? ox / 2 + 0.5 : ox + 1);
+          } else {
+            const dir = dy >= 0 ? 1 : -1;
+            if (aMoves) a.y -= dir * (bMoves ? oy / 2 + 0.5 : oy + 1);
+            if (bMoves) b.y += dir * (aMoves ? oy / 2 + 0.5 : oy + 1);
+          }
+        }
+      }
+    }
+    for (const p of pts) clamp(p, p.id);
+    if (!moved) break;
   }
   return new Map(pts.map((p) => [p.id, { x: p.x, y: p.y }]));
 }
@@ -489,6 +865,7 @@ export function computeConstraintPositions(
   _connections: Connection[],
   w = VIEW_W,
   h = VIEW_H,
+  measure?: NodeMeasurer,
 ): Map<number, XY> {
   const pos = new Map<number, XY>();
   const cols = ["server", "desktop", "mobile", "other"];
@@ -498,6 +875,7 @@ export function computeConstraintPositions(
   for (const c of cols) byCol.set(c, []);
   for (const d of devices) byCol.get(groupKeyFor(d))!.push(d);
   const activeCols = cols.filter((c) => byCol.get(c)!.length > 0);
+  const bottomPad = 24;
   activeCols.forEach((col, ci) => {
     const list = [...byCol.get(col)!].sort(
       (a, b) => statusRank(a.status) - statusRank(b.status),
@@ -506,13 +884,37 @@ export function computeConstraintPositions(
       activeCols.length === 1
         ? w / 2
         : 90 + (ci / (activeCols.length - 1)) * (w - 180);
-    list.forEach((d, ri) => {
-      const y =
-        list.length === 1
-          ? h / 2
-          : 80 + (ri / (list.length - 1)) * (h - 160);
-      pos.set(d.id, { x, y });
+    const hs = list.map((d) => measuredHeight(d, measure));
+    const gap = 20;
+    if (list.length === 1) {
+      const y = Math.min(
+        Math.max(h / 2, HEADER_CLEAR_Y + hs[0] / 2),
+        h - bottomPad - hs[0] / 2,
+      );
+      pos.set(list[0].id, { x, y });
+      return;
+    }
+    // Stack by true heights with the first body kept clear of the
+    // column headers; compress evenly only if the stack overflows.
+    const firstCenter = Math.max(80, HEADER_CLEAR_Y + hs[0] / 2);
+    let centers: number[] = [];
+    let y = firstCenter;
+    list.forEach((_, ri) => {
+      centers.push(y);
+      y += hs[ri] / 2 + gap + (hs[ri + 1] ?? 0) / 2;
     });
+    const lastBottom = centers[centers.length - 1] + hs[hs.length - 1] / 2;
+    if (lastBottom > h - bottomPad) {
+      const lastCenter = Math.max(
+        firstCenter,
+        h - bottomPad - hs[hs.length - 1] / 2,
+      );
+      centers = list.map(
+        (_, ri) =>
+          firstCenter + (ri / (list.length - 1)) * (lastCenter - firstCenter),
+      );
+    }
+    list.forEach((d, ri) => pos.set(d.id, { x, y: centers[ri] }));
   });
   return pos;
 }
@@ -641,6 +1043,58 @@ export function computeCommunityLayout(
 // Edge helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Outward offset of edge endpoints from node-body borders. Zero: lines
+ * begin (and end) exactly touching the node bodies instead of floating
+ * with a gap. Arrowhead tips overshoot the vertex by one marker unit
+ * (refX 9 of a 10-wide viewport), so with zero gap the tip tucks just
+ * inside the opaque body and the head reads as touching the border.
+ */
+export const BORDER_GAP = 0;
+
+/**
+ * Shorten a center-to-center edge so it starts/ends at the node-body
+ * borders (plus BORDER_GAP) instead of diving underneath the opaque
+ * bodies. Overlapping bodies (e.g. mid-drag) collapse to a point
+ * at the midpoint rather than inverting.
+ */
+export function trimLineToNodes(
+  x1: number,
+  y1: number,
+  w1: number,
+  h1: number,
+  x2: number,
+  y2: number,
+  w2: number,
+  h2: number,
+  gap = BORDER_GAP,
+): { x1: number; y1: number; x2: number; y2: number } {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy);
+  if (!(len > 0)) return { x1, y1, x2, y2 };
+  const ux = dx / len;
+  const uy = dy / len;
+  const reach = (hw: number, hh: number): number => {
+    const tx = ux !== 0 ? hw / Math.abs(ux) : Infinity;
+    const ty = uy !== 0 ? hh / Math.abs(uy) : Infinity;
+    return Math.min(tx, ty);
+  };
+  const t1 = reach(w1 / 2, h1 / 2) + gap;
+  const t2 = reach(w2 / 2, h2 / 2) + gap;
+  if (t1 + t2 >= len) {
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    return { x1: mx, y1: my, x2: mx, y2: my };
+  }
+  return {
+    x1: x1 + ux * t1,
+    y1: y1 + uy * t1,
+    x2: x2 - ux * t2,
+    y2: y2 - uy * t2,
+  };
+}
+
 /** Manhattan (orthogonal) path between two points. */
 export function orthogonalPath(
   x1: number,
@@ -719,7 +1173,9 @@ export function aggregateEdges(
   });
 }
 
-/** Dispatch helper used by the renderer. */
+/** Dispatch helper used by the renderer. `previous` (the last solve's
+ *  positions, when one exists) is consumed by the force layout so
+ *  topology changes relax incrementally instead of reshuffling. */
 export function computeLayout(
   mode: LayoutMode,
   devices: Device[],
@@ -727,11 +1183,17 @@ export function computeLayout(
   expandedCommunities: Set<string>,
   w = VIEW_W,
   h = VIEW_H,
+  // Worst-case body sizes (name + IP) so toggling semantic zoom detail
+  // never shifts the layout itself.
+  measure?: NodeMeasurer,
+  previous?: Map<number, XY>,
 ): LayoutResult {
   switch (mode) {
     case "hierarchical":
     case "orthogonal":
-      return { positions: computeLayeredPositions(devices, connections, w, h) };
+      return {
+        positions: computeLayeredPositions(devices, connections, w, h, measure),
+      };
     case "radial":
     case "bundled":
       // Bundling uses a circular scaffold; curves do the visual work.
@@ -740,7 +1202,7 @@ export function computeLayout(
       return computeCompoundLayout(devices, connections, w, h);
     case "constraint":
       return {
-        positions: computeConstraintPositions(devices, connections, w, h),
+        positions: computeConstraintPositions(devices, connections, w, h, measure),
       };
     case "community":
       return computeCommunityLayout(
@@ -751,7 +1213,16 @@ export function computeLayout(
         h,
       );
     case "force":
-      return { positions: computeForcePositions(devices, connections, w, h) };
+      return {
+        positions: computeForcePositions(
+          devices,
+          connections,
+          w,
+          h,
+          measure,
+          previous,
+        ),
+      };
     case "matrix":
       return { positions: centerFallback(devices, w, h) };
   }
@@ -968,31 +1439,799 @@ export function placeLabels(
 }
 
 /**
- * Nudge an edge-count badge pill away from node discs: try offsets along
- * the edge perpendicular, nearest first; return the first center whose
- * pill clears every disc.
+ * Place an edge-count badge pill near a line midpoint: spiral outward
+ * over a grid until the pill clears every node disc and rect. Returns
+ * placed=false when no free slot exists within range — the caller then
+ * renders the line alone (its <title> keeps the count one hover away)
+ * because a hidden badge beats an overlapping one.
  */
 export function nudgeBadgeCenter(
   cx: number,
   cy: number,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
   pillW: number,
   pillH: number,
-  discs: ObstacleDisc[],
-): { x: number; y: number } {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const len = Math.hypot(dx, dy) || 1;
-  const px = -dy / len;
-  const py = dx / len;
-  for (const off of [0, 16, -16, 32, -32, 48, -48]) {
-    const x = cx + px * off;
-    const y = cy + py * off;
-    const rect: ObstacleRect = { x: x - pillW / 2, y: y - pillH / 2, w: pillW, h: pillH };
-    if (!discs.some((d) => rectHitsDisc(rect, d, 4))) return { x, y };
+  discs: ObstacleDisc[] = [],
+  rects: ObstacleRect[] = [],
+): { x: number; y: number; placed: boolean } {
+  const rectAt = (x: number, y: number): ObstacleRect => ({
+    x: x - pillW / 2,
+    y: y - pillH / 2,
+    w: pillW,
+    h: pillH,
+  });
+  const free = (x: number, y: number): boolean => {
+    const r = rectAt(x, y);
+    if (discs.some((d) => rectHitsDisc(r, d, 4))) return false;
+    if (rects.some((q) => rectsOverlap(r, q, 4))) return false;
+    return true;
+  };
+  if (free(cx, cy)) return { x: cx, y: cy, placed: true };
+  for (const rad of [18, 36, 54, 72, 90, 110]) {
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * 2 * Math.PI;
+      const x = cx + Math.cos(a) * rad;
+      const y = cy + Math.sin(a) * rad;
+      if (free(x, y)) return { x, y, placed: true };
+    }
   }
-  return { x: cx, y: cy };
+  return { x: cx, y: cy, placed: false };
+}
+
+// ---------------------------------------------------------------------------
+// Node labels: short wrapped names rendered *inside* rounded-rectangle
+// nodes (no separate caption text, so captions can never collide).
+// ---------------------------------------------------------------------------
+
+export const NODE_NAME_FONT_SIZE = 12;
+export const NODE_IP_FONT_SIZE = 10;
+export const NODE_NAME_LINE_H = 15;
+export const NODE_IP_LINE_H = 14;
+const NODE_PAD_X = 11;
+const NODE_PAD_TOP = 8;
+const NODE_PAD_BOTTOM = 8;
+
+/**
+ * Strip the redundant tailnet domain: Tailscale names are always
+ * `<host>.<tailnet…>`, so everything from the first dot on is the
+ * tailnet, not the device.
+ */
+export function shortNodeName(name: string): string {
+  const dot = name.indexOf(".");
+  return dot === -1 ? name : name.slice(0, dot);
+}
+
+/**
+ * Wrap a short name into lines: break after each hyphen and before
+ * each upper-case letter that follows a lower-case letter or digit
+ * (camelCase boundary). Acronym runs (e.g. "VMHost") stay intact.
+ */
+export function wrapNodeName(name: string): string[] {
+  const short = shortNodeName(name);
+  const lines: string[] = [];
+  let cur = "";
+  for (let i = 0; i < short.length; i++) {
+    const ch = short[i];
+    cur += ch;
+    const next = short[i + 1];
+    if (ch === "-") {
+      lines.push(cur);
+      cur = "";
+    } else if (
+      next !== undefined &&
+      /[a-z0-9]/.test(ch) &&
+      /[A-Z]/.test(next)
+    ) {
+      lines.push(cur);
+      cur = "";
+    }
+  }
+  if (cur) lines.push(cur);
+  return lines.length > 0 ? lines : [short];
+}
+
+export interface NodeBox {
+  lines: string[];
+  showIp: boolean;
+  w: number;
+  h: number;
+}
+
+/** One-letter membership code shown inside nodes when groups are
+ *  summarized without visible containers (flat layouts). */
+export function groupCodeFor(deviceType: string): string {
+  if (deviceType === "server") return "S";
+  if (deviceType === "desktop") return "D";
+  if (deviceType === "mobile") return "M";
+  return "O";
+}
+
+/** Measure the rounded-rectangle body for a node's wrapped name (+IP). */
+export function measureNodeBox(
+  name: string,
+  ipAddress: string,
+  showIp: boolean,
+  tag?: string,
+): NodeBox {
+  const lines = wrapNodeName(name);
+  // Group membership tag lives on the first line, inside the node's own
+  // body, so it can never collide with other text or nodes.
+  if (tag) lines[0] = `[${tag}] ${lines[0]}`;
+  const all = showIp ? [...lines, ipAddress] : lines;
+  const w =
+    Math.max(
+      ...all.map((l, i) =>
+        estimateTextWidth(
+          l,
+          i < lines.length ? NODE_NAME_FONT_SIZE : NODE_IP_FONT_SIZE,
+        ),
+      ),
+    ) +
+    NODE_PAD_X * 2;
+  const h =
+    NODE_PAD_TOP +
+    lines.length * NODE_NAME_LINE_H +
+    (showIp ? NODE_IP_LINE_H : 0) +
+    NODE_PAD_BOTTOM;
+  return { lines, showIp, w, h };
+}
+
+/** Baseline y of the first text line for a node box centered at cy. */
+export function nodeFirstBaseline(cy: number, box: NodeBox): number {
+  const textH =
+    box.lines.length * NODE_NAME_LINE_H + (box.showIp ? NODE_IP_LINE_H : 0);
+  return cy - textH / 2 + NODE_NAME_FONT_SIZE * 0.85;
+}
+
+// --- ACL-permitted edge specs ----------------------------------------
+// With a tailnet ACL loaded, a device pair either permits everything
+// (an unrestricted rule renders as the standard gray mesh line) or only
+// specific traffic (`proto|ports` specs get one colored parallel line
+// per distinct spec, so e.g. tcp:2222 and tcp:2223 read as two lines).
+
+/** Categorical colors for specific ACL specs. Chosen to avoid the
+ *  already-meaningful hues: gray (mesh), blue (idle permitted),
+ *  green/yellow/red (status). Colors repeat beyond 6 distinct specs in
+ *  one view; the legend lists the specs in view. */
+export const ACL_SPEC_PALETTE = [
+  "hsl(280, 70%, 58%)", // violet
+  "hsl(325, 75%, 50%)", // magenta
+  "hsl(25, 95%, 48%)", // orange
+  "hsl(185, 80%, 40%)", // teal
+  "hsl(100, 65%, 38%)", // olive
+  "hsl(230, 55%, 48%)", // navy
+] as const;
+
+/** Canonical spec identity: lowercase proto + whitespace-stripped ports. */
+export function aclSpecKey(
+  proto: string | undefined,
+  ports: string | undefined,
+): string {
+  const p = (proto ?? "*").trim().toLowerCase() || "*";
+  const q = (ports ?? "*").trim() || "*";
+  return `${p}|${q}`;
+}
+
+/** True for an ssh[] accept rule: Tailscale-authenticated login (as a
+ *  tailnet user), as opposed to a bare open port that still needs a
+ *  password or key outside Tailscale's auth layer. */
+export function isSshSpec(proto: string | undefined): boolean {
+  return (proto ?? "").trim().toLowerCase() === "ssh";
+}
+
+export interface GroupedAclSpecs<T> {
+  specs: { key: string; dirs: T[] }[];
+  /** True when a non-ssh rule permits all traffic (plain gray mesh). */
+  unrestricted: boolean;
+}
+
+/**
+ * Group a permitted pair's distinct `proto:ports` specs for parallel
+ * colored lines. SSH-auth lines are always listed, even when an
+ * unrestricted grant covers the pair: being able to log in via
+ * Tailscale is a distinct capability from having ports open, so it
+ * keeps its own line instead of being absorbed by the gray mesh edge.
+ */
+export function groupAclSpecs<T extends { proto?: string; ports?: string }>(
+  dirs: readonly T[],
+): GroupedAclSpecs<T> {
+  const sshDirs = dirs.filter((d) => isSshSpec(d.proto));
+  const rest = dirs.filter((d) => !isSshSpec(d.proto));
+  const unrestricted = rest.some((d) => aclSpecUnrestricted(d.proto, d.ports));
+  const specs = new Map<string, T[]>();
+  const addGrouped = (list: readonly T[]) => {
+    for (const d of list) {
+      const key = aclSpecKey(d.proto, d.ports);
+      const group = specs.get(key);
+      if (group) group.push(d);
+      else specs.set(key, [d]);
+    }
+  };
+  if (sshDirs.length > 0) addGrouped(sshDirs);
+  if (!unrestricted) addGrouped(rest);
+  return {
+    specs: [...specs.entries()].map(([key, ds]) => ({ key, dirs: ds })),
+    unrestricted,
+  };
+}
+
+/** True for rules with no port bound on a general transport (all traffic
+ *  for `*`/`tcp`/`udp`) — such pairs render as the plain gray mesh edge.
+ *  App/aux-layer rules (`icmp`, `sctp`…) keep their own colored line. */
+const BROAD_PROTOS = new Set(["*", "tcp", "udp"]);
+
+export function aclSpecUnrestricted(
+  proto: string | undefined,
+  ports: string | undefined,
+): boolean {
+  const p = (proto ?? "*").trim().toLowerCase() || "*";
+  return BROAD_PROTOS.has(p) && (ports ?? "*").trim() === "*";
+}
+
+/** Compact human label for a canonical spec key, e.g. "tcp 2222",
+ *  "22,80", "all udp", "all traffic", "ssh". */
+export function aclSpecLabel(key: string): string {
+  const sep = key.indexOf("|");
+  const proto = sep < 0 ? "*" : key.slice(0, sep);
+  const ports = sep < 0 ? "*" : key.slice(sep + 1);
+  if (ports === "*") {
+    if (proto === "*") return "all traffic";
+    return proto === "ssh" ? "ssh" : `all ${proto}`;
+  }
+  return proto === "*" ? `ports ${ports}` : `${proto} ${ports}`;
+}
+
+/** Deterministic spec-key → color/index mapping, sorted by key so the
+ *  same spec always lands on the same color regardless of render order. */
+export function assignAclSpecColors(specKeys: string[]): {
+  colors: Map<string, string>;
+  indices: Map<string, number>;
+  order: string[];
+} {
+  const order = [...new Set(specKeys)].sort();
+  const colors = new Map<string, string>();
+  const indices = new Map<string, number>();
+  order.forEach((key, i) => {
+    colors.set(key, ACL_SPEC_PALETTE[i % ACL_SPEC_PALETTE.length]);
+    indices.set(key, i % ACL_SPEC_PALETTE.length);
+  });
+  return { colors, indices, order };
+}
+
+/** Lateral offset for the i-th of n parallel lines drawn between the
+ *  same pair (symmetric around the base line). */
+export function parallelEdgeOffset(
+  index: number,
+  count: number,
+  spacing = 3.2,
+): number {
+  if (count <= 1) return 0;
+  return (index - (count - 1) / 2) * spacing;
+}
+
+/** Shift both endpoints of the a→b axis perpendicular by `offset` so
+ *  each parallel line stays parallel to the pair's center line. */
+export function shiftPairPerpendicular(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  offset: number,
+): { ax: number; ay: number; bx: number; by: number } {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len = Math.hypot(dx, dy);
+  if (!(len > 0) || offset === 0) {
+    return { ax, ay, bx, by };
+  }
+  const nx = -dy / len;
+  const ny = dx / len;
+  return {
+    ax: ax + nx * offset,
+    ay: ay + ny * offset,
+    bx: bx + nx * offset,
+    by: by + ny * offset,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Edge endpoint spreading (anti-overlap at node borders)
+// ---------------------------------------------------------------------------
+
+export interface EdgeEndInput {
+  /** Node body this end attaches to; ends sharing a key are spaced together. */
+  nodeKey: string;
+  /** Node body center — defines the end's natural angle. */
+  cx: number;
+  cy: number;
+  /** Node body size — the spread end is re-projected onto this border. */
+  w: number;
+  h: number;
+  /** Natural border-trimmed attachment point (a trimLineToNodes result). */
+  x: number;
+  y: number;
+}
+
+const SPREAD_TAU = Math.PI * 2;
+
+/**
+ * Fan edge attachment points apart around each node body so that
+ * several arrowheads converging on a node — or several lines leaving
+ * it — never overlap. Ends keep their natural angular order: around
+ * each shared node, every end sits at its natural angle or just past
+ * its predecessor's required gap (a single forward sweep, exact and
+ * deterministic), with a rigid shift only if the chain overruns the
+ * circle. Every end is then re-projected onto the node's border plus
+ * `gap` (BORDER_GAP by default: touching, not floating). When a node
+ * carries more ends than the circle can separate at `minSep`, all
+ * requirements are scaled so they exactly tile the circle (equal
+ * spacing) instead of churning.
+ *
+ * Ends whose bodies overlap mid-drag collapse to the node center —
+ * they have no meaningful angle and are returned untouched, as are
+ * nodes with a single end (a lone edge keeps its exact path).
+ */
+export function spreadEdgeEnds(
+  ends: readonly EdgeEndInput[],
+  minSep: number,
+  gap = BORDER_GAP,
+): { x: number; y: number }[] {
+  const out = ends.map((e) => ({ x: e.x, y: e.y }));
+
+  const byNode = new Map<string, number[]>();
+  ends.forEach((e, i) => {
+    const list = byNode.get(e.nodeKey);
+    if (list) list.push(i);
+    else byNode.set(e.nodeKey, [i]);
+  });
+
+  for (const indices of byNode.values()) {
+    if (indices.length < 2) continue;
+    const box = ends[indices[0]];
+    const hw = box.w / 2;
+    const hh = box.h / 2;
+
+    interface Spaced {
+      i: number;
+      theta: number;
+      r: number;
+    }
+    const items: Spaced[] = [];
+    for (const i of indices) {
+      const e = ends[i];
+      const dx = e.x - e.cx;
+      const dy = e.y - e.cy;
+      const r = Math.hypot(dx, dy);
+      // Collapsed ends sit at the center (r≈0): no angle to spread.
+      if (r < 1) continue;
+      items.push({ i, theta: Math.atan2(dy, dx), r });
+    }
+    if (items.length < 2) continue;
+    items.sort((a, b) => a.theta - b.theta);
+
+    const n = items.length;
+    const req: number[] = new Array(n);
+    let total = 0;
+    for (let k = 0; k < n; k++) {
+      const a = items[k];
+      const b = items[(k + 1) % n];
+      // Arc angle that yields exactly `minSep` chord at the larger radius
+      // (c = 2r·sin(δ/2)); clamped so tiny radii ask for at most π.
+      const need = 2 * Math.asin(Math.min(minSep / (2 * Math.max(a.r, b.r)), 1));
+      req[k] = need;
+      total += need;
+    }
+    if (total > SPREAD_TAU) {
+      // More demand than the circle holds: scale every requirement so
+      // they exactly tile the circle instead of churning.
+      const scale = SPREAD_TAU / total;
+      for (let k = 0; k < n; k++) req[k] *= scale;
+    }
+
+    // Single forward sweep: each end sits at its natural angle or just
+    // past its predecessor's required gap, whichever is further along.
+    for (let k = 0; k < n - 1; k++) {
+      const floor = items[k].theta + req[k];
+      if (items[k + 1].theta < floor) items[k + 1].theta = floor;
+    }
+    // If the chain overran the circle, shift it rigidly back so the
+    // wrap gap meets its requirement. Gaps are shift-invariant, so
+    // every internal gap stays satisfied; when the (scaled) demands
+    // exactly tile the circle this yields exact equal spacing.
+    const overrun =
+      items[n - 1].theta + req[n - 1] - items[0].theta - SPREAD_TAU;
+    if (overrun > 0) {
+      for (const it of items) it.theta -= overrun;
+    }
+
+    for (const it of items) {
+      const ux = Math.cos(it.theta);
+      const uy = Math.sin(it.theta);
+      const tx = Math.abs(ux) > 1e-9 ? hw / Math.abs(ux) : Infinity;
+      const ty = Math.abs(uy) > 1e-9 ? hh / Math.abs(uy) : Infinity;
+      const t = Math.min(tx, ty) + gap;
+      out[it.i] = { x: box.cx + ux * t, y: box.cy + uy * t };
+    }
+  }
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Marker budget for short lines
+// ---------------------------------------------------------------------------
+
+/**
+ * Line length (in SVG units) one full arrowhead reaches back from its
+ * vertex: the marker viewport is 10 wide with refX 9, and markerUnits
+ * default to strokeWidth, so a head occupies 9 × strokeWidth of line.
+ */
+export const FULL_MARKER_REACH = 9;
+/** Same for the 0.6× small variant (6-wide viewport, refX 5.4). */
+export const SMALL_MARKER_REACH = 5.4;
+/** Minimum bare line kept visible between arrowheads / behind a tail. */
+export const MARKER_END_PAD = 3;
+
+/**
+ * Keep the two arrowheads of a double-headed line from intersecting
+ * when the spread line is shorter than both marker reaches (adjacent
+ * nodes — no endpoint placement can stretch the line further).
+ * Single-headed lines pass through untouched: a lone head can overhang
+ * the source node slightly but never another arrowhead. Small-variant
+ * ids are derived by suffixing `-sm` (matching the `<defs>` ids).
+ */
+export function fitMarkersToLength(
+  len: number,
+  strokeWidth: number,
+  markerStart: string | undefined,
+  markerEnd: string | undefined,
+): { markerStart?: string; markerEnd?: string } {
+  if (!markerStart || !markerEnd) return { markerStart, markerEnd };
+  const toSmall = (m: string) => m.replace(/\)$/, "-sm)");
+  const full = FULL_MARKER_REACH * strokeWidth;
+  const small = SMALL_MARKER_REACH * strokeWidth;
+  if (len >= 2 * full + MARKER_END_PAD) return { markerStart, markerEnd };
+  if (len >= 2 * small + MARKER_END_PAD) {
+    return { markerStart: toSmall(markerStart), markerEnd: toSmall(markerEnd) };
+  }
+  // Even small heads would collide: keep the target head only.
+  if (len >= full + MARKER_END_PAD) return { markerStart: undefined, markerEnd };
+  return { markerStart: undefined, markerEnd: toSmall(markerEnd) };
+}
+
+// ---------------------------------------------------------------------------
+// Cross-node head separation (tip-space relaxation)
+// ---------------------------------------------------------------------------
+
+export interface HeadLineInput {
+  /** Stable id (draft key) for deterministic ordering. */
+  key: string;
+  /** Start node body + current endpoint. */
+  start: EdgeEndInput;
+  /** End node body + current endpoint. */
+  end: EdgeEndInput;
+  strokeWidth: number;
+  hasStartHead: boolean;
+  hasEndHead: boolean;
+  /**
+   * Head direction follows an orthogonal L-path (final segment) rather
+   * than the straight center line. Mesh edges in orthogonal layout
+   * render as L-paths whose heads point along the final axis-aligned
+   * segment; modelling the straight-line direction instead would miss
+   * their real (and miss fake) collisions.
+   */
+  lPathHeads?: boolean;
+}
+
+/** A head triangle: [tip, baseCornerA, baseCornerB]. */
+export type HeadTriangle = [
+  [number, number],
+  [number, number],
+  [number, number],
+];
+
+/**
+ * Full-size marker head triangle for a line end. The tip sits 1 marker
+ * unit past the vertex along the line; the base sits 9 units back with
+ * ±3.5 units half-height (`flip` selects the start head, which points
+ * back along the line). Marker units scale with strokeWidth.
+ */
+export function markerHeadTriangle(
+  x: number,
+  y: number,
+  ux: number,
+  uy: number,
+  strokeWidth: number,
+  flip: boolean,
+  small = false,
+): HeadTriangle {
+  const reach = small ? SMALL_MARKER_REACH : FULL_MARKER_REACH;
+  const over = small ? 0.6 : 1;
+  const half = small ? 2.1 : 3.5;
+  const sx = flip ? -ux : ux;
+  const sy = flip ? -uy : uy;
+  const tip: [number, number] = [
+    x + sx * strokeWidth * over,
+    y + sy * strokeWidth * over,
+  ];
+  const bx = x - sx * reach * strokeWidth;
+  const by = y - sy * reach * strokeWidth;
+  return [
+    tip,
+    [bx - sy * half * strokeWidth, by + sx * half * strokeWidth],
+    [bx + sy * half * strokeWidth, by - sx * half * strokeWidth],
+  ];
+}
+
+function segmentsCross(
+  p1: [number, number],
+  p2: [number, number],
+  p3: [number, number],
+  p4: [number, number],
+): boolean {
+  const d =
+    (p2[0] - p1[0]) * (p4[1] - p3[1]) - (p2[1] - p1[1]) * (p4[0] - p3[0]);
+  if (Math.abs(d) < 1e-9) return false;
+  const t =
+    ((p3[0] - p1[0]) * (p4[1] - p3[1]) - (p3[1] - p1[1]) * (p4[0] - p3[0])) / d;
+  const u =
+    ((p3[0] - p1[0]) * (p2[1] - p1[1]) - (p3[1] - p1[1]) * (p2[0] - p1[0])) / d;
+  // Boundary counts: grouping is conservative (a mere kiss still fans
+  // out), and exact touching is measure-zero in rendered geometry.
+  return t >= -1e-9 && t <= 1 + 1e-9 && u >= -1e-9 && u <= 1 + 1e-9;
+}
+
+function pointInTriangle(
+  p: [number, number],
+  t: HeadTriangle,
+): boolean {
+  const [a, b, c] = t;
+  const s1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+  const s2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
+  const s3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
+  return (
+    (s1 >= 0 && s2 >= 0 && s3 >= 0) || (s1 <= 0 && s2 <= 0 && s3 <= 0)
+  );
+}
+
+/** Head-triangle intersection, boundary included (see segmentsCross):
+ *  separation treats even a mere kiss as a collision, which is safe. */
+export function headTrianglesIntersect(
+  a: HeadTriangle,
+  b: HeadTriangle,
+): boolean {
+  for (const p of a) if (pointInTriangle(p, b)) return true;
+  for (const p of b) if (pointInTriangle(p, a)) return true;
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      if (segmentsCross(a[i], a[(i + 1) % 3], b[j], b[(j + 1) % 3]))
+        return true;
+    }
+  }
+  return false;
+}
+
+/** Border step (SVG units) of one tip-relaxation push. Decays as
+ *  TIP_PUSH_STEP/(1+round/6) so late rounds settle small residuals
+ *  instead of overshooting them. */
+const TIP_PUSH_STEP = 3;
+/** Max relaxation rounds; early exit when no heads intersect. */
+const TIP_RELAX_ROUNDS = 16;
+/** Macro passes (fresh walk budgets per pass). */
+const TIP_MACRO_PASSES = 12;
+/** Max net drift from the original port (ping-ponging must not burn budget). */
+const TIP_MAX_WALK = 18;
+/** Max angular walk from the original port (keeps the facing side).
+ *  π allows walking to any side when the natural side is too crowded
+ *  for all the heads it carries; net-walk caps bound the detour. */
+const TIP_MAX_BEND = Math.PI;
+/** Minimum tip-distance gain for a push to be worth making. Small
+ *  positive value: lateral separation of nearly parallel heads shows
+ *  up only second-order in tip distance, so the bar must sit below
+ *  that (~0.4 for a full step) or those moves never happen. Net-walk
+ *  caps bound the total churn instead. */
+const TIP_MIN_GAIN = 0.1;
+
+/**
+ * Push apart arrowheads of different lines whose (full-size) triangles
+ * intersect — typically one source fanning out to adjacent targets,
+ * where per-node port spreading cannot help because the colliding
+ * heads sit on different node bodies.
+ *
+ * Each round rebuilds every head triangle from the current endpoints,
+ * collects intersecting cross-line pairs in deterministic order, and
+ * walks both tips apart along their node borders (re-projected onto
+ * the border+gap contour, so ends stay valid without re-trimming).
+ * Same-line head pairs are left alone — fitMarkersToLength owns those.
+ * Up to three macro passes run back-to-back with fresh per-endpoint
+ * budgets: a pass can stall on residual pairs after spending its budget
+ * elsewhere, and re-running from the settled state then finishes the
+ * job. Bounded, deterministic, and usually a no-op (early exit).
+ */
+export function separateHeadTips(
+  lines: readonly HeadLineInput[],
+): { start: { x: number; y: number }; end: { x: number; y: number } }[] {
+  interface Moved {
+    cx: number;
+    cy: number;
+    hw: number;
+    hh: number;
+    x: number;
+    y: number;
+    ox: number;
+    oy: number;
+    theta0: number;
+  }
+  const asMoved = (e: EdgeEndInput): Moved => ({
+    cx: e.cx,
+    cy: e.cy,
+    hw: e.w / 2,
+    hh: e.h / 2,
+    x: e.x,
+    y: e.y,
+    ox: e.x,
+    oy: e.y,
+    theta0: Math.atan2(e.y - e.cy, e.x - e.cx),
+  });
+  const wrapAngle = (a: number): number => {
+    while (a > Math.PI) a -= 2 * Math.PI;
+    while (a < -Math.PI) a += 2 * Math.PI;
+    return a;
+  };
+
+  // Walk endpoint m one step along its border away from point q.
+  // The gain is measured at the re-projected border point (not the raw
+  // tangent step, whose off-border component re-projection would erase):
+  // only moves that truly grow the tip distance are applied. Net
+  // displacement is capped so ping-ponging between two neighbours
+  // cannot burn the budget, and walks stay on the facing side.
+  const pushApart = (
+    m: Moved,
+    qx: number,
+    qy: number,
+    step: number,
+  ): boolean => {
+    const dx = m.x - m.cx;
+    const dy = m.y - m.cy;
+    const r = Math.hypot(dx, dy);
+    if (!(r >= 1)) return false;
+    const tx = -dy / r;
+    const ty = dx / r;
+    const away = (m.x - qx) * tx + (m.y - qy) * ty >= 0 ? 1 : -1;
+    const before = Math.hypot(m.x - qx, m.y - qy);
+    for (const sgn of [away, -away]) {
+      const nx = m.x + tx * sgn * step;
+      const ny = m.y + ty * sgn * step;
+      const theta = Math.atan2(ny - m.cy, nx - m.cx);
+      if (Math.abs(wrapAngle(theta - m.theta0)) > TIP_MAX_BEND) continue;
+      const ux2 = Math.cos(theta);
+      const uy2 = Math.sin(theta);
+      const reachX = Math.abs(ux2) > 1e-9 ? m.hw / Math.abs(ux2) : Infinity;
+      const reachY = Math.abs(uy2) > 1e-9 ? m.hh / Math.abs(uy2) : Infinity;
+      const t = Math.min(reachX, reachY) + BORDER_GAP;
+      const px = m.cx + ux2 * t;
+      const py = m.cy + uy2 * t;
+      if (Math.hypot(px - m.ox, py - m.oy) > TIP_MAX_WALK) continue;
+      if (Math.hypot(px - qx, py - qy) - before < TIP_MIN_GAIN * (step / TIP_PUSH_STEP)) continue;
+      m.x = px;
+      m.y = py;
+      return true;
+    }
+    return false;
+  };
+
+  const keyToIndex = new Map(lines.map((l, i) => [l.key, i]));
+  // Current endpoint positions, carried across macro rounds.
+  const cur = lines.map((l) => ({
+    sx: l.start.x,
+    sy: l.start.y,
+    ex: l.end.x,
+    ey: l.end.y,
+  }));
+  // Macro rounds: one relaxation pass usually converges, but a pass can
+  // stall with residual pairs when early moves burn the net-walk
+  // budget on pairs that a later pass resolves cheaply from the new
+  // positions. Re-running from the settled state (fresh budgets) then
+  // finishes the job; TIP_MACRO_PASSES passes bound the total work.
+  for (let macro = 0; macro < TIP_MACRO_PASSES; macro++) {
+    const starts: Moved[] = lines.map((l, i) =>
+      asMoved({ ...l.start, x: cur[i].sx, y: cur[i].sy }),
+    );
+    const ends: Moved[] = lines.map((l, i) =>
+      asMoved({ ...l.end, x: cur[i].ex, y: cur[i].ey }),
+    );
+    let converged = false;
+    for (let round = 0; round < TIP_RELAX_ROUNDS; round++) {
+      interface Head {
+        key: string;
+        tag: "s" | "e";
+        tri: HeadTriangle;
+      }
+      const heads: Head[] = [];
+      lines.forEach((l, i) => {
+        const s = starts[i];
+        const e = ends[i];
+        const dx = e.x - s.x;
+        const dy = e.y - s.y;
+        const len = Math.hypot(dx, dy);
+        if (!(len > 0)) return;
+        // Orthogonal L-paths head along the final axis-aligned segment
+        // (horizontal unless the path is near-straight), not the diagonal.
+        let ux = dx / len;
+        let uy = dy / len;
+        if (l.lPathHeads && Math.abs(dx) >= 4 && Math.abs(dy) >= 4) {
+          ux = Math.sign(dx);
+          uy = 0;
+        }
+        if (l.hasStartHead)
+          heads.push({
+            key: l.key,
+            tag: "s",
+            tri: markerHeadTriangle(s.x, s.y, ux, uy, l.strokeWidth, true),
+          });
+        if (l.hasEndHead)
+          heads.push({
+            key: l.key,
+            tag: "e",
+            tri: markerHeadTriangle(e.x, e.y, ux, uy, l.strokeWidth, false),
+          });
+      });
+      const pairs: [Head, Head][] = [];
+      for (let i = 0; i < heads.length; i++) {
+        for (let j = i + 1; j < heads.length; j++) {
+          if (heads[i].key === heads[j].key) continue;
+          if (headTrianglesIntersect(heads[i].tri, heads[j].tri))
+            pairs.push([heads[i], heads[j]]);
+        }
+      }
+      if (pairs.length === 0) {
+        converged = true;
+        break;
+      }
+      pairs.sort((a, b) =>
+        a[0].key < b[0].key
+          ? -1
+          : a[0].key > b[0].key
+            ? 1
+            : a[1].key < b[1].key
+              ? -1
+              : a[1].key > b[1].key
+                ? 1
+                : a[0].tag < b[0].tag
+                  ? -1
+                  : a[0].tag > b[0].tag
+                    ? 1
+                    : a[1].tag < b[1].tag
+                      ? -1
+                      : a[1].tag > b[1].tag
+                        ? 1
+                        : 0,
+      );
+      const endOf = (h: Head): Moved => {
+        const i = keyToIndex.get(h.key)!;
+        return h.tag === "s" ? starts[i] : ends[i];
+      };
+      const step = TIP_PUSH_STEP / (1 + round / 6);
+      for (const [ha, hb] of pairs) {
+        const ma = endOf(ha);
+        const mb = endOf(hb);
+        pushApart(ma, mb.x, mb.y, step);
+        pushApart(mb, ma.x, ma.y, step);
+      }
+  }
+    // Write the macro's settled positions back; a following macro (if
+    // needed) re-runs grouping and walking from here with fresh
+    // per-endpoint budgets.
+    for (let i = 0; i < lines.length; i++) {
+      cur[i].sx = starts[i].x;
+      cur[i].sy = starts[i].y;
+      cur[i].ex = ends[i].x;
+      cur[i].ey = ends[i].y;
+    }
+    if (converged) break;
+  }
+
+  return lines.map((_, i) => ({
+    start: { x: cur[i].sx, y: cur[i].sy },
+    end: { x: cur[i].ex, y: cur[i].ey },
+  }));
 }

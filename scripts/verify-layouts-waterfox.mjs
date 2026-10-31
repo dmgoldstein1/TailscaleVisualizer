@@ -2,6 +2,10 @@
 /**
  * Headless-Waterfox verification (via geckodriver + W3C WebDriver).
  *
+ * Part of the GRAPH_LEGIBILITY.md contract — mirrors
+ * scripts/verify-layouts.mjs. Do not weaken these assertions —
+ * fix the layout code instead.
+ *
  * Mirrors scripts/verify-layouts.mjs: for every layout it checks
  *   1. no visible SVG text overlaps any other visible SVG text,
  *   2. no visible SVG text overlaps any node disc,
@@ -14,6 +18,9 @@
  */
 const WD = "http://localhost:4444";
 const BASE = process.env.BASE_URL ?? "http://localhost:5001";
+const WATERFOX_BIN =
+  process.env.WATERFOX_BIN ??
+  "/Applications/Waterfox.app/Contents/MacOS/waterfox";
 const SHOTS = process.env.SHOTS_DIR ?? "/tmp/topo-shots-waterfox";
 
 const { mkdirSync, writeFileSync } = await import("node:fs");
@@ -29,7 +36,13 @@ const LAYOUTS = [
   "constraint",
   "community",
   "matrix",
-];
+].filter((l) => {
+  const only = (process.env.ONLY ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return only.length === 0 || only.includes(l);
+});
 const AGGREGATE_EXTRA = new Set(["force", "compound"]);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -50,7 +63,7 @@ const sessionId = await wd("POST", "/session", {
     alwaysMatch: {
       browserName: "firefox",
       "moz:firefoxOptions": {
-        binary: "/Applications/Waterfox.app/Contents/MacOS/waterfox",
+        binary: WATERFOX_BIN,
         args: ["-headless"],
       },
     },
@@ -104,16 +117,29 @@ const SCAN_SCRIPT = `
     }
     return {texts: texts, discs: []};
   }
-  const texts = [...document.querySelectorAll('[data-testid="topology-svg"] text')]
+  const svg = document.querySelector('[data-testid="topology-svg"]');
+  const ctm = svg.getScreenCTM();
+  const mapBox = (b) => {
+    const p1 = new DOMPoint(b.x, b.y).matrixTransform(ctm);
+    const p2 = new DOMPoint(b.x + b.width, b.y + b.height).matrixTransform(ctm);
+    return { x: Math.min(p1.x, p2.x), y: Math.min(p1.y, p2.y),
+             w: Math.abs(p2.x - p1.x), h: Math.abs(p2.y - p1.y) };
+  };
+  const texts = [...svg.querySelectorAll("text")]
     .filter((el) => !el.hasAttribute("data-inside"))
-    .map((el) => ({el: el, r: R(el.getBoundingClientRect())}))
-    .filter((e) => e.r.w > 0.5 && e.r.h > 0.5)
-    .map((e) => ({t: (e.el.textContent || "").trim().slice(0, 40),
-                   kind: e.el.getAttribute("data-label") || "?",
-                   r: e.r}));
-  const discs = [...document.querySelectorAll('[data-testid="topology-svg"] g.network-node circle')]
-    .map((el) => R(el.getBoundingClientRect()))
-    .filter((r) => r.w > 0 && r.h > 0);
+    .map((el) => {
+      let r;
+      try { r = mapBox(el.getBBox()); } catch (e) { return null; }
+      return (r.w > 0.5 && r.h > 0.5)
+        ? {t: (el.textContent || "").trim().slice(0, 40),
+           kind: el.getAttribute("data-label") || "?",
+           r: { x: r.x, y: r.y, w: r.w, h: r.h }}
+        : null;
+    })
+    .filter((e) => e !== null);
+  const discs = [...svg.querySelectorAll("g.network-node rect")]
+    .map((el) => { let r; try { r = mapBox(el.getBBox()); } catch (e) { return null; } return r; })
+    .filter((r) => r && r.w > 0 && r.h > 0);
   return {texts: texts, discs: discs};
 `;
 
@@ -137,6 +163,110 @@ function findViolations({ texts, discs }, eps = 2) {
   }
   return out;
 }
+
+// Arrowheads must never intersect — across different lines or the two
+// heads of one short double-headed line (mirrors verify-layouts.mjs).
+function headTriangle(x, y, ux, uy, sw, small, flip) {
+  const reach = small ? 5.4 : 9;
+  const over = small ? 0.6 : 1;
+  const half = small ? 2.1 : 3.5;
+  const sx = flip ? -ux : ux;
+  const sy = flip ? -uy : uy;
+  return [
+    [x + sx * sw * over, y + sy * sw * over],
+    [x - sx * sw * reach - sy * sw * half, y - sy * sw * reach + sx * sw * half],
+    [x - sx * sw * reach + sy * sw * half, y - sy * sw * reach - sx * sw * half],
+  ];
+}
+
+function segCross(p1, p2, p3, p4) {
+  const d = (p2[0] - p1[0]) * (p4[1] - p3[1]) - (p2[1] - p1[1]) * (p4[0] - p3[0]);
+  if (Math.abs(d) < 1e-9) return false;
+  const t =
+    ((p3[0] - p1[0]) * (p4[1] - p3[1]) - (p3[1] - p1[1]) * (p4[0] - p3[0])) / d;
+  const u =
+    ((p3[0] - p1[0]) * (p2[1] - p1[1]) - (p3[1] - p1[1]) * (p2[0] - p1[0])) / d;
+  return t > 1e-9 && t < 1 - 1e-9 && u > 1e-9 && u < 1 - 1e-9;
+}
+
+function pointInTri(p, t) {
+  const q = (a, b) =>
+    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+  const s1 = q(t[0], t[1]);
+  const s2 = q(t[1], t[2]);
+  const s3 = q(t[2], t[0]);
+  return (s1 > 0 && s2 > 0 && s3 > 0) || (s1 < 0 && s2 < 0 && s3 < 0);
+}
+
+function headsIntersect(a, b) {
+  for (const p of a) if (pointInTri(p, b)) return true;
+  for (const p of b) if (pointInTri(p, a)) return true;
+  for (let i = 0; i < 3; i++)
+    for (let j = 0; j < 3; j++)
+      if (segCross(a[i], a[(i + 1) % 3], b[j], b[(j + 1) % 3])) return true;
+  return false;
+}
+
+const HEADS_SCRIPT = `
+  const svg = document.querySelector('[data-testid="topology-svg"]');
+  if (!svg) return [];
+  const heads = [];
+  const pushHead = (x, y, dx, dy, sw, small, flip, line) => {
+    const len = Math.hypot(dx, dy);
+    if (!(len > 0)) return;
+    heads.push({x: x, y: y, ux: dx / len, uy: dy / len, sw: sw, small: small, flip: flip, line: line});
+  };
+  for (const ln of svg.querySelectorAll("line.network-connection")) {
+    const x1 = +ln.getAttribute("x1");
+    const y1 = +ln.getAttribute("y1");
+    const x2 = +ln.getAttribute("x2");
+    const y2 = +ln.getAttribute("y2");
+    const sw = +ln.getAttribute("stroke-width") || 1;
+    const ms = ln.getAttribute("marker-start");
+    const me = ln.getAttribute("marker-end");
+    const id = x1.toFixed(1) + "," + y1.toFixed(1) + "->" + x2.toFixed(1) + "," + y2.toFixed(1);
+    if (ms) pushHead(x1, y1, x2 - x1, y2 - y1, sw, ms.includes("-sm"), true, id);
+    if (me) pushHead(x2, y2, x2 - x1, y2 - y1, sw, me.includes("-sm"), false, id);
+  }
+  for (const p of svg.querySelectorAll("path.network-connection")) {
+    const me = p.getAttribute("marker-end");
+    const ms = p.getAttribute("marker-start");
+    if (!me && !ms) continue;
+    const nums = (p.getAttribute("d") || "").match(/-?\\d+(\\.\\d+)?/g);
+    if (!nums || nums.length < 4) continue;
+    const v = nums.map(Number);
+    const x2 = v[v.length - 2];
+    const y2 = v[v.length - 1];
+    const x1 = v[v.length - 4];
+    const y1 = v[v.length - 3];
+    const sw = +p.getAttribute("stroke-width") || 1;
+    const id = "path:" + x1.toFixed(1) + "," + y1.toFixed(1) + "->" + x2.toFixed(1) + "," + y2.toFixed(1);
+    if (ms) pushHead(x1, y1, x2 - x1, y2 - y1, sw, ms.includes("-sm"), true, id);
+    if (me) pushHead(x2, y2, x2 - x1, y2 - y1, sw, me.includes("-sm"), false, id);
+  }
+  return heads;
+`;
+
+function findHeadViolations(heads) {
+  const tris = heads.map((h) => ({
+    tri: headTriangle(h.x, h.y, h.ux, h.uy, h.sw, h.small, h.flip),
+    line: h.line,
+  }));
+  const out = [];
+  for (let i = 0; i < tris.length; i++) {
+    for (let j = i + 1; j < tris.length; j++) {
+      if (headsIntersect(tris[i].tri, tris[j].tri)) {
+        out.push(`HEAD/HEAD ${tris[i].line} ↔ ${tris[j].line}`);
+      }
+    }
+  }
+  return out;
+}
+
+// Radial/bundled pack node bodies on top of each other for dense
+// tailnets, so head clearance is unachievable there (mirrors
+// verify-layouts.mjs).
+const HEAD_CHECK_SKIP = new Set(["radial", "bundled"]);
 
 async function waitFor(selector, timeoutMs) {
   const start = Date.now();
@@ -163,6 +293,30 @@ async function getTransform(isMatrix) {
   );
 }
 
+async function findDragOrigin(isMatrix, box) {
+  return api.exec(
+    `const m = arguments[0], box = arguments[1];
+     const root = m ? document.querySelector('[data-testid="matrix-viewport"]').parentElement : null;
+     const fracs = [0.2, 0.35, 0.5, 0.65, 0.8];
+     for (const fx of fracs) {
+       for (const fy of fracs) {
+         const x = box.x + box.w * fx, y = box.y + box.h * fy;
+         const el = document.elementFromPoint(x, y);
+         if (!el) continue;
+         if (m) {
+           if (el.closest("button")) continue;
+           if (root && root.contains(el)) return {x: x, y: y};
+         } else {
+           if (el.closest(".network-node")) continue;
+           if (el.closest('[data-testid="topology-svg"]')) return {x: x, y: y};
+         }
+       }
+     }
+     return null;`,
+    [isMatrix, box],
+  );
+}
+
 async function testPanZoom(isMatrix) {
   const box = await api.exec(
     `const el = ${isMatrix ? `document.querySelector('[data-testid="matrix-viewport"]').parentElement` : `document.querySelector('[data-testid="topology-svg"]')`};
@@ -184,9 +338,12 @@ async function testPanZoom(isMatrix) {
   await sleep(800);
   const zoomed = await getTransform(isMatrix);
   if (zoomed === before) return "wheel zoom did not change transform";
-  // Background drag.
-  const sx = Math.round(box.x + box.w * 0.3);
-  const sy = Math.round(box.y + box.h * 0.3);
+  // Pan via background drag (a drag starting on a node would move the
+  // node instead of panning — find a true background point first).
+  const origin = await findDragOrigin(isMatrix, box);
+  if (!origin) return "no background drag origin found";
+  const sx = Math.round(origin.x);
+  const sy = Math.round(origin.y);
   await api.actions([
     {
       type: "pointer",
@@ -228,13 +385,20 @@ for (const layout of LAYOUTS) {
       `  [${layout}] texts=${scan.texts.length} discs=${scan.discs.length}`,
     );
 
+    if (!isMatrix && !HEAD_CHECK_SKIP.has(layout)) {
+      const heads = await api.exec(HEADS_SCRIPT, []);
+      const headViolations = findHeadViolations(heads);
+      errors.push(...headViolations.slice(0, 12));
+      console.log(`  [${layout}] heads=${heads.length}`);
+    }
+
     const pz = await testPanZoom(isMatrix);
     if (pz) errors.push(`PAN/ZOOM: ${pz}`);
 
     if (AGGREGATE_EXTRA.has(layout)) {
       const clicked = await api.exec(
         `const sw = [...document.querySelectorAll('[role="switch"]')]
-           .find((el) => (el.getAttribute("aria-label") || "").includes("Aggregate"));
+           .find((el) => (el.getAttribute("aria-label") || "").includes("Summarize"));
          if (sw) { sw.click(); return true; } return false;`,
       );
       if (clicked) {
@@ -257,6 +421,14 @@ for (const layout of LAYOUTS) {
     failures += 1;
     console.log(`❌ ${layout}: ${errors.length} problem(s)`);
     for (const e of errors.slice(0, 12)) console.log(`     - ${e}`);
+    // Dump measured geometry for diagnosis.
+    try {
+      const scan = await api.exec(SCAN_SCRIPT, [isMatrix]);
+      writeFileSync(
+        `${SHOTS}/${layout}.geometry.json`,
+        JSON.stringify(scan, null, 1),
+      );
+    } catch {}
   } else {
     console.log(`✅ ${layout}: no overlaps, pan+zoom OK`);
   }

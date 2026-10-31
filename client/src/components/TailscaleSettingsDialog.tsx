@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { KeyRound, Eye, EyeOff } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { parseTailnetInput } from "@shared/tailnet";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -19,6 +20,7 @@ import {
 interface TailscaleConfigStatus {
   configured: boolean;
   source: "browser" | "environment" | "none";
+  credentialType: "apiKey" | "oauth" | null;
   hasApiKey: boolean;
   tailnet: string | null;
   keyLast4: string | null;
@@ -36,7 +38,10 @@ export function TailscaleSettingsDialog({
   onClose,
 }: TailscaleSettingsDialogProps) {
   const { toast } = useToast();
+  const [authType, setAuthType] = useState<"apiKey" | "oauth">("apiKey");
   const [apiKey, setApiKey] = useState("");
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
   const [tailnet, setTailnet] = useState("");
   const [showSecret, setShowSecret] = useState(false);
 
@@ -44,28 +49,63 @@ export function TailscaleSettingsDialog({
     queryKey: ["/api/config/tailscale"],
   });
 
-  // Prefill the tailnet when the dialog opens; the secret itself is
-  // never sent back to the browser, so the key field always starts empty.
+  // Prefill the tailnet and credential style when the dialog opens; the
+  // secret itself is never sent back to the browser, so credential fields
+  // always start empty. A stored "-" tailnet means "auto" (OAuth shorthand)
+  // and is shown as blank.
   useEffect(() => {
     if (isOpen) {
       setApiKey("");
+      setClientId("");
+      setClientSecret("");
       setShowSecret(false);
-      if (status?.tailnet) {
+      if (status?.credentialType === "oauth") {
+        setAuthType("oauth");
+      } else if (status?.credentialType === "apiKey") {
+        setAuthType("apiKey");
+      }
+      if (status?.tailnet && status.tailnet !== "-") {
         setTailnet(status.tailnet);
+      } else {
+        setTailnet("");
       }
       void refetch();
     }
-  }, [isOpen, status?.tailnet, refetch]);
+  }, [isOpen, status?.tailnet, status?.credentialType, refetch]);
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      apiRequest("PUT", "/api/config/tailscale", { apiKey, tailnet }),
+    // The server normalizes again, but send the parsed tailnet so the
+    // success path and error messages already reflect what is stored.
+    mutationFn: () => {
+      const normalizedTailnet = parseTailnetInput(tailnet);
+      const body =
+        authType === "oauth"
+          ? {
+              type: "oauth" as const,
+              clientId: clientId.trim(),
+              clientSecret: clientSecret.trim(),
+              // Tailnet is optional for OAuth: omit it to use the `-`
+              // shorthand (the token already belongs to one tailnet).
+              ...(normalizedTailnet ? { tailnet: normalizedTailnet } : {}),
+            }
+          : {
+              type: "apiKey" as const,
+              apiKey,
+              tailnet: normalizedTailnet,
+            };
+      return apiRequest("PUT", "/api/config/tailscale", body);
+    },
     onSuccess: async () => {
       toast({
         title: "Credentials saved",
-        description: "Tailscale API key verified and network refreshed.",
+        description:
+          authType === "oauth"
+            ? "Tailscale OAuth client verified and network refreshed."
+            : "Tailscale API key verified and network refreshed.",
       });
       setApiKey("");
+      setClientId("");
+      setClientSecret("");
       await queryClient.invalidateQueries({
         queryKey: ["/api/network/topology"],
       });
@@ -109,9 +149,16 @@ export function TailscaleSettingsDialog({
   });
 
   const canSave =
-    apiKey.trim().length >= 10 &&
-    tailnet.trim().length > 0 &&
+    (authType === "oauth"
+      ? clientId.trim().length >= 4 && clientSecret.trim().length >= 10
+      : apiKey.trim().length >= 10 &&
+        parseTailnetInput(tailnet).length > 0) &&
     !saveMutation.isPending;
+
+  // Live feedback when a full device name was detected and shortened.
+  const parsedTailnet = parseTailnetInput(tailnet);
+  const showParsedNote =
+    tailnet.trim().length > 0 && parsedTailnet !== tailnet.trim();
 
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>
@@ -122,8 +169,9 @@ export function TailscaleSettingsDialog({
             Tailscale connection
           </DialogTitle>
           <DialogDescription>
-            Enter your Tailscale API credentials. They are kept in server
-            memory only and never stored on disk.
+            Connect with a Tailscale API key or a scoped OAuth client.
+            Credentials are kept in server memory only and never stored
+            on disk.
           </DialogDescription>
         </DialogHeader>
 
@@ -135,6 +183,7 @@ export function TailscaleSettingsDialog({
                 {status.source === "browser"
                   ? "Configured in browser"
                   : "Configured via environment"}
+                {status.credentialType === "oauth" ? " · OAuth" : ""}
                 {status.keyLast4 ? ` ••••${status.keyLast4}` : ""}
               </Badge>
             ) : (
@@ -142,28 +191,105 @@ export function TailscaleSettingsDialog({
             )}
           </div>
 
-          <div className="space-y-2">
-            <Label htmlFor="tailscale-api-key">API key</Label>
-            <Input
-              id="tailscale-api-key"
-              type={showSecret ? "text" : "password"}
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="tskey-api-…"
-              autoComplete="off"
-              spellCheck={false}
-            />
-            <div className="flex items-center space-x-2">
-              <Checkbox
-                id="show-tailscale-secret"
-                checked={showSecret}
-                onCheckedChange={(checked) => setShowSecret(checked === true)}
-              />
-              <label htmlFor="show-tailscale-secret" className="text-sm">
-                Make secret visible
-              </label>
-            </div>
+          <div
+            className="flex gap-2"
+            role="radiogroup"
+            aria-label="Credential type"
+          >
+            <Button
+              type="button"
+              size="sm"
+              variant={authType === "apiKey" ? "default" : "outline"}
+              className="flex-1"
+              aria-checked={authType === "apiKey"}
+              role="radio"
+              onClick={() => setAuthType("apiKey")}
+            >
+              API key
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={authType === "oauth" ? "default" : "outline"}
+              className="flex-1"
+              aria-checked={authType === "oauth"}
+              role="radio"
+              onClick={() => setAuthType("oauth")}
+            >
+              OAuth client
+            </Button>
           </div>
+
+          {authType === "apiKey" ? (
+            <div className="space-y-2">
+              <Label htmlFor="tailscale-api-key">API key</Label>
+              <Input
+                id="tailscale-api-key"
+                type={showSecret ? "text" : "password"}
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder="tskey-api-…"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <div className="flex items-center space-x-2">
+                <Checkbox
+                  id="show-tailscale-secret"
+                  checked={showSecret}
+                  onCheckedChange={(checked) => setShowSecret(checked === true)}
+                />
+                <label htmlFor="show-tailscale-secret" className="text-sm">
+                  Make secret visible
+                </label>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="space-y-2">
+                <Label htmlFor="tailscale-oauth-client-id">Client ID</Label>
+                <Input
+                  id="tailscale-oauth-client-id"
+                  type="text"
+                  value={clientId}
+                  onChange={(e) => setClientId(e.target.value)}
+                  placeholder="your-oauth-client-id"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="tailscale-oauth-client-secret">
+                  Client secret
+                </Label>
+                <Input
+                  id="tailscale-oauth-client-secret"
+                  type={showSecret ? "text" : "password"}
+                  value={clientSecret}
+                  onChange={(e) => setClientSecret(e.target.value)}
+                  placeholder="tskey-client-…"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <div className="flex items-center space-x-2">
+                  <Checkbox
+                    id="show-tailscale-secret"
+                    checked={showSecret}
+                    onCheckedChange={(checked) =>
+                      setShowSecret(checked === true)
+                    }
+                  />
+                  <label htmlFor="show-tailscale-secret" className="text-sm">
+                    Make secret visible
+                  </label>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Admin console → Trust credentials → OAuth. The server
+                  exchanges these for short-lived access tokens (a
+                  read-only client covers the whole dashboard).
+                </p>
+              </div>
+            </div>
+          )}
 
           <div className="space-y-2">
             <Label htmlFor="tailscale-tailnet">Tailnet name</Label>
@@ -172,14 +298,34 @@ export function TailscaleSettingsDialog({
               type="text"
               value={tailnet}
               onChange={(e) => setTailnet(e.target.value)}
-              placeholder="your-tailnet"
+              placeholder={
+                authType === "oauth"
+                  ? "optional for OAuth (defaults to the token's tailnet)"
+                  : "your-tailnet or device.your-tailnet.ts.net"
+              }
               autoComplete="off"
               spellCheck={false}
             />
-            <p className="text-xs text-muted-foreground">
-              Found in the admin console URL or your device hostnames
-              (device.your-tailnet.ts.net).
-            </p>
+            {showParsedNote ? (
+              <p
+                className="text-xs text-muted-foreground"
+                data-testid="tailnet-parsed-note"
+              >
+                Full device name detected — will connect to tailnet:{" "}
+                <span className="font-mono font-medium text-foreground">
+                  {parsedTailnet}
+                </span>
+              </p>
+            ) : authType === "oauth" ? (
+              <p className="text-xs text-muted-foreground">
+                Leave blank to use the tailnet the OAuth token belongs to.
+              </p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Found in the admin console URL or your device hostnames
+                (device.your-tailnet.ts.net).
+              </p>
+            )}
           </div>
 
           <div className="flex items-center gap-2 pt-2">

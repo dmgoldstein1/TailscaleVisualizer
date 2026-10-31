@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ZoomIn, ZoomOut, Maximize2, RotateCcw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ZoomIn, ZoomOut, Maximize2, RotateCcw, Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import {
+  Tooltip,
+  TooltipTrigger,
+  TooltipContent,
+} from "@/components/ui/tooltip";
 import {
   Select,
   SelectContent,
@@ -15,28 +20,98 @@ import {
   VIEW_W,
   VIEW_H,
   LAYOUTS,
-  LABEL_FONT_SIZE,
-  boxIsFree,
+  NODE_NAME_FONT_SIZE,
+  NODE_IP_FONT_SIZE,
+  NODE_NAME_LINE_H,
+  NODE_IP_LINE_H,
   computeLayout,
   neighborsOf,
   orthogonalPath,
   bundledPath,
+  trimLineToNodes,
   aggregateEdges,
   groupKeyFor,
-  placeLabels,
+  groupLabelFor,
+  groupCodeFor,
   estimateTextWidth,
-  labelBoxHeight,
   nudgeBadgeCenter,
+  measureNodeBox,
+  nodeFirstBaseline,
+  ACL_SPEC_PALETTE,
+  groupAclSpecs,
+  aclSpecLabel,
+  assignAclSpecColors,
+  parallelEdgeOffset,
+  shiftPairPerpendicular,
+  spreadEdgeEnds,
+  fitMarkersToLength,
+  separateHeadTips,
+  markerHeadTriangle,
+  headTrianglesIntersect,
+  type HeadTriangle,
+  type EdgeEndInput,
   type LayoutMode,
-  type ObstacleDisc,
+  type LayoutResult,
   type ObstacleRect,
+  type XY,
 } from "@/lib/graphLayouts";
-import type { Device, Connection } from "@shared/schema";
+import type { Device, Connection, AclLink } from "@shared/schema";
+
+/** Minimum chord distance between two edge attachment points on the
+ *  same node border. Sized above the widest stroke-scaled arrowhead
+ *  (marker 7 wide × strokeWidth 2 = 14): parallel arrivals sharing a
+ *  node need the full head width plus margin, or their bodies overlap
+ *  no matter how tip relaxation nudges them. Hub nodes with more ends
+ *  than the circle holds fall back to equal spacing in the spreader. */
+const EDGE_END_MIN_SEP = 16;
+
+/** One rendered edge line with anti-overlap-spread endpoints. */
+interface RenderedEdgeLine {
+  key: string;
+  kind: "mesh" | "acl" | "spec";
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  stroke: string;
+  strokeWidth: number;
+  strokeDasharray: string;
+  markerStart?: string;
+  markerEnd?: string;
+  opacity: number;
+  title: string | null;
+}
 
 interface NetworkTopologyProps {
   devices: Device[];
   connections: Connection[];
+  /** Directed permitted pairs from the tailnet ACL policy (empty if none). */
+  aclLinks: AclLink[];
+  /** Human-readable ACL caveats for the empty-state note. */
+  aclWarnings: string[];
+  /** ISO timestamp of the last successful ACL fetch, or null. */
+  aclUpdatedAt: string | null;
   onDeviceClick: (device: Device) => void;
+}
+
+/** Small ⓘ button showing its explanation as a hover tooltip. */
+function InfoTip({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          aria-label={label}
+          className="text-muted-foreground hover:text-foreground shrink-0"
+        >
+          <Info className="h-3.5 w-3.5" />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-xs">
+        {children}
+      </TooltipContent>
+    </Tooltip>
+  );
 }
 
 interface PositionedDevice extends Device {
@@ -48,27 +123,9 @@ const MIN_SCALE = 0.5;
 const MAX_SCALE = 2.5;
 const CLICK_DRAG_THRESHOLD_PX = 5;
 
-// A persisted position is only reused when it actually falls inside the
-// viewBox — legacy rows store pixel-space coordinates that would otherwise
-// render nodes off-canvas (invisible and unclickable).
-// (Plain boolean, not a type guard: Device.x/y are typed non-null, so the
-// false branch would otherwise narrow to `never`.)
-function hasUsablePosition(d: Device): boolean {
-  return (
-    typeof d.x === "number" &&
-    typeof d.y === "number" &&
-    d.x >= 0 &&
-    d.x <= VIEW_W &&
-    d.y >= 0 &&
-    d.y <= VIEW_H
-  );
-}
-
-function nodeRadius(d: Device): number {
-  if (d.isCoordinator) return 30;
-  if (d.deviceType === "server") return 25;
-  if (d.deviceType === "mobile") return 20;
-  return 22;
+/** Canonical key for an unordered device pair. */
+function pairKeyOf(a: number, b: number): string {
+  return a < b ? `${a}>${b}` : `${b}>${a}`;
 }
 
 /** Initial visualization method; `?layout=<id>` deep-links a specific view. */
@@ -81,6 +138,9 @@ function initialLayoutMode(): LayoutMode {
 export function NetworkTopology({
   devices,
   connections,
+  aclLinks,
+  aclWarnings,
+  aclUpdatedAt,
   onDeviceClick,
 }: NetworkTopologyProps) {
   const svgRef = useRef<SVGSVGElement>(null);
@@ -117,27 +177,16 @@ export function NetworkTopology({
       }
     | null
   >(null);
+  // Set when the user takes control of the camera (pan / zoom / node
+  // drag). Automatic fits never run while it is set; switching methods
+  // or tailnet membership resets it along with the view.
+  const userMovedRef = useRef(false);
   // Set when a pointer gesture turned into a drag — next click is swallowed
   const suppressClickRef = useRef(false);
   const stateRef = useRef({ scale, pan });
   stateRef.current = { scale, pan };
 
-  // Device type emojis
-  const getDeviceEmoji = (deviceType: string, isCoordinator: boolean) => {
-    if (isCoordinator) return "🔗";
-    switch (deviceType) {
-      case "desktop":
-        return "💻";
-      case "mobile":
-        return "📱";
-      case "server":
-        return "🖥️";
-      default:
-        return "📟";
-    }
-  };
-
-  // Status colors
+  // Status colors (nodes are rounded rects filled by status)
   const getStatusColor = (status: string) => {
     switch (status) {
       case "connected":
@@ -151,24 +200,147 @@ export function NetworkTopology({
     }
   };
 
+  // Picker chrome fades when idle so the graph shows through; it
+  // returns to full opacity while hovered or while its menu is open.
+  const [pickerHot, setPickerHot] = useState(false);
+  const [pickerMenuOpen, setPickerMenuOpen] = useState(false);
+
   // --- Layout computation -----------------------------------------------
   const expandedSet = useMemo(() => expanded, [expanded]);
-  const layoutResult = useMemo(
-    () => computeLayout(layoutMode, devices, connections, expandedSet),
-    [layoutMode, devices, connections, expandedSet],
+
+  // Only layout-relevant inputs may trigger a re-solve. Presence polls
+  // touch device.status every few hundred ms and every refresh re-creates
+  // the payload objects — neither may move a node. The cache key covers
+  // exactly what the layout consumes: visualization mode, device identity
+  // (name/IP affect measured body sizes), edge endpoint topology, and
+  // community collapse state. A device flipping online/offline therefore
+  // re-solves nothing, so its node holds its position while its color
+  // updates.
+  const layoutInputKey = useMemo(() => {
+    const devSig = devices
+      .map((d) => `${d.id}:${d.name}:${d.ipAddress}`)
+      .sort()
+      .join("|");
+    const edgeSig = [
+      ...new Set(
+        connections.map((c) => {
+          const a = Math.min(c.fromDeviceId, c.toDeviceId);
+          const b = Math.max(c.fromDeviceId, c.toDeviceId);
+          return `${a}-${b}`;
+        }),
+      ),
+    ]
+      .sort()
+      .join("|");
+    const collapseSig = [...expandedSet].sort().join(",");
+    return `${layoutMode}#${devSig}#${edgeSig}#${collapseSig}`;
+  }, [devices, connections, expandedSet, layoutMode]);
+
+  const [layoutNonce, setLayoutNonce] = useState(0);
+  const layoutCacheRef = useRef<{
+    key: string;
+    result: LayoutResult;
+  } | null>(null);
+  const layoutResult = useMemo(() => {
+    const cached = layoutCacheRef.current;
+    if (cached && cached.key === layoutInputKey) return cached.result;
+    // Incremental layout (§2E): the force solve is seeded from the
+    // previous arrangement, so genuine topology changes relax from where
+    // nodes already are. "Reset layout" clears the cache and the next
+    // solve starts from the deterministic circle instead.
+    const result = computeLayout(
+      layoutMode,
+      devices,
+      connections,
+      expandedSet,
+      VIEW_W,
+      VIEW_H,
+      (d) => measureNodeBox(d.name, d.ipAddress, true),
+      cached ? cached.result.positions : undefined,
+    );
+    layoutCacheRef.current = { key: layoutInputKey, result };
+    return result;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layoutInputKey, layoutNonce, devices, connections, expandedSet, layoutMode]);
+
+  // --- Node motion smoothing --------------------------------------------
+  // When a fresh layout result places nodes differently, interpolate the
+  // rendered bases from the previous arrangement to the target so real
+  // topology changes glide instead of teleporting. Pointer gestures win:
+  // grabbing a node snaps the tween so dragging tracks the cursor 1:1.
+  const NODE_TWEEN_MS = 450;
+  const [smoothPositions, setSmoothPositions] = useState<Map<number, XY>>(
+    () => new Map(),
   );
+  const smoothRef = useRef<Map<number, XY>>(smoothPositions);
+  smoothRef.current = smoothPositions;
+  const tweenRafRef = useRef<number | null>(null);
+
+  const snapTweenNow = useCallback(() => {
+    if (tweenRafRef.current !== null) cancelAnimationFrame(tweenRafRef.current);
+    tweenRafRef.current = null;
+    const snap = new Map(layoutResult.positions);
+    smoothRef.current = snap;
+    setSmoothPositions(snap);
+  }, [layoutResult]);
+
+  const restartNodeTween = useCallback(() => {
+    const targets = layoutResult.positions;
+    if (gestureRef.current) {
+      // A gesture is in flight: render the target as-is, never animate
+      // anything under the user's hand.
+      snapTweenNow();
+      return;
+    }
+    const from = smoothRef.current;
+    let needsTween = from.size !== targets.size;
+    if (!needsTween) {
+      for (const [id, p] of targets) {
+        const f = from.get(id);
+        if (!f || Math.abs(f.x - p.x) > 0.01 || Math.abs(f.y - p.y) > 0.01) {
+          needsTween = true;
+          break;
+        }
+      }
+    }
+    if (!needsTween) return;
+    if (tweenRafRef.current !== null) cancelAnimationFrame(tweenRafRef.current);
+    const startTime = performance.now();
+    const tick = (now: number) => {
+      const t = Math.min(1, (now - startTime) / NODE_TWEEN_MS);
+      const e = 1 - (1 - t) * (1 - t); // ease-out quad
+      const mid = new Map<number, XY>();
+      for (const [id, p] of targets) {
+        const f = from.get(id) ?? p;
+        mid.set(id, { x: f.x + (p.x - f.x) * e, y: f.y + (p.y - f.y) * e });
+      }
+      smoothRef.current = mid;
+      setSmoothPositions(mid);
+      tweenRafRef.current = t < 1 ? requestAnimationFrame(tick) : null;
+    };
+    tweenRafRef.current = requestAnimationFrame(tick);
+  }, [layoutResult, snapTweenNow]);
+
+  useEffect(() => {
+    restartNodeTween();
+    return () => {
+      if (tweenRafRef.current !== null) cancelAnimationFrame(tweenRafRef.current);
+    };
+  }, [restartNodeTween]);
 
   // Stable incremental layout (§2E): manual drag offsets survive data
-  // refreshes and mode switches. Stored DB coordinates are honored in
-  // force mode (the free-form canvas); every other mode recomputes so
-  // switching methods visibly changes the picture.
+  // refreshes and mode switches; layout solves are cached against
+  // layout-relevant inputs (above) and re-solves are seeded from the
+  // previous force arrangement, so presence flaps never move nodes and
+  // genuine re-layouts are tweened via smoothPositions, not snapped.
   const positionedDevices: PositionedDevice[] = useMemo(() => {
     return devices.map((d) => {
-      let base = layoutResult.positions.get(d.id);
-      if (!base) base = { x: VIEW_W / 2, y: VIEW_H / 2 };
-      if (layoutMode === "force" && hasUsablePosition(d)) {
-        base = { x: d.x, y: d.y };
-      }
+      const base =
+        smoothPositions.get(d.id) ??
+        layoutResult.positions.get(d.id) ?? {
+          x: VIEW_W / 2,
+          y: VIEW_H / 2,
+        };
       const offset = nodeOffsets.get(d.id);
       return {
         ...d,
@@ -176,7 +348,7 @@ export function NetworkTopology({
         layoutY: base.y + (offset?.y ?? 0),
       };
     });
-  }, [devices, layoutResult, nodeOffsets, layoutMode]);
+  }, [devices, layoutResult, nodeOffsets, smoothPositions]);
 
   const deviceById = useMemo(
     () => new Map(positionedDevices.map((d) => [d.id, d])),
@@ -220,6 +392,22 @@ export function NetworkTopology({
     [groups, communityOf, deviceById],
   );
 
+  // Short display name for an aggregation group key, e.g.
+  // "Servers" or "Cluster 1" — used in summary badges and hull tags.
+  const groupShortName = useCallback(
+    (group: string): string => {
+      if (groups) {
+        const g = groups.find(
+          (gr) => `group:${gr.id}` === group || `comm:${gr.id}` === group,
+        );
+        if (g) return g.label.split(" · ")[0];
+      }
+      if (group.startsWith("type:")) return groupLabelFor(group.slice(5));
+      return group;
+    },
+    [groups],
+  );
+
   const centroidOf = useCallback(
     (group: string): { x: number; y: number } => {
       if (groups) {
@@ -256,7 +444,148 @@ export function NetworkTopology({
     return aggregateEdges(connections, groupOf, centroidOf);
   }, [aggregationActive, connections, groupOf, centroidOf]);
 
-  // Individual edges to draw: hide inter-group links when they are
+  // --- Permitted-vs-forbidden edge classification --------------------
+  // Every visible unordered device pair falls in one bucket:
+  //  - unrestricted (or no ACL data): the normal gray mesh edge; a pair
+  //    with any unrestricted rule renders this way even if further
+  //    specific rules also name it, since those add nothing;
+  //  - mesh + NOT permitted: not drawn at all — the mesh assumption
+  //    would overstate what the ACL allows, so those lines are omitted
+  //    (and counted in the picker note below);
+  //  - permitted only for specific traffic: NO gray line — instead one
+  //    colored parallel line per distinct `proto:ports` spec so e.g.
+  //    tcp:2222 and tcp:2223 render as two distinguishable lines
+  //    (solid when the pair has a live mesh link, dashed when idle);
+  //  - permitted but no mesh edge (offline/idle peer) and unrestricted:
+  //    blue dashed directed edge with arrowheads showing the allowed
+  //    direction(s).
+  interface AclDir {
+    from: number;
+    to: number;
+    via: string;
+    ports: string;
+    proto: string;
+    detail?: string;
+  }
+  interface AclPair {
+    a: number;
+    b: number;
+    dirs: AclDir[];
+  }
+
+  const idByTailscaleId = useMemo(
+    () => new Map(positionedDevices.map((d) => [d.tailscaleId, d.id] as const)),
+    [positionedDevices],
+  );
+
+  const permittedPairs = useMemo(() => {
+    const m = new Map<string, AclPair>();
+    for (const link of aclLinks) {
+      const fromId = idByTailscaleId.get(link.fromTailscaleId);
+      const toId = idByTailscaleId.get(link.toTailscaleId);
+      if (fromId === undefined || toId === undefined) continue;
+      if (isHiddenByCollapse(fromId) || isHiddenByCollapse(toId)) continue;
+      const [a, b] =
+        fromId < toId ? [fromId, toId] : [toId, fromId];
+      const key = `${a}>${b}`;
+      let pair = m.get(key);
+      if (!pair) {
+        pair = { a, b, dirs: [] };
+        m.set(key, pair);
+      }
+      const dir = {
+        from: fromId,
+        to: toId,
+        via: link.via,
+        ports: link.ports,
+        proto: link.proto,
+        ...(link.detail === undefined ? {} : { detail: link.detail }),
+      };
+      if (
+        !pair.dirs.some(
+          (d) =>
+            d.from === dir.from &&
+            d.to === dir.to &&
+            d.via === dir.via &&
+            d.ports === dir.ports &&
+            d.proto === dir.proto,
+        )
+      ) {
+        pair.dirs.push(dir);
+      }
+    }
+    return m;
+  }, [aclLinks, idByTailscaleId, isHiddenByCollapse]);
+
+  const hasAclData = aclUpdatedAt !== null;
+
+  // Pairs with specific-only traffic get colored lines; ssh-auth lines
+  // are always listed (see groupAclSpecs) even when an unrestricted
+  // grant also covers the pair. Absent key ⇒ the pair renders as the
+  // standard gray mesh edge.
+  const pairSpecInfo = useMemo(() => {
+    const m = new Map<
+      string,
+      { specs: { key: string; dirs: AclDir[] }[]; unrestricted: boolean }
+    >();
+    for (const pair of permittedPairs.values()) {
+      const { specs, unrestricted } = groupAclSpecs(pair.dirs);
+      if (specs.length > 0) {
+        m.set(`${pair.a}>${pair.b}`, { specs, unrestricted });
+      }
+    }
+    return m;
+  }, [permittedPairs]);
+
+  // Deterministic spec colors across the whole view.
+  const specColors = useMemo(
+    () =>
+      assignAclSpecColors(
+        [...pairSpecInfo.values()].flatMap((p) => p.specs.map((s) => s.key)),
+      ),
+    [pairSpecInfo],
+  );
+  const usedSpecColorIdxs = useMemo(
+    () => new Set(specColors.indices.values()),
+    [specColors],
+  );
+
+  // Visible mesh pairs (same visibility rules as the individual edges,
+  // ignoring the aggregation hiding, which is applied separately).
+  const meshPairs = useMemo(() => {
+    const m = new Map<string, number[]>();
+    for (const c of connections) {
+      const from = deviceById.get(c.fromDeviceId);
+      const to = deviceById.get(c.toDeviceId);
+      if (!from || !to) continue;
+      if (isHiddenByCollapse(from.id) || isHiddenByCollapse(to.id)) continue;
+      const key = pairKeyOf(from.id, to.id);
+      const list = m.get(key);
+      if (list) list.push(c.id);
+      else m.set(key, [c.id]);
+    }
+    return m;
+  }, [connections, deviceById, isHiddenByCollapse]);
+
+  // Mesh pairs the ACL forbids. Only meaningful with policy data.
+  const forbiddenPairKeys = useMemo(() => {
+    if (!hasAclData) return new Set<string>();
+    return new Set(
+      [...meshPairs.keys()].filter((k) => !permittedPairs.has(k)),
+    );
+  }, [hasAclData, meshPairs, permittedPairs]);
+
+  const forbiddenConnIds = useMemo(
+    () =>
+      new Set(
+        [...forbiddenPairKeys].flatMap((k) => meshPairs.get(k) ?? []),
+      ),
+    [forbiddenPairKeys, meshPairs],
+  );
+
+  // Individual edges to draw: forbidden pairs are omitted entirely (a
+  // missing line *is* the statement — the mesh must not overstate what
+  // the ACL allows). Otherwise hide inter-group links when they are
   // represented by an aggregate edge, and hide links touching collapsed
   // members (their supernode edge stands in).
   const individualEdges = useMemo(() => {
@@ -266,11 +595,19 @@ export function NetworkTopology({
       if (!from || !to) return false;
       if (isHiddenByCollapse(c.fromDeviceId) || isHiddenByCollapse(c.toDeviceId))
         return false;
+      if (forbiddenConnIds.has(c.id)) return false;
       if (aggregationActive && groupOf(c.fromDeviceId) !== groupOf(c.toDeviceId))
         return false;
       return true;
     });
-  }, [connections, deviceById, isHiddenByCollapse, aggregationActive, groupOf]);
+  }, [
+    connections,
+    deviceById,
+    isHiddenByCollapse,
+    aggregationActive,
+    groupOf,
+    forbiddenConnIds,
+  ]);
 
   const focusSet = useMemo(() => {
     if (!focusOn || focusId === null) return null;
@@ -279,42 +616,134 @@ export function NetworkTopology({
 
   const activeLayout = LAYOUTS.find((l) => l.id === layoutMode)!;
 
-  // Semantic zoom (§2D): detail level follows the zoom factor.
-  const showLabels = scale > 0.6;
+  // Semantic zoom (§2D): the IP line inside each node appears when zoomed in.
   const showDetails = scale >= 1.35;
-
-  // --- Label deconfliction: no text on text, no text on nodes. ---------
-  // Node discs + supernode discs are obstacles; group pills and edge-count
-  // badges are fixed rects that labels must also avoid. Anything without a
-  // free slot is hidden (the node keeps a <title> tooltip + click modal).
-  const degreeOf = useMemo(() => {
-    const m = new Map<number, number>();
-    for (const c of connections) {
-      m.set(c.fromDeviceId, (m.get(c.fromDeviceId) ?? 0) + 1);
-      m.set(c.toDeviceId, (m.get(c.toDeviceId) ?? 0) + 1);
-    }
-    return m;
-  }, [connections]);
 
   const collapsedSupernodes = useMemo(() => {
     if (layoutMode !== "community" || !groups) return [];
     return groups.filter((g) => collapsedGroupIds.has(g.id));
   }, [layoutMode, groups, collapsedGroupIds]);
 
-  const discs: ObstacleDisc[] = useMemo(
+  // --- Node bodies: rounded rects sized to the wrapped short name. -----
+  // The name lives *inside* its node, so device captions can never
+  // overlap each other or other nodes. The IP address joins the box as
+  // an extra line once zoomed in (semantic zoom). When links are
+  // summarized in a layout without visible containers, each node also
+  // carries a one-letter group tag on its first line (legend below).
+  const showGroupCodes = aggregationActive && !groups;
+
+  const nodeBoxOf = useMemo(() => {
+    const m = new Map<number, ReturnType<typeof measureNodeBox>>();
+    for (const d of visibleDevices) {
+      m.set(
+        d.id,
+        measureNodeBox(
+          d.name,
+          d.ipAddress,
+          showDetails && layoutMode !== "matrix",
+          showGroupCodes ? groupCodeFor(d.deviceType) : undefined,
+        ),
+      );
+    }
+    return m;
+  }, [visibleDevices, showDetails, layoutMode, showGroupCodes]);
+
+  // Legend data for the group tags (flat summarized views only).
+  const presentGroups = useMemo(() => {
+    const order = ["server", "desktop", "mobile", "other"];
+    const seen = new Set(
+      positionedDevices.map((d) => groupKeyFor(d)),
+    );
+    return order
+      .filter((k) => seen.has(k))
+      .map((k) => ({ code: groupCodeFor(k), name: groupLabelFor(k) }));
+  }, [positionedDevices]);
+
+  // Supernode bodies, likewise sized to their caption text.
+  const superBoxOf = useMemo(() => {
+    const m = new Map<string, { w: number; h: number }>();
+    for (const g of collapsedSupernodes) {
+      m.set(g.id, {
+        w: estimateTextWidth(g.label, NODE_NAME_FONT_SIZE) + 30,
+        h: 40,
+      });
+    }
+    return m;
+  }, [collapsedSupernodes]);
+
+  // Node/supernode body rects, keyed for hull building and badge trim.
+  const nodeRectOf = useMemo(() => {
+    const m = new Map<number, ObstacleRect>();
+    for (const d of visibleDevices) {
+      const b = nodeBoxOf.get(d.id)!;
+      m.set(d.id, {
+        x: d.layoutX - b.w / 2,
+        y: d.layoutY - b.h / 2,
+        w: b.w,
+        h: b.h,
+      });
+    }
+    return m;
+  }, [visibleDevices, nodeBoxOf]);
+
+  const nodeRects: ObstacleRect[] = useMemo(
     () => [
-      ...visibleDevices.map((d) => ({
-        x: d.layoutX,
-        y: d.layoutY,
-        r: nodeRadius(d),
-      })),
-      ...collapsedSupernodes.map((g) => ({
-        x: g.x + g.w / 2,
-        y: g.y + g.h / 2,
-        r: 34,
-      })),
+      ...nodeRectOf.values(),
+      ...collapsedSupernodes.map((g) => {
+        const b = superBoxOf.get(g.id)!;
+        const cx = g.x + g.w / 2;
+        const cy = g.y + g.h / 2;
+        return { x: cx - b.w / 2, y: cy - b.h / 2, w: b.w, h: b.h };
+      }),
     ],
-    [visibleDevices, collapsedSupernodes],
+    [nodeRectOf, collapsedSupernodes, superBoxOf],
+  );
+
+  const membersOf = useCallback(
+    (group: string): number[] => {
+      if (groups) {
+        const g = groups.find(
+          (gr) => `group:${gr.id}` === group || `comm:${gr.id}` === group,
+        );
+        if (g) return g.memberIds;
+      }
+      return positionedDevices
+        .filter((d) => groupOf(d.id) === group)
+        .map((d) => d.id);
+    },
+    [groups, positionedDevices, groupOf],
+  );
+
+  // Representative endpoint for a summary line: the member carrying the
+  // most links to the other side, so the thick line always touches real
+  // nodes instead of dangling at a region border. Collapsed members share
+  // their supernode's centroid, which keeps collapsed views connected.
+  const portFor = useCallback(
+    (group: string, other: string): { x: number; y: number } => {
+      let best: number | null = null;
+      let bestN = -1;
+      for (const m of membersOf(group)) {
+        if (!deviceById.has(m)) continue;
+        let n = 0;
+        for (const c of connections) {
+          if (
+            (c.fromDeviceId === m && groupOf(c.toDeviceId) === other) ||
+            (c.toDeviceId === m && groupOf(c.fromDeviceId) === other)
+          )
+            n++;
+        }
+        if (n > bestN || (n === bestN && (best === null || m < best))) {
+          bestN = n;
+          best = m;
+        }
+      }
+      if (best !== null) {
+        const p = deviceById.get(best)!;
+        return { x: p.layoutX, y: p.layoutY };
+      }
+      return centroidOf(group);
+    },
+    [membersOf, deviceById, connections, groupOf, centroidOf],
   );
 
   const groupPillOf = useMemo(() => {
@@ -330,112 +759,56 @@ export function NetworkTopology({
 
   const badgeLayout = useMemo(() => {
     if (!aggregationActive) return [];
+    // Node bodies are the only text-adjacent obstacles left now that
+    // device captions live inside their own nodes.
+    const baseObstacles: ObstacleRect[] = [...nodeRects];
+    // Place badges one by one so later badges also clear earlier ones.
+    const placedRects: ObstacleRect[] = [];
     return aggregated.map((a) => {
+      const fromName = groupShortName(a.fromGroup);
+      const toName = groupShortName(a.toGroup);
+      const route = `${fromName} ↔ ${toName}`;
       const text = `${a.count} link${a.count === 1 ? "" : "s"}`;
-      const pillW = estimateTextWidth(text, 11) + 22;
-      const pillH = labelBoxHeight(11) + 10;
-      const c = nudgeBadgeCenter(
-        (a.x1 + a.x2) / 2,
-        (a.y1 + a.y2) / 2,
-        a.x1,
-        a.y1,
-        a.x2,
-        a.y2,
-        pillW,
-        pillH,
-        discs,
-      );
+      const pillW =
+        Math.max(
+          estimateTextWidth(route, 10),
+          estimateTextWidth(text, 11),
+        ) + 26;
+      const pillH = 44;
+      // Port to port: the thick line dives under both endpoint node
+      // bodies, so it always reads as connected to real nodes.
+      const p1 = portFor(a.fromGroup, a.toGroup);
+      const p2 = portFor(a.toGroup, a.fromGroup);
+      const mx = (p1.x + p2.x) / 2;
+      const my = (p1.y + p2.y) / 2;
+      const c = nudgeBadgeCenter(mx, my, pillW, pillH, [], [
+        ...baseObstacles,
+        ...placedRects,
+      ]);
+      const rect = {
+        x: c.x - pillW / 2,
+        y: c.y - pillH / 2,
+        w: pillW,
+        h: pillH,
+      } as ObstacleRect;
+      if (c.placed) placedRects.push(rect);
       return {
         ...a,
+        route,
         text,
         pillW,
         pillH,
+        placed: c.placed,
+        tx1: p1.x,
+        ty1: p1.y,
+        tx2: p2.x,
+        ty2: p2.y,
         cx: c.x,
         cy: c.y,
-        rect: {
-          x: c.x - pillW / 2,
-          y: c.y - pillH / 2,
-          w: pillW,
-          h: pillH,
-        } as ObstacleRect,
+        rect,
       };
     });
-  }, [aggregationActive, aggregated, discs]);
-
-  const placements = useMemo(() => {
-    if (layoutMode === "matrix") return new Map();
-    const specs = [
-      ...visibleDevices.map((d) => ({
-        key: `node:${d.id}`,
-        x: d.layoutX,
-        y: d.layoutY,
-        r: nodeRadius(d),
-        text: d.name,
-        priority: (d.isCoordinator ? 1000 : 10) + (degreeOf.get(d.id) ?? 0),
-      })),
-      ...collapsedSupernodes.map((g) => ({
-        key: `super:${g.id}`,
-        x: g.x + g.w / 2,
-        y: g.y + g.h / 2,
-        r: 34,
-        text: g.label,
-        priority: 5,
-      })),
-    ];
-    return placeLabels(
-      specs,
-      discs,
-      [...groupPillOf.values(), ...badgeLayout.map((b) => b.rect)],
-      LABEL_FONT_SIZE,
-    );
-  }, [
-    layoutMode,
-    visibleDevices,
-    collapsedSupernodes,
-    discs,
-    groupPillOf,
-    badgeLayout,
-    degreeOf,
-  ]);
-
-  // IP sub-labels stack under default below-node labels when there is room.
-  const subLabels = useMemo(() => {
-    const out = new Map<number, { x: number; y: number }>();
-    if (!showLabels || !showDetails || layoutMode === "matrix") return out;
-    const occupied: ObstacleRect[] = [
-      ...groupPillOf.values(),
-      ...badgeLayout.map((b) => b.rect),
-    ];
-    for (const p of placements.values()) {
-      if (p.visible)
-        occupied.push({ x: p.boxX, y: p.boxY, w: p.boxW, h: p.boxH });
-    }
-    for (const d of visibleDevices) {
-      const p = placements.get(`node:${d.id}`);
-      if (!p?.visible || p.leader) continue;
-      const w = estimateTextWidth(d.ipAddress, 10);
-      const h = labelBoxHeight(10);
-      const box: ObstacleRect = {
-        x: p.x - w / 2,
-        y: p.boxY + p.boxH + 2,
-        w,
-        h,
-      };
-      if (!boxIsFree(box, occupied, discs)) continue;
-      occupied.push(box);
-      out.set(d.id, { x: p.x, y: box.y + h * 0.82 });
-    }
-    return out;
-  }, [
-    showLabels,
-    showDetails,
-    layoutMode,
-    groupPillOf,
-    badgeLayout,
-    placements,
-    visibleDevices,
-    discs,
-  ]);
+  }, [aggregationActive, aggregated, nodeRects, groupShortName, portFor]);
 
   const toggleCommunity = useCallback((groupId: string) => {
     setExpanded((prev) => {
@@ -476,6 +849,7 @@ export function NetworkTopology({
       ) {
         g.moved = true;
         suppressClickRef.current = true;
+        userMovedRef.current = true;
       }
       if (!g.moved) return;
       const p = toSvgPoint(e.clientX, e.clientY);
@@ -535,8 +909,18 @@ export function NetworkTopology({
     e.preventDefault();
   };
 
-  const zoomAt = (clientX: number, clientY: number, factor: number) => {
-    const { scale: s, pan: p } = stateRef.current;
+  // Wheel zoom factor from the event magnitude so a single trackpad
+  // tick zooms a little and a fast flick zooms a lot (capped per event).
+  // Without this, devices that emit many small wheel events (or one
+  // event with a huge delta, as WebDriver does) compound 1.15^n and the
+  // view jumps wildly.
+  const wheelFactor = (e: WheelEvent) => {
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+    const f = Math.exp((-e.deltaY * unit) / 900);
+    return Math.min(1.3, Math.max(1 / 1.3, f));
+  };
+
+  const zoomAt = (clientX: number, clientY: number, factor: number) => {    const { scale: s, pan: p } = stateRef.current;
     const next = Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number((s * factor).toFixed(3))));
     if (next === s) return;
     // Keep the content point under the cursor stationary: t' = p0 - (s'/s)(p0 - t)
@@ -549,6 +933,7 @@ export function NetworkTopology({
   const handleZoomIn = () => {
     const el = containerRef.current;
     if (!el) return;
+    userMovedRef.current = true;
     const r = el.getBoundingClientRect();
     zoomAt(r.x + r.width / 2, r.y + r.height / 2, 1.2);
   };
@@ -556,18 +941,112 @@ export function NetworkTopology({
   const handleZoomOut = () => {
     const el = containerRef.current;
     if (!el) return;
+    userMovedRef.current = true;
     const r = el.getBoundingClientRect();
     zoomAt(r.x + r.width / 2, r.y + r.height / 2, 1 / 1.2);
   };
 
   const handleResetView = () => {
-    setScale(1);
-    setPan({ x: 0, y: 0 });
+    userMovedRef.current = false;
+    fitViewRef.current();
   };
 
   const handleResetLayout = () => {
     setNodeOffsets(new Map());
+    // Drop the incremental layout cache so the next solve starts from
+    // the deterministic circular seed — a true fresh arrangement. The
+    // ride there is tweened, so nodes glide back instead of snapping.
+    layoutCacheRef.current = null;
+    setLayoutNonce((n) => n + 1);
   };
+
+  // Fit the default view to the content: choose scale + pan so every
+  // node body is visible with padding. Runs on mount, visualization
+  // switch, and device-set change — never while panning/zooming/dragging.
+  // Worst-case (IP shown) boxes are measured so semantic zoom can never
+  // push content out of frame after fitting.
+  const fitView = useCallback(() => {
+    const svg = svgRef.current;
+    if (!svg || layoutMode === "matrix") return;
+    const r = svg.getBoundingClientRect();
+    const ctm = svg.getScreenCTM();
+    if (!ctm || r.width < 10 || r.height < 10) return;
+    // Screen px per viewBox unit (uniform under preserveAspectRatio).
+    const s0 = ctm.a;
+    if (!(s0 > 0)) return;
+    const PAD_PX = 80;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const eat = (x: number, y: number, w: number, h: number) => {
+      minX = Math.min(minX, x - w / 2);
+      minY = Math.min(minY, y - h / 2);
+      maxX = Math.max(maxX, x + w / 2);
+      maxY = Math.max(maxY, y + h / 2);
+    };
+    for (const d of positionedDevices) {
+      const b = measureNodeBox(d.name, d.ipAddress, true);
+      eat(d.layoutX, d.layoutY, b.w, b.h);
+    }
+    for (const g of collapsedSupernodes) {
+      const b = superBoxOf.get(g.id);
+      if (!b) continue;
+      eat(g.x + g.w / 2, g.y + g.h / 2, b.w, b.h);
+    }
+    if (!isFinite(minX)) return;
+    const bw = Math.max(1, maxX - minX);
+    const bh = Math.max(1, maxY - minY);
+    const next = Math.min(
+      MAX_SCALE,
+      Math.max(
+        MIN_SCALE,
+        Math.min(
+          (r.width - PAD_PX * 2) / (s0 * bw),
+          (r.height - PAD_PX * 2) / (s0 * bh),
+        ),
+      ),
+    );
+    // Center the content bbox on the viewport center.
+    const origin = toSvgPoint(r.x + r.width / 2, r.y + r.height / 2);
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    setScale(next);
+    setPan({ x: origin.x - next * cx, y: origin.y - next * cy });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [positionedDevices, superBoxOf, collapsedSupernodes, layoutMode, toSvgPoint]);
+  const fitViewRef = useRef(fitView);
+  fitViewRef.current = fitView;
+
+  // Device-set signature: refit when the tailnet membership changes, but
+  // not on every poll (same ids => same view, user pan/zoom untouched).
+  const deviceSignature = useMemo(
+    () =>
+      devices
+        .map((d) => d.id)
+        .sort((a, b) => a - b)
+        .join(","),
+    [devices],
+  );
+  useEffect(() => {
+    setNodeOffsets(new Map());
+    userMovedRef.current = false;
+    fitViewRef.current();
+  }, [layoutMode]);
+  useEffect(() => {
+    userMovedRef.current = false;
+    fitViewRef.current();
+  }, [deviceSignature]);
+  // Window resizes change the viewport geometry, which can strand content
+  // outside the visible area — refit, unless the user arranged the view
+  // themselves (their pan/zoom/drag wins over automation).
+  useEffect(() => {
+    const onResize = () => {
+      if (!userMovedRef.current) fitViewRef.current();
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   // Wheel zoom (native listener: React's onWheel is passive, we need preventDefault)
   useEffect(() => {
@@ -575,7 +1054,8 @@ export function NetworkTopology({
     if (!svg || layoutMode === "matrix") return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.15 : 1 / 1.15);
+      userMovedRef.current = true;
+      zoomAt(e.clientX, e.clientY, wheelFactor(e));
     };
     svg.addEventListener("wheel", onWheel, { passive: false });
     return () => svg.removeEventListener("wheel", onWheel);
@@ -607,6 +1087,9 @@ export function NetworkTopology({
 
   const onNodePointerDown = (e: React.PointerEvent, device: PositionedDevice) => {
     e.stopPropagation();
+    // Grabbing a node must track the cursor 1:1: finish any running
+    // position tween before the drag starts.
+    snapTweenNow();
     const p = toSvgPoint(e.clientX, e.clientY);
     const orig = nodeOffsets.get(device.id) ?? { x: 0, y: 0 };
     gestureRef.current = {
@@ -625,6 +1108,7 @@ export function NetworkTopology({
 
   const onGroupPointerDown = (e: React.PointerEvent, groupKey: string) => {
     e.stopPropagation();
+    snapTweenNow();
     const p = toSvgPoint(e.clientX, e.clientY);
     gestureRef.current = {
       kind: "node",
@@ -644,64 +1128,421 @@ export function NetworkTopology({
     focusSet !== null && !(focusSet.has(a) && focusSet.has(b));
   const nodeDimmed = (id: number) => focusSet !== null && !focusSet.has(id);
 
-  const renderEdge = (
-    key: string | number,
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number,
-    status: string,
-    dimmed: boolean,
-  ) => {
-    const stroke =
-      status === "active" ? "hsl(240, 5%, 65%)" : "hsl(240, 5%, 35%)";
-    const dash = status === "active" ? "none" : "5,5";
-    const opacity = dimmed ? 0.08 : 0.7;
-    if (layoutMode === "orthogonal") {
-      return (
-        <path
-          key={key}
-          d={orthogonalPath(x1, y1, x2, y2)}
-          fill="none"
-          stroke={stroke}
-          strokeWidth="2"
-          strokeDasharray={dash}
-          markerEnd="url(#arrowhead)"
-          opacity={opacity}
-          className="network-connection"
-        />
-      );
-    }
-    if (layoutMode === "bundled") {
-      return (
-        <path
-          key={key}
-          d={bundledPath(x1, y1, x2, y2)}
-          fill="none"
-          stroke={stroke}
-          strokeWidth="1.6"
-          strokeDasharray={dash}
-          opacity={dimmed ? 0.08 : 0.55}
-          className="network-connection"
-        />
-      );
-    }
-    return (
-      <line
-        key={key}
-        x1={x1}
-        y1={y1}
-        x2={x2}
-        y2={y2}
-        stroke={stroke}
-        strokeWidth="2"
-        strokeDasharray={dash}
-        markerEnd="url(#arrowhead)"
-        opacity={opacity}
-        className="network-connection"
-      />
-    );
+  // Human-readable ACL summary for a permitted pair, e.g.
+  // "laptop → server via acls[2] (tcp, ports 443); via ssh[0] as admin".
+  const describePermittedPair = (pair: {
+    a: number;
+    b: number;
+    dirs: AclDir[];
+  }): string => {
+    const nm = (id: number) => deviceById.get(id)?.name ?? `#${id}`;
+    const parts = pair.dirs.slice(0, 2).map((d) => {
+      const proto = d.proto && d.proto !== "*" ? `${d.proto} ` : "";
+      const ports =
+        d.ports && d.ports !== "*" ? `ports ${d.ports}` : null;
+      const qualifier = [proto + (ports ? ports : ""), d.detail]
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+      const suffix = qualifier ? ` (${qualifier})` : "";
+      return `${nm(d.from)} → ${nm(d.to)} via ${d.via}${suffix}`;
+    });
+    const more =
+      pair.dirs.length > 2 ? ` (+${pair.dirs.length - 2} more)` : "";
+    return `Permitted: ${parts.join("; ")}${more}`;
   };
+
+  // Every edge line in one list: gray mesh, blue unrestricted ACL, and
+  // colored spec parallels. Endpoints are trimmed to the node borders
+  // and then fanned out around each shared node (spreadEdgeEnds runs
+  // over ALL lines at once) so converging arrowheads and fan-out
+  // lines never overlap — the spread is geometry-only, so focusing or
+  // presence flaps never reposition a line. Marker heads are then
+  // fitted to the spread length (fitMarkersToLength) so the two heads
+  // of a short double-headed line never intersect either.
+  const edgeLines = useMemo<RenderedEdgeLine[]>(() => {
+    interface Draft {
+      key: string;
+      kind: RenderedEdgeLine["kind"];
+      start: EdgeEndInput;
+      end: EdgeEndInput;
+      stroke: string;
+      strokeWidth: number;
+      strokeDasharray: string;
+      markerStart?: string;
+      markerEnd?: string;
+      opacity: number;
+      title: string | null;
+    }
+    const drafts: Draft[] = [];
+
+    // 1) Standard gray mesh edges (ACL-covered specific-only pairs are
+    //    skipped — they render as colored parallels below).
+    for (const connection of individualEdges) {
+      const fromDevice = deviceById.get(connection.fromDeviceId);
+      const toDevice = deviceById.get(connection.toDeviceId);
+      if (!fromDevice || !toDevice) continue;
+      const fromBox = nodeBoxOf.get(connection.fromDeviceId);
+      const toBox = nodeBoxOf.get(connection.toDeviceId);
+      if (!fromBox || !toBox) continue;
+    const key = pairKeyOf(fromDevice.id, toDevice.id);
+    // Skip the gray mesh edge only for specific-only pairs (their
+    // colored parallels render below). Unrestricted pairs keep the
+    // gray line even when they also carry an ssh-auth line.
+    const specInfo = pairSpecInfo.get(key);
+    if (specInfo && !specInfo.unrestricted) continue;
+      // The rendered mesh edge is either permitted unrestrictedly
+      // (tooltip names the rules) or from a tailnet with no ACL data.
+      let title: string | null = null;
+      if (hasAclData) {
+        const pair = permittedPairs.get(key);
+        if (pair) title = describePermittedPair(pair);
+      }
+      const dimmed = edgeDimmed(connection.fromDeviceId, connection.toDeviceId);
+      const active = connection.status === "active";
+      const e = trimLineToNodes(
+        fromDevice.layoutX,
+        fromDevice.layoutY,
+        fromBox.w,
+        fromBox.h,
+        toDevice.layoutX,
+        toDevice.layoutY,
+        toBox.w,
+        toBox.h,
+      );
+      drafts.push({
+        key: `mesh-${connection.id}`,
+        kind: "mesh",
+        start: {
+          nodeKey: `n${fromDevice.id}`,
+          cx: fromDevice.layoutX,
+          cy: fromDevice.layoutY,
+          w: fromBox.w,
+          h: fromBox.h,
+          x: e.x1,
+          y: e.y1,
+        },
+        end: {
+          nodeKey: `n${toDevice.id}`,
+          cx: toDevice.layoutX,
+          cy: toDevice.layoutY,
+          w: toBox.w,
+          h: toBox.h,
+          x: e.x2,
+          y: e.y2,
+        },
+        stroke: active ? "hsl(240, 5%, 65%)" : "hsl(240, 5%, 35%)",
+        strokeWidth: 2,
+        strokeDasharray: active ? "none" : "5,5",
+        markerEnd: "url(#arrowhead)",
+        opacity: dimmed ? 0.08 : 0.7,
+        title,
+      });
+    }
+
+    // 2) Blue dashed ACL lines for unrestricted idle pairs (the gray
+    //    mesh edge already covers active pairs). Specific-only pairs
+    //    are skipped (their colored parallels render below), but
+    //    unrestricted pairs keep the blue line even when they also
+    //    carry an ssh-auth line.
+    for (const pair of permittedPairs.values()) {
+      const pairKey = `${pair.a}>${pair.b}`;
+      const specInfo = pairSpecInfo.get(pairKey);
+      if (specInfo && !specInfo.unrestricted) continue;
+      if (meshPairs.has(pairKey)) continue;
+      const aDev = deviceById.get(pair.a);
+      const bDev = deviceById.get(pair.b);
+      if (!aDev || !bDev) continue;
+      const aBox = nodeBoxOf.get(pair.a);
+      const bBox = nodeBoxOf.get(pair.b);
+      if (!aBox || !bBox) continue;
+      const fromFirst = pair.dirs.every((d) => d.from === pair.a);
+      const fromSecond = pair.dirs.every((d) => d.from === pair.b);
+      // Orient the line so a one-way edge points at its target.
+      const flip = !fromFirst && fromSecond;
+      const s = flip ? bDev : aDev;
+      const t = flip ? aDev : bDev;
+      const sBox = flip ? bBox : aBox;
+      const tBox = flip ? aBox : bBox;
+      const e = trimLineToNodes(
+        s.layoutX,
+        s.layoutY,
+        sBox.w,
+        sBox.h,
+        t.layoutX,
+        t.layoutY,
+        tBox.w,
+        tBox.h,
+      );
+      const bothWays =
+        pair.dirs.some((d) => d.from === pair.a) &&
+        pair.dirs.some((d) => d.from === pair.b);
+      const dimmed = edgeDimmed(pair.a, pair.b);
+      drafts.push({
+        key: `acl-${pairKey}`,
+        kind: "acl",
+        start: {
+          nodeKey: `n${s.id}`,
+          cx: s.layoutX,
+          cy: s.layoutY,
+          w: sBox.w,
+          h: sBox.h,
+          x: e.x1,
+          y: e.y1,
+        },
+        end: {
+          nodeKey: `n${t.id}`,
+          cx: t.layoutX,
+          cy: t.layoutY,
+          w: tBox.w,
+          h: tBox.h,
+          x: e.x2,
+          y: e.y2,
+        },
+        stroke: "hsl(217, 91%, 60%)",
+        strokeWidth: 1.5,
+        strokeDasharray: "6 3",
+        markerStart: bothWays ? "url(#arrowhead-acl-start)" : undefined,
+        markerEnd: "url(#arrowhead-acl)",
+        opacity: (dimmed ? 0.08 : 1) * 0.9,
+        title: describePermittedPair(pair),
+      });
+    }
+
+    // 3) Colored spec parallels: one line per distinct spec, fanned
+    //    into parallels around the a→b center line. This covers
+    //    specific-only pairs (solid when the pair has a live mesh link,
+    //    dashed when permitted but idle) as well as ssh-auth lines for
+    //    unrestricted pairs (ssh keeps its own line so Tailscale login
+    //    stays visible next to the gray "all traffic" edge).
+    for (const pair of permittedPairs.values()) {
+      const pairKey = `${pair.a}>${pair.b}`;
+      const info = pairSpecInfo.get(pairKey);
+      if (!info) continue;
+      const inMesh = meshPairs.has(pairKey);
+      const aDev = deviceById.get(pair.a);
+      const bDev = deviceById.get(pair.b);
+      if (!aDev || !bDev) continue;
+      const aBox = nodeBoxOf.get(pair.a);
+      const bBox = nodeBoxOf.get(pair.b);
+      if (!aBox || !bBox) continue;
+      const dimmed = edgeDimmed(pair.a, pair.b);
+      info.specs.forEach((spec, i) => {
+        const fromFirst = spec.dirs.some((d) => d.from === pair.a);
+        const fromSecond = spec.dirs.some((d) => d.from === pair.b);
+        // Orient the line so a one-way edge points at its target.
+        const flip = !fromFirst && fromSecond;
+        const bothWays = fromFirst && fromSecond;
+        const colorIdx = specColors.indices.get(spec.key)!;
+        const color = specColors.colors.get(spec.key)!;
+        // Offset both endpoints of the canonical a→b axis so the
+        // parallel lines stay parallel regardless of orientation.
+        const shifted = shiftPairPerpendicular(
+          aDev.layoutX,
+          aDev.layoutY,
+          bDev.layoutX,
+          bDev.layoutY,
+          parallelEdgeOffset(i, info.specs.length),
+        );
+        const sCx = flip ? shifted.bx : shifted.ax;
+        const sCy = flip ? shifted.by : shifted.ay;
+        const tCx = flip ? shifted.ax : shifted.bx;
+        const tCy = flip ? shifted.ay : shifted.by;
+        const sBox = flip ? bBox : aBox;
+        const tBox = flip ? aBox : bBox;
+        const sDev = flip ? bDev : aDev;
+        const tDev = flip ? aDev : bDev;
+        const e = trimLineToNodes(
+          sCx,
+          sCy,
+          sBox.w,
+          sBox.h,
+          tCx,
+          tCy,
+          tBox.w,
+          tBox.h,
+        );
+        drafts.push({
+          key: `spec-${pairKey}-${spec.key}`,
+          kind: "spec",
+          start: {
+            nodeKey: `n${sDev.id}`,
+            cx: sDev.layoutX,
+            cy: sDev.layoutY,
+            w: sBox.w,
+            h: sBox.h,
+            x: e.x1,
+            y: e.y1,
+          },
+          end: {
+            nodeKey: `n${tDev.id}`,
+            cx: tDev.layoutX,
+            cy: tDev.layoutY,
+            w: tBox.w,
+            h: tBox.h,
+            x: e.x2,
+            y: e.y2,
+          },
+          stroke: color,
+          strokeWidth: inMesh ? 2 : 1.5,
+          strokeDasharray: inMesh ? "none" : "6 3",
+          markerStart: bothWays
+            ? `url(#arrowhead-spec-${colorIdx}-s)`
+            : undefined,
+          markerEnd: `url(#arrowhead-spec-${colorIdx})`,
+          opacity: (dimmed ? 0.08 : 1) * 0.9,
+          title: describePermittedPair({
+            a: pair.a,
+            b: pair.b,
+            dirs: spec.dirs,
+          }),
+        });
+      });
+    }
+
+    // Spread runs BEFORE tip separation: same-node minimums rotate fan
+    // lines substantially, so collision grouping must see post-spread
+    // geometry to match what actually renders. Tip separation moves
+    // ends along borders, so no second spread pass is needed.
+    const spreadInto = (pts: { x: number; y: number }[]) => {
+      for (let i = 0; i < drafts.length; i++) {
+        drafts[i].start.x = pts[2 * i].x;
+        drafts[i].start.y = pts[2 * i].y;
+        drafts[i].end.x = pts[2 * i + 1].x;
+        drafts[i].end.y = pts[2 * i + 1].y;
+      }
+    };
+    spreadInto(
+      spreadEdgeEnds(
+        drafts.flatMap((d) => [d.start, d.end]),
+        EDGE_END_MIN_SEP,
+      ),
+    );
+
+    // Walk apart arrowheads that would otherwise intersect in open
+    // space — typically one source fanning out to adjacent targets,
+    // where per-node port spreading cannot help because the colliding
+    // heads sit on different node bodies. Tips walk along their node
+    // borders (re-projected, so ends stay valid without re-trimming).
+    const relaxed = separateHeadTips(
+      drafts.map((d) => ({
+        key: d.key,
+        start: d.start,
+        end: d.end,
+        strokeWidth: d.strokeWidth,
+        hasStartHead: d.markerStart !== undefined,
+        // Bundled mesh edges render headless: no head, no separation.
+        hasEndHead:
+          d.markerEnd !== undefined &&
+          !(d.kind === "mesh" && layoutMode === "bundled"),
+        // Orthogonal mesh edges render as L-paths: relax their heads
+        // along the final axis-aligned segment, like the renderer does.
+        lPathHeads: d.kind === "mesh" && layoutMode === "orthogonal",
+      })),
+    );
+    for (let i = 0; i < drafts.length; i++) {
+      drafts[i].start.x = relaxed[i].start.x;
+      drafts[i].start.y = relaxed[i].start.y;
+      drafts[i].end.x = relaxed[i].end.x;
+      drafts[i].end.y = relaxed[i].end.y;
+    }
+
+    // Post-relaxation fallback: heads that still overlap after the
+    // walk (typically a crowded border carrying more full-size heads
+    // than it has room for) are drawn at the small 0.6× variant so the
+    // non-overlap invariant holds even when no placement would suffice.
+    const shrunk = new Set<string>();
+    for (let pass = 0; pass < 6; pass++) {
+      const heads: { key: string; tri: HeadTriangle }[] = [];
+      drafts.forEach((d) => {
+        const dx = d.end.x - d.start.x;
+        const dy = d.end.y - d.start.y;
+        const len = Math.hypot(dx, dy);
+        if (!(len > 0)) return;
+        let ux = dx / len;
+        let uy = dy / len;
+        if (d.kind === "mesh" && layoutMode === "orthogonal" && Math.abs(dx) >= 4 && Math.abs(dy) >= 4) {
+          ux = Math.sign(dx);
+          uy = 0;
+        }
+        if (d.markerStart) {
+          const small = shrunk.has(d.key + ":s");
+          heads.push({
+            key: d.key + ":s",
+            tri: markerHeadTriangle(d.start.x, d.start.y, ux, uy, d.strokeWidth, true, small),
+          });
+        }
+        if (d.markerEnd) {
+          const small = shrunk.has(d.key + ":e");
+          heads.push({
+            key: d.key + ":e",
+            tri: markerHeadTriangle(d.end.x, d.end.y, ux, uy, d.strokeWidth, false, small),
+          });
+        }
+      });
+      const overlaps = new Set<string>();
+      for (let i = 0; i < heads.length; i++) {
+        for (let j = i + 1; j < heads.length; j++) {
+          const a = heads[i].key.slice(0, -2);
+          const b = heads[j].key.slice(0, -2);
+          if (a === b) continue;
+          if (headTrianglesIntersect(heads[i].tri, heads[j].tri)) {
+            overlaps.add(heads[i].key);
+            overlaps.add(heads[j].key);
+          }
+        }
+      }
+      if (overlaps.size === 0) break;
+      for (const k of overlaps) shrunk.add(k);
+    }
+    const toSmall = (m: string | undefined) =>
+      m === undefined ? undefined : m.replace(/\)$/, "-sm)");
+
+    return drafts.map((d) => {
+      const x1 = d.start.x;
+      const y1 = d.start.y;
+      const x2 = d.end.x;
+      const y2 = d.end.y;
+      // A spread line between adjacent nodes can be shorter than its
+      // two arrowheads: shrink the heads (or drop the source head when
+      // even small heads would collide) so they never intersect.
+      const fit = fitMarkersToLength(
+        Math.hypot(x2 - x1, y2 - y1),
+        d.strokeWidth,
+        d.markerStart,
+        d.markerEnd,
+      );
+      return {
+        key: d.key,
+        kind: d.kind,
+        x1,
+        y1,
+        x2,
+        y2,
+        stroke: d.stroke,
+        strokeWidth: d.strokeWidth,
+        strokeDasharray: d.strokeDasharray,
+        markerStart: shrunk.has(d.key + ":s") ? toSmall(fit.markerStart) : fit.markerStart,
+        markerEnd: shrunk.has(d.key + ":e") ? toSmall(fit.markerEnd) : fit.markerEnd,
+        opacity: d.opacity,
+        title: d.title,
+      };
+    });
+  }, [
+    individualEdges,
+    deviceById,
+    nodeBoxOf,
+    pairSpecInfo,
+    permittedPairs,
+    meshPairs,
+    hasAclData,
+    focusSet,
+    specColors,
+    layoutMode,
+    // describePermittedPair / edgeDimmed only read the maps above
+    // (deviceById, focusSet), so the memo stays correct without them.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  ]);
 
   const isMatrix = layoutMode === "matrix";
 
@@ -738,8 +1579,113 @@ export function NetworkTopology({
               orient="auto"
               fill="hsl(240, 5%, 65%)"
             >
-              <polygon points="0 0, 10 3.5, 0 7" />
-            </marker>
+          <polygon points="0 0, 10 3.5, 0 7" />
+        </marker>
+        <marker
+          id="arrowhead-sm"
+          markerWidth="6"
+          markerHeight="4.2"
+          refX="5.4"
+          refY="2.1"
+          orient="auto"
+          fill="hsl(240, 5%, 65%)"
+        >
+          <polygon points="0 0, 6 2.1, 0 4.2" />
+        </marker>
+    <marker
+      id="arrowhead-acl"
+      markerWidth="10"
+      markerHeight="7"
+      refX="9"
+      refY="3.5"
+      orient="auto"
+      fill="hsl(217, 91%, 60%)"
+    >
+      <polygon points="0 0, 10 3.5, 0 7" />
+    </marker>
+    <marker
+      id="arrowhead-acl-start"
+      markerWidth="10"
+      markerHeight="7"
+      refX="9"
+      refY="3.5"
+      orient="auto-start-reverse"
+      fill="hsl(217, 91%, 60%)"
+    >
+      <polygon points="0 0, 10 3.5, 0 7" />
+    </marker>
+    {/* 0.6× variants for double-headed lines too short for full heads
+        (see fitMarkersToLength): same shape, 6-wide viewport. */}
+    <marker
+      id="arrowhead-acl-sm"
+      markerWidth="6"
+      markerHeight="4.2"
+      refX="5.4"
+      refY="2.1"
+      orient="auto"
+      fill="hsl(217, 91%, 60%)"
+    >
+      <polygon points="0 0, 6 2.1, 0 4.2" />
+    </marker>
+    <marker
+      id="arrowhead-acl-start-sm"
+      markerWidth="6"
+      markerHeight="4.2"
+      refX="5.4"
+      refY="2.1"
+      orient="auto-start-reverse"
+      fill="hsl(217, 91%, 60%)"
+    >
+      <polygon points="0 0, 6 2.1, 0 4.2" />
+    </marker>
+    {[...usedSpecColorIdxs].sort().map((i) => (
+      <g key={`spec-arrows-${i}`}>
+        <marker
+          id={`arrowhead-spec-${i}`}
+          markerWidth="10"
+          markerHeight="7"
+          refX="9"
+          refY="3.5"
+          orient="auto"
+          fill={ACL_SPEC_PALETTE[i]}
+        >
+          <polygon points="0 0, 10 3.5, 0 7" />
+        </marker>
+        <marker
+          id={`arrowhead-spec-${i}-s`}
+          markerWidth="10"
+          markerHeight="7"
+          refX="9"
+          refY="3.5"
+          orient="auto-start-reverse"
+          fill={ACL_SPEC_PALETTE[i]}
+        >
+          <polygon points="0 0, 10 3.5, 0 7" />
+        </marker>
+        <marker
+          id={`arrowhead-spec-${i}-sm`}
+          markerWidth="6"
+          markerHeight="4.2"
+          refX="5.4"
+          refY="2.1"
+          orient="auto"
+          fill={ACL_SPEC_PALETTE[i]}
+        >
+          <polygon points="0 0, 6 2.1, 0 4.2" />
+        </marker>
+        <marker
+          id={`arrowhead-spec-${i}-s-sm`}
+          markerWidth="6"
+          markerHeight="4.2"
+          refX="5.4"
+          refY="2.1"
+          orient="auto-start-reverse"
+          fill={ACL_SPEC_PALETTE[i]}
+        >
+          <polygon points="0 0, 6 2.1, 0 4.2" />
+        </marker>
+      </g>
+    ))}
           </defs>
 
           <g transform={`translate(${pan.x} ${pan.y}) scale(${scale})`}>
@@ -754,9 +1700,9 @@ export function NetworkTopology({
                     width={g.w}
                     height={g.h}
                     rx={12}
-                    fill="hsl(264, 83%, 57%)"
+                    fill="hsl(217, 91%, 60%)"
                     fillOpacity={0.06}
-                    stroke="hsl(264, 83%, 57%)"
+                    stroke="hsl(217, 91%, 60%)"
                     strokeOpacity={0.45}
                     strokeWidth={1.5}
                     strokeDasharray={layoutMode === "community" ? "6 4" : "none"}
@@ -769,7 +1715,7 @@ export function NetworkTopology({
                       height={pill.h}
                       rx={10}
                       fill="var(--card)"
-                      stroke="hsl(264, 83%, 57%)"
+                      stroke="hsl(217, 91%, 60%)"
                       strokeOpacity={0.45}
                     />
                   )}
@@ -787,19 +1733,21 @@ export function NetworkTopology({
               );
             })}
 
-            {/* Aggregated inter-group edges (§2C) */}
+            {/* Summarized group-to-group links (§2C) */}
             {badgeLayout.map((a) => (
               <g key={a.key} opacity={0.9}>
+                <title>{`${a.route}: ${a.text}`}</title>
                 <line
-                  x1={a.x1}
-                  y1={a.y1}
-                  x2={a.x2}
-                  y2={a.y2}
-                  stroke="hsl(264, 83%, 57%)"
+                  x1={a.tx1}
+                  y1={a.ty1}
+                  x2={a.tx2}
+                  y2={a.ty2}
+                  stroke="hsl(217, 91%, 60%)"
                   strokeWidth={2 + Math.min(6, a.count)}
                   strokeLinecap="round"
                   opacity={0.55}
                 />
+                {a.placed && (
                 <g>
                   <rect
                     x={a.cx - a.pillW / 2}
@@ -808,42 +1756,99 @@ export function NetworkTopology({
                     height={a.pillH}
                     rx={11}
                     fill="hsl(222, 84%, 5%)"
-                    stroke="hsl(264, 83%, 57%)"
+                    stroke="hsl(217, 91%, 60%)"
                     strokeWidth={1}
                   />
                   <text
                     x={a.cx}
-                    y={a.cy + 4}
+                    y={a.cy - 7}
+                    textAnchor="middle"
+                    fontSize="10"
+                    fill="white"
+                    opacity={0.85}
+                    data-label="badge-route"
+                  >
+                    {a.route}
+                  </text>
+                  <text
+                    x={a.cx}
+                    y={a.cy + 11}
                     textAnchor="middle"
                     fontSize="11"
+                    fontWeight={700}
                     fill="white"
                     data-label="badge"
                   >
                     {a.text}
                   </text>
                 </g>
+                )}
               </g>
             ))}
 
-            {/* Connection lines */}
+            {/* Connection lines (see edgeLines): gray mesh edges for
+                unrestricted pairs, blue dashed for unrestricted idle
+                pairs, and colored parallels for specific-only pairs —
+                all with endpoints fanned out around node borders so
+                converging arrowheads and fan-out lines never overlap. */}
             <g>
-              {individualEdges.map((connection) => {
-                const fromDevice = deviceById.get(connection.fromDeviceId);
-                const toDevice = deviceById.get(connection.toDeviceId);
-                if (!fromDevice || !toDevice) return null;
-                return renderEdge(
-                  connection.id,
-                  fromDevice.layoutX,
-                  fromDevice.layoutY,
-                  toDevice.layoutX,
-                  toDevice.layoutY,
-                  connection.status,
-                  edgeDimmed(connection.fromDeviceId, connection.toDeviceId),
+              {edgeLines.map((line) => {
+                const titleEl = line.title ? <title>{line.title}</title> : null;
+                if (line.kind === "mesh" && layoutMode === "orthogonal") {
+                  return (
+                    <path
+                      key={line.key}
+                      d={orthogonalPath(line.x1, line.y1, line.x2, line.y2)}
+                      fill="none"
+                      stroke={line.stroke}
+                      strokeWidth={line.strokeWidth}
+                      strokeDasharray={line.strokeDasharray}
+                      markerEnd={line.markerEnd}
+                      opacity={line.opacity}
+                      className="network-connection"
+                    >
+                      {titleEl}
+                    </path>
+                  );
+                }
+                if (line.kind === "mesh" && layoutMode === "bundled") {
+                  return (
+                    <path
+                      key={line.key}
+                      d={bundledPath(line.x1, line.y1, line.x2, line.y2)}
+                      fill="none"
+                      stroke={line.stroke}
+                      strokeWidth={line.strokeWidth}
+                      strokeDasharray={line.strokeDasharray}
+                      opacity={line.opacity}
+                      className="network-connection"
+                    >
+                      {titleEl}
+                    </path>
+                  );
+                }
+                return (
+                  <line
+                    key={line.key}
+                    x1={line.x1}
+                    y1={line.y1}
+                    x2={line.x2}
+                    y2={line.y2}
+                    stroke={line.stroke}
+                    strokeWidth={line.strokeWidth}
+                    strokeDasharray={line.strokeDasharray}
+                    markerStart={line.markerStart}
+                    markerEnd={line.markerEnd}
+                    opacity={line.opacity}
+                    className="network-connection"
+                  >
+                    {titleEl}
+                  </line>
                 );
               })}
             </g>
 
-            {/* Collapsed community supernodes */}
+            {/* Collapsed community supernodes: caption inside the body */}
             {layoutMode === "community" &&
               groups
                 ?.filter((g) => collapsedGroupIds.has(g.id))
@@ -851,7 +1856,7 @@ export function NetworkTopology({
                   const cx = g.x + g.w / 2;
                   const cy = g.y + g.h / 2;
                   const dim = focusSet !== null && !g.memberIds.some((id) => focusSet.has(id));
-                  const caption = placements.get(`super:${g.id}`);
+                  const sb = superBoxOf.get(g.id)!;
                   return (
                     <g
                       key={`super-${g.id}`}
@@ -867,61 +1872,38 @@ export function NetworkTopology({
                       }}
                     >
                       <title>{`${g.label} — click to expand`}</title>
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={34}
-                        fill="hsl(264, 83%, 57%)"
+                      <rect
+                        x={cx - sb.w / 2}
+                        y={cy - sb.h / 2}
+                        width={sb.w}
+                        height={sb.h}
+                        rx={12}
+                        fill="hsl(217, 91%, 60%)"
                         stroke="white"
                         strokeWidth="3"
                       />
                       <text
                         x={cx}
-                        y={cy + 1}
+                        y={cy + NODE_NAME_FONT_SIZE * 0.35}
                         textAnchor="middle"
                         fill="white"
-                        fontSize="15"
+                        fontSize={NODE_NAME_FONT_SIZE}
                         fontWeight={700}
                         className="pointer-events-none"
                         data-inside="true"
                       >
-                        {g.memberIds.length}
+                        {g.label}
                       </text>
-                      {caption?.visible && (
-                        <text
-                          x={caption.x}
-                          y={caption.y}
-                          textAnchor={caption.anchor}
-                          fill="currentColor"
-                          fontSize={LABEL_FONT_SIZE}
-                          className="pointer-events-none svg-text-halo"
-                          data-label="super"
-                        >
-                          {g.label}
-                        </text>
-                      )}
-                      {caption?.visible && caption.leader && (
-                        <line
-                          x1={caption.edgeX}
-                          y1={caption.edgeY}
-                          x2={caption.x}
-                          y2={caption.y}
-                          stroke="currentColor"
-                          strokeOpacity={0.4}
-                          strokeWidth={1}
-                        />
-                      )}
                     </g>
                   );
                 })}
 
-            {/* Device nodes */}
+            {/* Device nodes: short wrapped name inside a rounded rect */}
             <g>
               {visibleDevices.map((device) => {
-                const radius = nodeRadius(device);
                 const dim = nodeDimmed(device.id);
-                const label = placements.get(`node:${device.id}`);
-                const sub = subLabels.get(device.id);
+                const box = nodeBoxOf.get(device.id)!;
+                const firstY = nodeFirstBaseline(device.layoutY, box);
 
                 return (
                   <g
@@ -936,22 +1918,24 @@ export function NetworkTopology({
                     }
                   >
                     <title>{`${device.name} (${device.ipAddress})`}</title>
-                    <circle
-                      cx={device.layoutX}
-                      cy={device.layoutY}
-                      r={radius}
+                    <rect
+                      x={device.layoutX - box.w / 2}
+                      y={device.layoutY - box.h / 2}
+                      width={box.w}
+                      height={box.h}
+                      rx={9}
                       fill={
                         device.isCoordinator
-                          ? "var(--tailscale-purple)"
+                          ? "var(--tailscale-blue)"
                           : getStatusColor(device.status)
                       }
                       stroke={
                         focusSet?.has(device.id) && focusId !== device.id
-                          ? "hsl(264, 83%, 70%)"
+                          ? "hsl(217, 91%, 72%)"
                           : "white"
                       }
                       strokeWidth={
-                        focusSet?.has(device.id) && focusId !== device.id ? 4 : 3
+                        focusSet?.has(device.id) && focusId !== device.id ? 3 : 2.5
                       }
                       style={{
                         animation:
@@ -962,62 +1946,35 @@ export function NetworkTopology({
                       }}
                     />
 
-                    {/* Device emoji */}
                     <text
                       x={device.layoutX}
-                      y={device.layoutY + 3}
+                      y={firstY}
                       textAnchor="middle"
                       fill="white"
-                      fontSize="14"
+                      fontSize={NODE_NAME_FONT_SIZE}
                       className="pointer-events-none"
                       data-inside="true"
                     >
-                      {getDeviceEmoji(
-                        device.deviceType,
-                        device.isCoordinator ?? false,
+                      {box.lines.map((ln, i) => (
+                        <tspan
+                          key={i}
+                          x={device.layoutX}
+                          dy={i === 0 ? 0 : NODE_NAME_LINE_H}
+                        >
+                          {ln}
+                        </tspan>
+                      ))}
+                      {box.showIp && (
+                        <tspan
+                          x={device.layoutX}
+                          dy={NODE_IP_LINE_H}
+                          fontSize={NODE_IP_FONT_SIZE}
+                          fontFamily="monospace"
+                        >
+                          {device.ipAddress}
+                        </tspan>
                       )}
                     </text>
-
-                    {/* Device label (deconflicted; hidden when zoomed out) */}
-                    {showLabels && label?.visible && (
-                      <text
-                        x={label.x}
-                        y={label.y}
-                        textAnchor={label.anchor}
-                        fill="currentColor"
-                        fontSize={LABEL_FONT_SIZE}
-                        className="pointer-events-none svg-text-halo"
-                        data-label="node"
-                      >
-                        {device.name}
-                      </text>
-                    )}
-                    {showLabels && label?.visible && label.leader && (
-                      <line
-                        x1={label.edgeX}
-                        y1={label.edgeY}
-                        x2={label.x}
-                        y2={label.y}
-                        stroke="currentColor"
-                        strokeOpacity={0.4}
-                        strokeWidth={1}
-                      />
-                    )}
-                    {showLabels && sub && (
-                      <text
-                        x={sub.x}
-                        y={sub.y}
-                        textAnchor="middle"
-                        fill="currentColor"
-                        opacity={0.6}
-                        fontSize="10"
-                        fontFamily="monospace"
-                        className="pointer-events-none svg-text-halo"
-                        data-label="node-sub"
-                      >
-                        {device.ipAddress}
-                      </text>
-                    )}
                   </g>
                 );
               })}
@@ -1075,54 +2032,121 @@ export function NetworkTopology({
       )}
 
       {/* Visualization picker */}
-      <div className="absolute top-4 left-4 w-64">
+      <div
+        className={`absolute top-4 left-4 transition-opacity duration-200 ${
+          isMatrix ? "w-72" : "w-[50rem] max-w-[calc(100%-2rem)]"
+        } ${pickerHot || pickerMenuOpen ? "opacity-100" : "opacity-60"}`}
+        onMouseEnter={() => setPickerHot(true)}
+        onMouseLeave={() => setPickerHot(false)}
+      >
         <Card className="p-3 space-y-2">
-          <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            Visualization
-          </p>
-          <Select
-            value={layoutMode}
-            onValueChange={(v) => setLayoutMode(v as LayoutMode)}
+          <div className="flex items-center gap-1.5">
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Visualization
+            </p>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={`About: ${activeLayout.label}`}
+                  title={`${activeLayout.subtitle} — ${activeLayout.description}`}
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  <Info className="h-3.5 w-3.5" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="right" className="max-w-xs">
+                <span className="font-medium">{activeLayout.subtitle}</span>
+                {" — "}
+                {activeLayout.description}
+              </TooltipContent>
+            </Tooltip>
+          </div>
+          <div
+            className={
+              isMatrix
+                ? ""
+                : "grid grid-cols-[220px_minmax(0,1fr)_minmax(0,1fr)] gap-4 items-start"
+            }
           >
-            <SelectTrigger aria-label="Choose visualization method">
-              <SelectValue placeholder="Choose layout" />
-            </SelectTrigger>
-            <SelectContent>
-              {LAYOUTS.map((l) => (
-                <SelectItem key={l.id} value={l.id}>
-                  {l.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <p className="text-xs text-muted-foreground leading-snug">
-            <span className="font-medium text-foreground">
-              {activeLayout.subtitle}
-            </span>
-            {" — "}
-            {activeLayout.description}
-          </p>
+            <Select
+              value={layoutMode}
+              onValueChange={(v) => setLayoutMode(v as LayoutMode)}
+              onOpenChange={setPickerMenuOpen}
+            >
+              <SelectTrigger
+                aria-label="Choose visualization method"
+                className="whitespace-nowrap"
+              >
+                <SelectValue placeholder="Choose layout" />
+              </SelectTrigger>
+              <SelectContent>
+                {LAYOUTS.map((l) => (
+                  <SelectItem key={l.id} value={l.id}>
+                    {l.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {!isMatrix && (
+              <>
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="flex items-center gap-1">
+                    <span>Summarize links between groups</span>
+                    <InfoTip label="About summarizing links">
+                      Replaces every bundle of lines between two groups with
+                      one thick labeled line.
+                    </InfoTip>
+                  </span>
+                  <Switch
+                    checked={aggregate}
+                    onCheckedChange={setAggregate}
+                    aria-label="Summarize links between groups"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="flex items-center gap-1">
+                    <span>Highlight neighbors on hover</span>
+                    <InfoTip label="About highlighting neighbors">
+                      While hovering a node, fade out everything except that
+                      node and its direct connections.
+                    </InfoTip>
+                  </span>
+                  <Switch
+                    checked={focusOn}
+                    onCheckedChange={setFocusOn}
+                    aria-label="Highlight neighbors on hover"
+                  />
+                </div>
+              </>
+            )}
+          </div>
           {!isMatrix && (
             <div className="space-y-2 pt-1">
-              <label className="flex items-center justify-between gap-2 text-xs">
-                <span>Aggregate inter-group edges</span>
-                <Switch
-                  checked={aggregate}
-                  onCheckedChange={setAggregate}
-                  aria-label="Aggregate inter-group edges"
-                />
-              </label>
-              <label className="flex items-center justify-between gap-2 text-xs">
-                <span>Highlight neighbors on hover</span>
-                <Switch
-                  checked={focusOn}
-                  onCheckedChange={setFocusOn}
-                  aria-label="Highlight neighbors on hover"
-                />
-              </label>
+              {showGroupCodes && presentGroups.length > 0 && (
+                <p className="text-xs text-muted-foreground leading-snug">
+                  Node tags:{" "}
+                  {presentGroups
+                    .map((g) => `[${g.code}] ${g.name}`)
+                    .join(" · ")}
+                </p>
+              )}
+                {aclLinks.length === 0 && (
+                  <p className="text-xs text-muted-foreground leading-snug">
+                    {aclWarnings[0] ??
+                      "No ACL-permitted links for the current view."}
+                  </p>
+                )}
+                {aclLinks.length > 0 && forbiddenPairKeys.size > 0 && (
+                  <p className="text-xs text-muted-foreground leading-snug">
+                    {forbiddenPairKeys.size} connected pair
+                    {forbiddenPairKeys.size === 1 ? "" : "s"} hidden — no ACL
+                    rule permits {forbiddenPairKeys.size === 1 ? "it" : "them"}.
+                  </p>
+                )}
               {layoutMode === "community" && (
-                <div className="flex gap-2 pt-1">
-                  <Button
+            <div className="flex gap-2 pt-1">
+              <Button
                     variant="outline"
                     size="sm"
                     className="flex-1 h-7 text-xs"
@@ -1145,9 +2169,9 @@ export function NetworkTopology({
         </Card>
       </div>
 
-      {/* Controls */}
+      {/* Zoom / pan controls (mid-right edge, clear of the wide picker) */}
       {!isMatrix && (
-        <div className="absolute top-4 right-4 flex flex-col space-y-2">
+        <div className="absolute top-1/2 -translate-y-1/2 right-4 flex flex-col space-y-2">
           <Button variant="outline" size="icon" onClick={handleZoomIn} aria-label="Zoom in">
             <ZoomIn className="h-4 w-4" />
           </Button>
@@ -1191,14 +2215,56 @@ export function NetworkTopology({
                 <div className="w-4 h-4 bg-muted rounded-full" />
                 <span className="text-xs">Offline</span>
               </div>
-              <div className="flex items-center space-x-2">
-                <div className="w-4 h-4 bg-tailscale-purple rounded-full" />
-                <span className="text-xs">Coordinator</span>
+                <div className="flex items-center space-x-2">
+                  <div className="w-4 h-4 bg-tailscale-blue rounded-full" />
+                  <span className="text-xs">Coordinator</span>
+                </div>
               </div>
-            </div>
-          </Card>
-        </div>
-      )}
+              <h4 className="text-sm font-medium mt-4 mb-3">Edges</h4>
+              <div className="space-y-2">
+                <div className="flex items-center space-x-2">
+                  <span
+                    className="inline-block h-0 w-4 border-t-2 border-solid"
+                    style={{ borderColor: "hsl(240, 5%, 65%)" }}
+                  />
+                  <span className="text-xs">
+                    Active (all traffic permitted)
+                  </span>
+                </div>
+                <div className="flex items-center space-x-2">
+                  <span
+                    className="inline-block h-0 w-4 border-t-2 border-dashed"
+                    style={{ borderColor: "hsl(217, 91%, 60%)" }}
+                  />
+                  <span className="text-xs">Permitted, idle</span>
+                </div>
+                {hasAclData && specColors.order.length > 0 && (
+                  <div className="flex items-center space-x-2">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      ACL rule colors
+                    </span>
+                  </div>
+                )}
+                {hasAclData &&
+                  specColors.order.map((key) => (
+                    <div className="flex items-center space-x-2" key={key}>
+                      <span
+                        className="inline-block h-0 w-4 border-t-2 border-solid"
+                        style={{ borderColor: specColors.colors.get(key) }}
+                      />
+                      <span className="text-xs">{aclSpecLabel(key)}</span>
+                    </div>
+                  ))}
+                {hasAclData && specColors.order.length > 6 && (
+                  <p className="text-xs text-muted-foreground leading-snug">
+                    +{specColors.order.length - 6} more rule types (hover a
+                    line for its rule)
+                  </p>
+                )}
+              </div>
+            </Card>
+          </div>
+        )}
 
       <p className="absolute bottom-4 right-4 text-xs text-muted-foreground pointer-events-none">
         {isMatrix

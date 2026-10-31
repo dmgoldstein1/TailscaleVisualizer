@@ -6,13 +6,18 @@ import {
   insertDeviceSchema,
   type DeviceUpdate,
 } from "@shared/schema";
+import { parseTailnetInput } from "@shared/tailnet";
 import { z } from "zod";
 import {
+  computePollDelayMs,
   getTailscaleClient,
   getTailscaleConfigStatus,
   getTailscaleDeviceStatus,
+  isTailscaleConfigured,
   resetTailscaleClient,
+  TailscaleApiError,
   TailscaleClient,
+  type TailscaleAuth,
 } from "./tailscale";
 import { importFromTailscaleExport } from "./tailscale-manual";
 import {
@@ -25,10 +30,22 @@ const idParamSchema = z.object({
 });
 
 // Credentials entered via the browser GUI (validated, never echoed back).
-const tailscaleCredentialsSchema = z.object({
-  apiKey: z.string().trim().min(10).max(200),
-  tailnet: z.string().trim().min(1).max(255),
-});
+// Two styles: an API key, or an OAuth client (client ID + secret that
+// the server exchanges for short-lived access tokens). OAuth's tailnet
+// is optional — the `-` shorthand works for token-scoped requests.
+const tailscaleCredentialsSchema = z.union([
+  z.object({
+    type: z.literal("oauth"),
+    clientId: z.string().trim().min(4).max(200),
+    clientSecret: z.string().trim().min(10).max(300),
+    tailnet: z.string().trim().max(255).optional(),
+  }),
+  z.object({
+    type: z.literal("apiKey").optional(),
+    apiKey: z.string().trim().min(10).max(200),
+    tailnet: z.string().trim().min(1).max(255),
+  }),
+]);
 
 // Only allow updating mutable device fields via PATCH.
 // insertDeviceSchema omits id/lastSeen/x/y already; .partial() makes all optional.
@@ -51,11 +68,29 @@ function escapePromLabel(value: string): string {
 export async function registerRoutes(app: Express): Promise<Server> {
   const httpServer = createServer(app);
 
-  // WebSocket server for real-time updates
+  // WebSocket server for real-time updates. Uses noServer mode with an
+  // explicit upgrade router so it only ever claims `/ws`: other upgrade
+  // listeners on this server (notably Vite's HMR socket in development)
+  // must be left alone — claiming every upgrade path here breaks them
+  // with a 400 response.
   const wss = new WebSocketServer({
-    server: httpServer,
-    path: "/ws",
+    noServer: true,
     maxPayload: 1024 * 1024, // 1MB — mitigates ws memory-exhaustion DoS (GHSA-96hv-2xvq-fx4p)
+  });
+  httpServer.on("upgrade", (req, socket, head) => {
+    let pathname = "";
+    try {
+      pathname = new URL(req.url ?? "", "http://localhost").pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (pathname !== "/ws") {
+      return; // Not ours — leave the socket for other upgrade handlers.
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
   });
 
   // Store connected WebSocket clients
@@ -108,6 +143,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Failed to fetch topology:", error);
       res.status(500).json({ error: "Failed to fetch network topology" });
+    }
+  });
+
+  // Get ACL-permitted device links (directed pairs from the tailnet
+  // policy file). Empty with an explanatory warning when no policy is
+  // available (demo data, manual imports, or fetch failures).
+  app.get("/api/network/acl", async (_req, res) => {
+    try {
+      res.json(await storage.getAclState());
+    } catch (error) {
+      console.error("Failed to fetch ACL links:", error);
+      res.status(500).json({ error: "Failed to fetch ACL links" });
     }
   });
 
@@ -325,6 +372,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           status: "not_configured",
           message: "Tailscale API not configured",
           hasApiKey: status.hasApiKey,
+          credentialType: status.credentialType,
           hasTailnet: status.tailnet !== null,
           tailnet: status.tailnet ?? "not set",
           source: status.source,
@@ -334,9 +382,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       // Test API call
       const devices = await client.getDevices();
+      const status = getTailscaleConfigStatus();
       res.json({
         status: "success",
-        message: "API key working correctly",
+        message:
+          status.credentialType === "oauth"
+            ? "OAuth credentials working correctly"
+            : "API key working correctly",
+        credentialType: status.credentialType,
         deviceCount: devices.length,
         devices: devices.map((d) => ({
           name: d.name,
@@ -365,8 +418,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     res.json(getTailscaleConfigStatus());
   });
 
-  // Save credentials entered in the browser GUI. The key is verified
-  // against the live Tailscale API before it is stored.
+  // Save credentials entered in the browser GUI. They are verified
+  // against the live Tailscale API (OAuth clients via a real token
+  // exchange) before they are stored.
   app.put("/api/config/tailscale", async (req, res) => {
     const parsed = tailscaleCredentialsSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -376,15 +430,35 @@ export async function registerRoutes(app: Express): Promise<Server> {
       });
       return;
     }
-    const { apiKey, tailnet } = parsed.data;
+    const data = parsed.data;
+    // Accept a pasted full device name (device.tailnet.ts.net) — the
+    // API probe and stored config both use the extracted tailnet.
+    // OAuth may omit the tailnet entirely: `-` asks the API for the
+    // tailnet the token already belongs to.
+    const tailnet = data.tailnet ? parseTailnetInput(data.tailnet) : "";
+    const effectiveTailnet =
+      data.type === "oauth" ? tailnet || "-" : tailnet;
+    const auth: TailscaleAuth =
+      data.type === "oauth"
+        ? { type: "oauth", clientId: data.clientId, clientSecret: data.clientSecret }
+        : { type: "apiKey", apiKey: data.apiKey };
 
     try {
       // Verify before storing so a typo can't lock the dashboard
       // into a broken state.
-      const probe = new TailscaleClient(apiKey, tailnet);
+      const probe = new TailscaleClient(auth, effectiveTailnet);
       const devices = await probe.getDevices();
 
-      setBrowserTailscaleConfig(apiKey, tailnet);
+      setBrowserTailscaleConfig(
+        data.type === "oauth"
+          ? {
+              type: "oauth",
+              clientId: data.clientId,
+              clientSecret: data.clientSecret,
+              tailnet: effectiveTailnet,
+            }
+          : { type: "apiKey", apiKey: data.apiKey, tailnet: effectiveTailnet },
+      );
       resetTailscaleClient();
       await storage.refreshFromTailscale();
 
@@ -517,9 +591,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
         const devices = await storage.getDevices();
         if (devices.length === 0) return;
 
-        // Only simulate if we're not using real Tailscale data
-        if (process.env.TAILSCALE_API_KEY && process.env.TAILSCALE_TAILNET) {
-          return; // Skip simulation when using real data
+        // Only simulate on generated sample data — never touch a real
+        // tailnet (browser-entered credentials leave no env trace, so the
+        // data source itself is the check, not the environment).
+        if (!storage.isDemoMode()) {
+          return;
         }
 
         // Randomly change device status
@@ -557,8 +633,89 @@ export async function registerRoutes(app: Express): Promise<Server> {
   if (typeof simulationTimer.unref === "function") {
     simulationTimer.unref();
   }
+
+  // Periodic re-sync from the live Tailscale API (real data only).
+  // Without this, device status goes stale the moment it is loaded: the
+  // UI would keep showing yesterday's presence until someone hits
+  // Refresh. Broadcasts only when something actually changed, so an idle
+  // tailnet costs quiet API calls and zero UI churn. Responses are never
+  // cached — every poll reads live presence straight from the API.
+  //
+  // Failures back off exponentially with equal jitter (half deterministic
+  // growth, half random spread, so hammering clients don't retry in
+  // lockstep) and always honor a server-provided Retry-After. The loop
+  // re-arms itself after each attempt completes, so slow responses can
+  // never overlap into concurrent syncs.
+  const POLL_BASE_DELAY_MS = 500;
+  const POLL_MAX_DELAY_MS = 60_000;
+  let pollFailures = 0;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const scheduleNextPoll = (delayMs: number): void => {
+    if (pollTimer !== undefined) clearTimeout(pollTimer);
+    pollTimer = setTimeout(() => void pollOnce(), delayMs);
+    if (typeof pollTimer.unref === "function") pollTimer.unref();
+  };
+
+  const pollDelayAfterFailure = (retryAfterMs: number | null): number =>
+    computePollDelayMs(pollFailures, retryAfterMs, POLL_BASE_DELAY_MS, POLL_MAX_DELAY_MS);
+
+    const pollOnce = async (): Promise<void> => {
+      try {
+        if (storage.isDemoMode() || !isTailscaleConfigured()) {
+          pollFailures = 0;
+          scheduleNextPoll(POLL_BASE_DELAY_MS);
+          return;
+        }
+        const before = new Map(
+          (await storage.getDevices()).map((d) => [
+            d.tailscaleId,
+            `${d.status}|${d.name}|${d.ipAddress}`,
+          ]),
+        );
+        await storage.refreshFromTailscaleApiOnly();
+        const after = await storage.getDevices();
+        const membershipChanged =
+          after.length !== before.size ||
+          after.some((d) => !before.has(d.tailscaleId));
+        const changed =
+          membershipChanged ||
+          after.some(
+            (d) =>
+              before.get(d.tailscaleId) !==
+              `${d.status}|${d.name}|${d.ipAddress}`,
+          );
+        pollFailures = 0;
+        if (membershipChanged) {
+          // New or gone devices can change which ACL edges apply, so
+          // re-resolve the permitted links (best effort, never throws).
+          await storage.refreshAclFromTailscale();
+        }
+        if (!changed && !membershipChanged) {
+          scheduleNextPoll(POLL_BASE_DELAY_MS);
+          return;
+        }
+        const topology = await storage.getNetworkTopology();
+        broadcastUpdate({ type: "initial_topology", data: topology });
+      } catch (error) {
+      pollFailures += 1;
+      const retryAfterMs =
+        error instanceof TailscaleApiError ? error.retryAfterMs : null;
+      const delayMs = pollDelayAfterFailure(retryAfterMs);
+      console.error(
+        `Periodic Tailscale refresh failed (retry in ${(delayMs / 1000).toFixed(1)}s):`,
+        error instanceof Error ? error.message : error,
+      );
+      scheduleNextPoll(delayMs);
+      return;
+    }
+    scheduleNextPoll(POLL_BASE_DELAY_MS);
+  };
+
+  scheduleNextPoll(POLL_BASE_DELAY_MS);
   httpServer.on("close", () => {
     clearInterval(simulationTimer);
+    if (pollTimer !== undefined) clearTimeout(pollTimer);
   });
 
   return httpServer;

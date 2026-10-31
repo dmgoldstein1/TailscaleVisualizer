@@ -30,6 +30,12 @@ export async function setupVite(app: Express, server: Server) {
     middlewareMode: true,
     hmr: { server },
     allowedHosts: true as const,
+    // Some Docker Desktop file-sharing setups don't propagate host
+    // filesystem events into bind-mounted containers; setting
+    // VITE_FILE_POLL=1 falls back to polling so hot reload keeps working.
+    ...(process.env.VITE_FILE_POLL === "1"
+      ? { watch: { usePolling: true, interval: 300 } as const }
+      : {}),
   };
 
   const vite = await createViteServer({

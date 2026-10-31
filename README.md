@@ -34,12 +34,36 @@ Open the printed URL (default <http://localhost:5000>).
 
 | Variable | Required | Default | What it does |
 |---|---|---|---|
-| `TAILSCALE_API_KEY` | No (demo mode without it) | — | Tailscale API key |
-| `TAILSCALE_TAILNET` | No (demo mode without it) | — | Your tailnet name |
+| `TAILSCALE_API_KEY` | No (demo mode without it) | — | Tailscale API key (wins if OAuth is also set) |
+| `TAILSCALE_TAILNET` | No (demo mode without it) | — | Your tailnet name (OAuth can omit it — `-` is used) |
+| `TAILSCALE_OAUTH_CLIENT_ID` | No | — | Tailscale OAuth client ID (alternative to an API key) |
+| `TAILSCALE_OAUTH_CLIENT_SECRET` | No | — | Tailscale OAuth client secret (`tskey-client-…`) |
+| `TAILSCALE_OAUTH_FILE` | No | `oauth_read_only.env` if present | Credentials file: `KEY=VALUE` lines or the `Client_ID`/`Client_Secret` label format |
 | `PORT` | No | `5000` | Port the server listens on inside the container |
 | `DATABASE_URL` | No | in-memory | Postgres URL (unused by default; storage is in-memory) |
 | `ALLOWED_ORIGINS` | No | same-origin | Comma-separated CORS origins |
 | `NODE_ENV` | No | `production` | Set by Compose/Dockerfile |
+
+### Using an OAuth client instead of an API key
+
+An OAuth client (admin console → **Trust credentials** → **OAuth**) is a long-lived `Client_ID` + `Client_Secret` pair with scoped permissions; the server exchanges them for short-lived access tokens at `/api/v2/oauth/token` (cached ~1h, refreshed automatically, re-exchanged once on a 401). A read-only client (`all:read`, like the example below) covers the entire dashboard.
+
+```bash
+# Option 1 — env vars
+TAILSCALE_OAUTH_CLIENT_ID=… TAILSCALE_OAUTH_CLIENT_SECRET=… npm run dev
+
+# Option 2 — credentials file (either format works)
+cat > oauth_read_only.env <<'EOF'
+Client_ID
+your-oauth-client-id
+
+Client_Secret
+tskey-client-…
+EOF
+npm run dev   # picked up automatically when no API key is configured
+```
+
+`*.env` files are git-ignored so a real secret can never be committed; `.env.example` documents the format. If both an API key and OAuth credentials are configured, the API key is used.
 
 ### Option B — Plain `docker run`
 
@@ -83,11 +107,12 @@ Open <http://localhost:5000>:
 
 Click the **gear icon** in the header to open the Tailscale connection dialog — no need to edit `.env` or restart the container:
 
+- **Credential type** — switch between **API key** and **OAuth client** (client ID + secret; the server exchanges it for short-lived tokens and verifies them live before storing).
 - **API key** field masks every character (`••••`) like a password. Tick **“Make secret visible”** to reveal it while typing.
-- **Tailnet name** is a plain text field (pre-filled with the current value when known).
-- **Save & connect** verifies the key against the live Tailscale API first — a typo returns an error and nothing is stored — then refreshes the dashboard.
+- **Tailnet name** is a plain text field (pre-filled with the current value when known; optional for OAuth — blank means the token’s tailnet).
+- **Save & connect** verifies the credentials against the live Tailscale API first — a typo returns an error and nothing is stored — then refreshes the dashboard.
 - **Forget** removes the browser-entered credentials and reverts to environment variables (or demo mode).
-- The status badge shows where credentials come from (“Configured in browser ••••last4”, “Configured via environment”, or demo mode). The full key is never sent back to the browser.
+- The status badge shows where credentials come from and which type (“Configured in browser · OAuth ••••last4”, “Configured via environment”, or demo mode). The full secret is never sent back to the browser.
 
 Browser-entered credentials live in server memory only — a container restart clears them (use `.env`/Compose environment for persistence).
 
@@ -95,7 +120,7 @@ Browser-entered credentials live in server memory only — a container restart c
 
 - **Network Topology** tab — interactive map of devices and connections. Zoom in/out, reset view, click a node for details.
 - **Device Chart** tab — status donut and per-type bars (live, follows search), plus a compact device list; click a row for details.
-- **Header** — live connection dot (green = WebSocket connected), tailnet name (coordinator hostname, device domain, or configured tailnet — never the demo fallback with real data), device search (name/hostname/IP), refresh button (re-pulls from the Tailscale API), **settings (gear) button for entering your Tailscale API key + tailnet in the browser**, dark/light toggle, notifications bell (static count).
+- **Header** — live connection dot (green = WebSocket connected), tailnet name (coordinator hostname, device domain, or configured tailnet — never the demo fallback with real data), device search (name/hostname/IP), refresh button (re-pulls from the Tailscale API), **settings (gear) button for entering Tailscale API key or OAuth client credentials in the browser**, dark/light toggle, notifications bell (static count).
 - **Sidebar** — online/offline/unstable counts, status filters, device-type counts, live recent-activity feed (seeded from current devices, appended on every WebSocket device update).
 - **Device modal** — click any device: status, IP, last seen, OS, hostname, tags. SSH/Ping buttons are stubs (they only log; no connection is opened).
 
@@ -114,11 +139,11 @@ Base URL `http://localhost:5000`. All responses are JSON unless noted.
 | `GET` | `/api/network/stats` | `{ totalDevices, onlineDevices, offlineDevices, unstableDevices, … }` — also the health probe |
 | `POST` | `/api/network/simulate` | Randomly flips one device's status (demo mode only; `404` when empty) |
 | `POST` | `/api/network/refresh` | Re-sync from Tailscale API (falls back to `tailscale-devices.json`, then sample data) |
-| `GET` | `/api/debug/tailscale` | `not_configured` / `success` (device count) / `error` (`permission_denied`, `unauthorized`) — safe to expose, never returns the key |
+| `GET` | `/api/debug/tailscale` | `not_configured` / `success` (device count + `credentialType`) / `error` (`permission_denied`, `unauthorized`) — safe to expose, never returns the key |
 | `POST` | `/api/devices/import` | Bulk import from a Tailscale export payload (replaces all devices) |
-| `POST` | `/api/config/tailscale` | Save browser-entered `{apiKey, tailnet}` (verified live first; `400` invalid, `502` unverifiable). Never echoes the key |
+| `PUT` | `/api/config/tailscale` | Save browser-entered credentials — `{type:"apiKey", apiKey, tailnet}` or `{type:"oauth", clientId, clientSecret, tailnet?}` (verified live first; `400` invalid, `502` unverifiable). Never echoes the secret |
 | `DELETE` | `/api/config/tailscale` | Forget browser credentials, revert to env/demo |
-| `GET` | `/api/config/tailscale` | Credential status (`configured`, `source`, `tailnet`, `keyLast4`) — no secret |
+| `GET` | `/api/config/tailscale` | Credential status (`configured`, `source`, `credentialType`, `tailnet`, `keyLast4`) — no secret |
 | `GET` | `/metrics` | Prometheus text format (`text/plain`) |
 
 Examples:
@@ -168,6 +193,7 @@ scrape_configs:
 npm install
 cp .env.example .env   # fill in credentials for live data, or skip for demo mode
 npm run dev            # NODE_ENV=development tsx server/index.ts → http://localhost:5000
+                       # (OAuth alternative: drop oauth_read_only.env in the repo root)
 npm run check          # tsc --noEmit (also runs as part of build)
 npm run build && npm start
 ```
@@ -176,13 +202,13 @@ Stack: React 19 + Vite 8 + Tailwind 4 frontend; Express 5 + `ws` backend; in-mem
 
 ## Secrets policy — nothing secret is ever committed or shipped
 
-- **Git**: real credentials live only in `.env`, which is git-ignored (along with `*.pem`, `*.key`, `secrets/`). Only `*.example` placeholder files are tracked. Run `npm run setup:hooks` once per clone to block secret-bearing commits locally (pre-commit hook → `npm run check:secrets`, which fails on anything resembling a real key/token), and CI (`.github/workflows/secret-scan.yml`) enforces the same check on every push/PR.
-- **Browser-entered keys**: the settings dialog stores the API key in server memory only, never writes it to disk, never logs it, and the status API exposes at most its last 4 characters.
+- **Git**: real credentials live only in `.env` (or an `*.env` credentials file such as `oauth_read_only.env`), which is git-ignored (along with `*.pem`, `*.key`, `secrets/`). Only `*.example` placeholder files are tracked. Run `npm run setup:hooks` once per clone to block secret-bearing commits locally (pre-commit hook → `npm run check:secrets`, which fails on anything resembling a real key/token), and CI (`.github/workflows/secret-scan.yml`) enforces the same check on every push/PR.
+- **Browser-entered keys**: the settings dialog stores the API key or OAuth client secret in server memory only, never writes it to disk, never logs it, and the status API exposes at most its last 4 characters.
 - **Docker image**: `.dockerignore` excludes all `.env*` files, the `Dockerfile` sets no secret `ARG`/`ENV`, and the final image contains only `dist/`, `node_modules/`, and `package.json` (verified — no `.env` in `/app`, no secrets in image config).
 
 ## Troubleshooting
 
-- **Empty dashboard / demo data**: normal without `TAILSCALE_API_KEY`+`TAILSCALE_TAILNET`. Check `GET /api/debug/tailscale` — `permission_denied` means the key lacks `devices:read`; `unauthorized` means bad key/tailnet.
+- **Empty dashboard / demo data**: normal without any credential (`TAILSCALE_API_KEY`, OAuth env vars/`TAILSCALE_OAUTH_FILE`, or browser-entered). Check `GET /api/debug/tailscale` — `permission_denied` means the credential lacks `devices:read` (a read-only OAuth client has it); `unauthorized` means bad key/secret/tailnet.
 - **Container unhealthy**: the probe hits `/api/network/stats` inside the container. Check `docker logs`, and confirm nothing else occupies host port 5000.
 - **`dhi.io` pull fails**: run `docker login dhi.io` once, then retry the build.
 - **WebSocket shows disconnected**: the UI connects to `/ws` on the same host — serve the frontend from the container (don't open `dist/public` files directly) and check for proxies stripping Upgrade headers.

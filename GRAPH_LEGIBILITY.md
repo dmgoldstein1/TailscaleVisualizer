@@ -82,7 +82,11 @@ Corollaries:
   `scripts/verify-layouts-waterfox.mjs` (headless Waterfox via
   geckodriver) assert zero text/text and zero text/node overlap plus
   working pan/zoom for **every** layout, including aggregation
-  variants. Graph-mode measurement uses `getBBox()` mapped through the
+  variants, and zero intersecting arrowheads (any two heads, or the
+  two heads of one short double-headed line) for every graph layout
+  except radial/bundled — those two pack node bodies on top of each
+  other for dense tailnets, so head clearance is unachievable there
+  until their layouts learn node separation. Graph-mode measurement uses `getBBox()` mapped through the
   svg CTM — never `getBoundingClientRect()` on SVG text, which Firefox
   misreports after view transforms.
 

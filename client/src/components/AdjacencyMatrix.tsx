@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ZoomIn, ZoomOut, Maximize2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { Device, Connection } from "@shared/schema";
@@ -29,6 +29,7 @@ export function AdjacencyMatrix({
   onDeviceClick,
 }: AdjacencyMatrixProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const [mScale, setMScale] = useState(1);
   const [mPan, setMPan] = useState({ x: 0, y: 0 });
   const gestureRef = useRef<{
@@ -70,8 +71,43 @@ export function AdjacencyMatrix({
     return { activeSet: active, inactiveSet: inactive, colCounts: counts };
   }, [connections, sorted]);
 
-  const zoomAt = (clientX: number, clientY: number, factor: number) => {
-    const el = wrapRef.current;
+  // Wheel zoom factor from the event magnitude (see NetworkTopology).
+  const wheelFactor = (deltaY: number, deltaMode: number) => {
+    const unit = deltaMode === 1 ? 16 : deltaMode === 2 ? 400 : 1;
+    const f = Math.exp((-deltaY * unit) / 900);
+    return Math.min(1.3, Math.max(1 / 1.3, f));
+  };
+
+  // Fit-down on data change so the whole grid starts visible; never
+  // zooms in (small matrices keep their natural size, centered).
+  const fitMatrix = useCallback(() => {
+    const wrap = wrapRef.current;
+    const content = contentRef.current;
+    if (!wrap || !content) return;
+    const ww = wrap.clientWidth;
+    const wh = wrap.clientHeight;
+    const cw = content.offsetWidth;
+    const ch = content.offsetHeight;
+    if (!ww || !wh || !cw || !ch) return;
+    const next = Math.min(
+      MAX_SCALE,
+      Math.max(MIN_SCALE, Math.min(1, (ww - 32) / cw, (wh - 32) / ch)),
+    );
+    setMScale(next);
+    setMPan({
+      x: Math.max(16, (ww - cw * next) / 2),
+      y: Math.max(16, (wh - ch * next) / 2),
+    });
+  }, []);
+  const matrixSig = useMemo(
+    () => sorted.map((d) => d.id).join(","),
+    [sorted],
+  );
+  useEffect(() => {
+    fitMatrix();
+  }, [matrixSig, fitMatrix]);
+
+  const zoomAt = (clientX: number, clientY: number, factor: number) => {    const el = wrapRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const cx = clientX - rect.left;
@@ -104,7 +140,7 @@ export function AdjacencyMatrix({
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.15 : 1 / 1.15);
+      zoomAt(e.clientX, e.clientY, wheelFactor(e.deltaY, e.deltaMode));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
@@ -178,6 +214,7 @@ export function AdjacencyMatrix({
       onPointerCancel={onPointerUp}
     >
       <div
+        ref={contentRef}
         data-testid="matrix-viewport"
         className="absolute left-0 top-0 p-4"
         style={{
@@ -326,10 +363,7 @@ export function AdjacencyMatrix({
         <Button
           variant="outline"
           size="icon"
-          onClick={() => {
-            setMScale(1);
-            setMPan({ x: 0, y: 0 });
-          }}
+          onClick={() => fitMatrix()}
           aria-label="Reset view"
         >
           <Maximize2 className="h-4 w-4" />

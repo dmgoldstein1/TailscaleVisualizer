@@ -1,8 +1,77 @@
 import type { InsertDevice, NetworkStats } from "@shared/schema";
+import type { AclPolicyFile } from "./acl";
 import {
   getEffectiveTailscaleConfig,
   getTailscaleConfigStatus,
 } from "./runtime-config";
+import { OAuthTokenSource } from "./oauth";
+
+/**
+ * How a {@link TailscaleClient} authenticates. An API key is sent
+ * verbatim as the bearer token; an OAuth client must first exchange its
+ * client credentials for a short-lived access token (see ./oauth.ts).
+ */
+export type TailscaleAuth =
+  | { type: "apiKey"; apiKey: string }
+  | { type: "oauth"; clientId: string; clientSecret: string };
+
+/**
+ * Error raised for unsuccessful Tailscale API responses. Carries the
+ * HTTP status plus the server's `Retry-After` hint (in milliseconds)
+ * when one was provided, so callers can honor it instead of guessing.
+ */
+export class TailscaleApiError extends Error {
+  readonly status: number | null;
+  readonly retryAfterMs: number | null;
+
+  constructor(message: string, status: number | null = null, retryAfterMs: number | null = null) {
+    super(message);
+    this.name = "TailscaleApiError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+/**
+ * Equal-jitter exponential backoff delay for API polling.
+ *
+ * Half deterministic exponential growth (`baseMs * 2 ** (failures - 1)`,
+ * capped), half uniform random spread over the same range, so hammering
+ * clients don't retry in lockstep. A server-provided `Retry-After` always
+ * wins (we wait *at least* that long) since it reflects the server's
+ * actual load shedding.
+ */
+export function computePollDelayMs(
+  failures: number,
+  retryAfterMs: number | null,
+  baseMs = 500,
+  capMs = 60_000,
+): number {
+  const growth = Math.min(capMs, baseMs * 2 ** Math.max(0, failures - 1));
+  const jittered = growth / 2 + Math.random() * (growth / 2);
+  return retryAfterMs == null ? jittered : Math.max(jittered, retryAfterMs);
+}
+
+/**
+ * Parse a `Retry-After` header value into milliseconds. Accepts both
+ * forms from RFC 9110: delay seconds ("120") and an HTTP date
+ * ("Fri, 31 Dec 1999 23:59:59 GMT"). Returns null when the value is
+ * missing or unparseable.
+ */
+export function parseRetryAfterMs(value: string | null | undefined): number | null {
+  if (value == null) return null;
+  const text = value.trim();
+  if (!text) return null;
+  const asSeconds = Number(text);
+  if (Number.isFinite(asSeconds)) {
+    return asSeconds < 0 ? null : asSeconds * 1000;
+  }
+  const asDate = Date.parse(text);
+  if (!Number.isNaN(asDate)) {
+    return Math.max(0, asDate - Date.now());
+  }
+  return null;
+}
 
 export interface TailscaleDevice {
   id: string;
@@ -75,18 +144,35 @@ export interface TailscaleApiResponse {
 }
 
 export class TailscaleClient {
-  private apiKey: string;
+  private readonly auth: TailscaleAuth;
+  private readonly tokenSource: OAuthTokenSource | null;
   private tailnet: string;
   private baseUrl = "https://api.tailscale.com/api/v2";
 
-  constructor(apiKey: string, tailnet: string) {
-    this.apiKey = apiKey;
+  constructor(auth: TailscaleAuth, tailnet: string) {
+    this.auth = auth;
     this.tailnet = tailnet;
+    this.tokenSource =
+      auth.type === "oauth"
+        ? new OAuthTokenSource({
+            clientId: auth.clientId,
+            clientSecret: auth.clientSecret,
+          })
+        : null;
+  }
+
+  /** Resolve the bearer token for this request (exchanges OAuth client credentials on demand). */
+  private async authorizationHeader(): Promise<string> {
+    if (this.auth.type === "apiKey") {
+      return `Bearer ${this.auth.apiKey}`;
+    }
+    return `Bearer ${await this.tokenSource!.getAccessToken()}`;
   }
 
   private async makeRequest<T>(
     endpoint: string,
     options: RequestInit = {},
+    retriedAuth = false,
   ): Promise<T> {
     const url = `${this.baseUrl}${endpoint}`;
 
@@ -100,7 +186,7 @@ export class TailscaleClient {
         ...options,
         signal: controller.signal,
         headers: {
-          Authorization: `Bearer ${this.apiKey}`,
+          Authorization: await this.authorizationHeader(),
           "Content-Type": "application/json",
           ...options.headers,
         },
@@ -114,6 +200,17 @@ export class TailscaleClient {
       clearTimeout(timeout);
     }
 
+    // A cached OAuth access token can die early (revocation, clock skew).
+    // Re-exchange once and retry before treating it as a real failure.
+    if (
+      response.status === 401 &&
+      this.auth.type === "oauth" &&
+      !retriedAuth
+    ) {
+      this.tokenSource!.invalidate();
+      return this.makeRequest<T>(endpoint, options, true);
+    }
+
     if (!response.ok) {
       // Get detailed error information
       let errorDetails = '';
@@ -124,12 +221,16 @@ export class TailscaleClient {
       } catch (e) {
         console.error('Could not read error response body');
       }
-      
-      throw new Error(
+
+      throw new TailscaleApiError(
         `Tailscale API error: ${response.status} ${response.statusText}${errorDetails ? ` - ${errorDetails}` : ''}`,
+        response.status,
+        parseRetryAfterMs(response.headers.get("retry-after")),
       );
     }
 
+    // NOTE: responses are intentionally never cached — every poll reads
+    // live presence straight from the API.
     return response.json();
   }
 
@@ -164,7 +265,17 @@ export class TailscaleClient {
     return this.makeRequest<TailscaleDevice>(`/device/${deviceId}`);
   }
 
-  async updateDevice(
+  /**
+   * Fetch the tailnet policy file (ACLs + grants) as JSON. The caller
+   * expands it into permitted device pairs; HTTP/API errors propagate
+   * as TailscaleApiError so callers can honor Retry-After.
+   */
+  async getAclPolicy(): Promise<AclPolicyFile> {
+    return this.makeRequest<AclPolicyFile>(
+      `/tailnet/${encodeURIComponent(this.tailnet)}/acl`,
+      { headers: { Accept: "application/json" } },
+    );
+  }  async updateDevice(
     deviceId: string,
     updates: Partial<TailscaleDevice>,
   ): Promise<TailscaleDevice> {
@@ -261,10 +372,16 @@ export function getTailscaleClient(): TailscaleClient | null {
       return null;
     }
 
-    tailscaleClient = new TailscaleClient(
-      effective.apiKey,
-      effective.tailnet,
-    );
+    const auth: TailscaleAuth =
+      effective.type === "oauth"
+        ? {
+            type: "oauth",
+            clientId: effective.clientId,
+            clientSecret: effective.clientSecret,
+          }
+        : { type: "apiKey", apiKey: effective.apiKey };
+
+    tailscaleClient = new TailscaleClient(auth, effective.tailnet);
   }
 
   return tailscaleClient;

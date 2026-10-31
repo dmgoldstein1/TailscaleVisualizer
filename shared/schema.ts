@@ -66,6 +66,30 @@ export interface NetworkTopology {
   stats: NetworkStats;
 }
 
+/**
+ * A directed "permitted by tailnet ACL policy" edge between two devices,
+ * keyed by stable Tailscale device ids. `via` names the source rule
+ * (e.g. `acls[2]`), `ports` the destination port spec (`*` if unrestricted).
+ */
+export interface AclLink {
+  fromTailscaleId: string;
+  toTailscaleId: string;
+  via: string;
+  ports: string;
+  /** Transport/app protocol (`tcp`, `udp`→normalized, `*`, or `ssh`). */
+  proto: string;
+  /** Extra qualifier, e.g. SSH local users (`as root, ubuntu`). */
+  detail?: string;
+}
+
+export interface AclState {
+  links: AclLink[];
+  /** Human-readable caveats (unresolvable selectors, fetch failures). */
+  warnings: string[];
+  /** ISO timestamp of the last successful policy fetch, or null. */
+  updatedAt: string | null;
+}
+
 export interface DeviceUpdate {
   type:
     | "device_status"

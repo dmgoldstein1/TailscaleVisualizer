@@ -35,7 +35,7 @@ const statusConfig = {
 } satisfies ChartConfig;
 
 const typeConfig = {
-  desktop: { label: "Desktop", color: "hsl(264, 83%, 57%)" },
+  desktop: { label: "Desktop", color: "hsl(217, 91%, 60%)" },
   mobile: { label: "Mobile", color: "hsl(199, 89%, 48%)" },
   server: { label: "Server", color: "hsl(158, 64%, 52%)" },
   other: { label: "Other", color: "hsl(240, 5%, 65%)" },
@@ -99,6 +99,7 @@ export function DeviceChart({ devices }: DeviceChartProps) {
                 innerRadius={55}
                 outerRadius={85}
                 strokeWidth={2}
+                isAnimationActive={false}
               >
                 {statusData.map((entry) => (
                   <Cell key={entry.key} fill={entry.fill} />
@@ -143,7 +144,7 @@ export function DeviceChart({ devices }: DeviceChartProps) {
                 fontSize={12}
               />
               <ChartTooltip content={<ChartTooltipContent />} />
-              <Bar dataKey="count" radius={[4, 4, 0, 0]}>
+              <Bar dataKey="count" radius={[4, 4, 0, 0]} isAnimationActive={false}>
                 {typeData.map((entry) => (
                   <Cell key={entry.type} fill={entry.fill} />
                 ))}

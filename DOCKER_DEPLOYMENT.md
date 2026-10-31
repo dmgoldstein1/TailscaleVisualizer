@@ -277,3 +277,63 @@ docker run --rm -v grafana_data:/data -v $(pwd):/backup alpine tar czf /backup/g
 
 - Increase container resources in compose file
 - Monitor CPU/memory usage with built-in metrics
+
+## Development Without Rebuilds
+
+Editing code and re-running `docker compose build` every time is slow —
+and every rebuild wipes the in-memory Tailscale credentials, logging you
+out. For development, use the dev setup instead:
+
+```bash
+./docker-start-dev.sh
+```
+
+The dev stack runs as its own Compose project
+(`tailscalevisualizer-dev`), so it can run side-by-side with the
+production container on a different port — your prod setup is never
+touched. All `docker compose` commands for it need the same prefix:
+
+```bash
+docker compose -p tailscalevisualizer-dev -f docker-compose.dev.yml logs -f
+```
+
+This starts `docker-compose.dev.yml`, which differs from production in
+three ways:
+
+1. **Live source, no image build.** The repo is bind-mounted into the
+   container (`.:/app`) and the dev server runs inside it. Frontend edits
+   hot-reload in the browser via Vite HMR; backend edits restart the
+   server via `tsx --watch`. `node_modules` lives in a named volume so
+   container-native binaries are used regardless of host OS.
+2. **Credentials survive restarts.** With `PERSIST_BROWSER_CREDS=1`, the
+   API key + tailnet you enter in the settings dialog are mirrored to
+   `/app/.data/browser-tailscale.json` (mode `0600`, inside the
+   `dev-app-data` volume — never committed to git). Backend restarts,
+   container recreations, even `docker compose down` keep you logged in.
+   The **Forget** button (or deleting the volume) clears them.
+3. **No production impact.** Production (`docker-start.sh` /
+   `docker-compose.yml`) is untouched: still a hardened baked image,
+   still strictly in-memory credentials. Never set `PERSIST_BROWSER_CREDS`
+   on a shared or production host.
+
+Useful commands:
+
+```bash
+# Follow logs (frontend HMR + backend restarts show here)
+docker compose -f docker-compose.dev.yml logs -f
+
+# Stop (data volume — and saved credentials — are kept)
+docker compose -f docker-compose.dev.yml down
+
+# Start over completely, forgetting saved credentials
+docker compose -f docker-compose.dev.yml down
+docker volume rm tailscalevisualizer_dev-app-data
+```
+
+Troubleshooting:
+
+- **Hot reload ignores my edits**: some Docker Desktop file-sharing
+  setups don't propagate host filesystem events into the container.
+  Re-run with `VITE_FILE_POLL=1` (falls back to polling).
+- **Port already in use**: both start scripts auto-pick the next free
+  port starting from `$HOST_PORT` (default 5000).

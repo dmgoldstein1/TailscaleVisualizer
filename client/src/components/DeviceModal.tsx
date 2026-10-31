@@ -164,7 +164,7 @@ export function DeviceModal({ device, isOpen, onClose }: DeviceModalProps) {
           {/* Actions */}
           <div className="flex space-x-2 pt-4">
             <Button
-              className="flex-1 bg-tailscale-purple hover:bg-tailscale-purple/90"
+              className="flex-1 bg-tailscale-blue hover:bg-tailscale-blue/90"
               onClick={handleSSHConnect}
               disabled={device.status === "disconnected"}
             >

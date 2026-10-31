@@ -7,8 +7,28 @@ import { setupVite, serveStatic, log } from "./vite";
 
 const app = express();
 
-// Security: set HTTP headers
-app.use(helmet());
+// Security: set HTTP headers.
+// In development, Vite's dev server needs inline scripts and a WebSocket
+// back to the same host (HMR); the strict production CSP would block both
+// and leave a blank page, so only development relaxes those two sources.
+const isDev = process.env.NODE_ENV !== "production";
+app.use(
+  helmet({
+    contentSecurityPolicy: isDev
+      ? {
+          directives: {
+            "default-src": ["'self'"],
+            "script-src": ["'self'", "'unsafe-inline'"],
+            "style-src": ["'self'", "'unsafe-inline'"],
+            "connect-src": ["'self'", "ws:", "wss:"],
+            "img-src": ["'self'", "data:", "blob:"],
+            "font-src": ["'self'", "data:"],
+            "object-src": ["'none'"],
+          },
+        }
+      : undefined, // production: helmet's strict defaults
+  }),
+);
 
 // CORS: allow same-origin + configured origins only
 const allowedOrigins = process.env.ALLOWED_ORIGINS?.split(",").map((o) =>

@@ -152,6 +152,20 @@ const pairs = (r) => r.links.map((l) => `${l.fromTailscaleId}>${l.toTailscaleId}
   eq("acls proto normalized", [r.links[0].proto, r.links[0].ports], ["udp".toLowerCase(), "53"]);
   eq("acls proto+ports pair count", pairs(r).length, 2);
 }
+// grants with bare "*" ip are unrestricted, not caps-only:
+// the whole grant used to be silently dropped.
+{
+  const ds = [dev("a", { tags: ["tag:x"] }), dev("b", { tags: ["tag:y"] })];
+  const r = expandAclToLinks({ grants: [{ src: ["tag:x"], dst: ["tag:y"], ip: ["*"] }] }, ds);
+  eq("bare * grant expands", pairs(r), ["a>b"]);
+  eq("bare * grant is unrestricted", [r.links[0].via, r.links[0].ports, r.links[0].proto, r.warnings], ["grants[0]", "*", "*", []]);
+}
+// bare protocol names in grants mean all of that protocol's ports
+{
+  const ds = [dev("a"), dev("b")];
+  const r = expandAclToLinks({ grants: [{ src: ["*"], dst: ["b"], ip: ["tcp"] }] }, ds);
+  eq("bare proto grant", [r.links[0].proto, r.links[0].ports], ["tcp", "*"]);
+}
 
 if (fails > 0) {
   console.log(`${fails} FAILURE(S)`);
