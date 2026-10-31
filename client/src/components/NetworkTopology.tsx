@@ -1453,7 +1453,13 @@ export function NetworkTopology({
 
   // Line-hover isolation: entering an edge clears node focus and keeps
   // only that line plus its two endpoints lit; leaving restores the
-  // full view (guarded by key so parallel lines hand off cleanly).
+  // full view. The clear is unconditional: with a single shared
+  // hover-intent timer, a key-guarded clear cannot distinguish "left A
+  // for B" (A's clear is cancelled by B's enter) from "swept A -> B ->
+  // off before B's enter fired" — the guarded version then keeps A
+  // isolated forever. Unconditional is safe because the shared timer
+  // keeps only the last scheduled action: a leave scheduled after an
+  // enter always loses to the next enter.
   // Both directions run through the hover-intent delay.
   const onEdgeEnter = (line: RenderedEdgeLine) => {
     scheduleFocus(() => {
@@ -1461,11 +1467,9 @@ export function NetworkTopology({
       setFocusLine({ key: line.key, a: line.a, b: line.b });
     }, FOCUS_ON_DELAY);
   };
-  const onEdgeLeave = (line: RenderedEdgeLine) => {
+  const onEdgeLeave = () => {
     scheduleFocus(() => {
-      setFocusLine((prev) =>
-        prev !== null && prev.key === line.key ? null : prev,
-      );
+      setFocusLine(null);
     }, FOCUS_OFF_DELAY);
   };
 
@@ -1919,6 +1923,15 @@ export function NetworkTopology({
           viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
           preserveAspectRatio="xMidYMid meet"
           onPointerDown={onBackgroundPointerDown}
+          onMouseLeave={() => {
+            // Escape hatch: an edge/node can unmount mid-hover on live
+            // refreshes without firing its own mouse-leave, leaving a
+            // line isolated forever. Leaving the canvas always restores
+            // the full view immediately.
+            cancelFocusTimer();
+            setFocusLine(null);
+            setFocusId(null);
+          }}
         >
           <defs>
             <marker
@@ -2161,7 +2174,7 @@ export function NetworkTopology({
                     : line.opacity;
                 const hoverProps = {
                   onMouseEnter: () => onEdgeEnter(line),
-                  onMouseLeave: () => onEdgeLeave(line),
+                  onMouseLeave: () => onEdgeLeave(),
                 };
                 if (line.kind === "mesh" && layoutMode === "orthogonal") {
                   const d = orthogonalPath(line.x1, line.y1, line.x2, line.y2);
@@ -2317,9 +2330,7 @@ export function NetworkTopology({
                     }}
                     onMouseLeave={() =>
                       scheduleFocus(() => {
-                        setFocusId((prev) =>
-                          prev === device.id ? null : prev,
-                        );
+                        setFocusId(null);
                       }, FOCUS_OFF_DELAY)
                     }
                   >

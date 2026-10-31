@@ -94,15 +94,7 @@
   }
 
   .network-connection {
-    transition:
-      stroke-width 0.2s ease-in-out,
-      opacity 0.22s ease-in-out;
-  }
-
-  /* The invisible fat hit stroke sits above the visible line, so :hover
-     on the line itself never matches — widen via the hovered group. */
-  g:hover > .network-connection {
-    stroke-width: 3px;
+    transition: opacity 0.22s ease-in-out;
   }
 
   .network-badge {
