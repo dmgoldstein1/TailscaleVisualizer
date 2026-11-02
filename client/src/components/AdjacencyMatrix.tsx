@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ZoomIn, ZoomOut, Maximize2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { Device, Connection } from "@shared/schema";
+import { shortDeviceName } from "@/lib/networkUtils";
 
 interface AdjacencyMatrixProps {
   devices: Device[];
@@ -41,9 +42,13 @@ export function AdjacencyMatrix({
   } | null>(null);
 
   const sorted = useMemo(
-    () => [...devices].sort((a, b) => a.name.localeCompare(b.name)),
+    () =>
+      [...devices].sort((a, b) =>
+        shortDeviceName(a.name).localeCompare(shortDeviceName(b.name)),
+      ),
     [devices],
   );
+  const nm = (d: Device) => shortDeviceName(d.name);
 
   const { activeSet, inactiveSet, colCounts } = useMemo(() => {
     const active = new Set<string>();
@@ -199,7 +204,7 @@ export function AdjacencyMatrix({
   // in one cell; otherwise vertical (one glyph row per column, so adjacent
   // headers can never overlap). Full names always survive in tooltips.
   const headerFont = 11;
-  const maxNameLen = Math.max(...sorted.map((d) => d.name.length), 1);
+  const maxNameLen = Math.max(...sorted.map((d) => nm(d).length), 1);
   const horizFits = maxNameLen * headerFont * 0.65 + 6 <= cell;
   const verticalHeaderH = Math.ceil(maxNameLen * headerFont * 1.15) + 12;
 
@@ -236,19 +241,19 @@ export function AdjacencyMatrix({
                 <button
                   key={d.id}
                   type="button"
-                  title={`${d.name} (${d.ipAddress}) — ${colCounts.get(d.id) ?? 0} links`}
+                  title={`${nm(d)} (${d.ipAddress}) — ${colCounts.get(d.id) ?? 0} links`}
                   onClick={() => onDeviceClick(d)}
                   className="shrink-0 text-muted-foreground hover:text-foreground truncate"
                   style={{ width: cell, fontSize: headerFont, height: 20 }}
                   role="columnheader"
                 >
-                  {d.name}
+                  {nm(d)}
                 </button>
               ) : (
                 <button
                   key={d.id}
                   type="button"
-                  title={`${d.name} (${d.ipAddress}) — ${colCounts.get(d.id) ?? 0} links`}
+                  title={`${nm(d)} (${d.ipAddress}) — ${colCounts.get(d.id) ?? 0} links`}
                   onClick={() => onDeviceClick(d)}
                   className="shrink-0 text-muted-foreground hover:text-foreground overflow-hidden"
                   style={{
@@ -260,7 +265,7 @@ export function AdjacencyMatrix({
                   }}
                   role="columnheader"
                 >
-                  {d.name}
+                  {nm(d)}
                 </button>
               ),
             )}
@@ -270,12 +275,12 @@ export function AdjacencyMatrix({
               <button
                 type="button"
                 onClick={() => onDeviceClick(row)}
-                title={`${row.name} (${row.ipAddress})`}
+                title={`${nm(row)} (${row.ipAddress})`}
                 className="shrink-0 text-left truncate text-xs hover:text-primary pr-2"
                 style={{ width: labelW }}
                 role="rowheader"
               >
-                {row.name}
+                {nm(row)}
               </button>
               {sorted.map((col) => {
                 const isSelf = row.id === col.id;
@@ -288,20 +293,20 @@ export function AdjacencyMatrix({
                     role="cell"
                     aria-label={
                       isSelf
-                        ? `${row.name} to itself`
+                        ? `${nm(row)} to itself`
                         : isActive
-                          ? `${row.name} actively connected to ${col.name}`
+                          ? `${nm(row)} actively connected to ${nm(col)}`
                           : isInactive
-                            ? `${row.name} inactive link to ${col.name}`
-                            : `${row.name} not connected to ${col.name}`
+                            ? `${nm(row)} inactive link to ${nm(col)}`
+                            : `${nm(row)} not connected to ${nm(col)}`
                     }
                     title={
                       isSelf
                         ? "—"
                         : isActive
-                          ? `${row.name} ↔ ${col.name} (active)`
+                          ? `${nm(row)} ↔ ${nm(col)} (active)`
                           : isInactive
-                            ? `${row.name} ↔ ${col.name} (inactive)`
+                            ? `${nm(row)} ↔ ${nm(col)} (inactive)`
                             : "no link"
                     }
                     style={{ width: cell, height: cell }}

@@ -462,30 +462,39 @@ export function snapCliquesToPolygons(
     if (free.length < 3) return;
     for (const id of free) claimed.add(id);
     const n = free.length;
-    // Slot assignment must be position-coherent across solves: order
-    // members by their angle around the PREVIOUS solve's clique center
-    // when every member has one, so the same device keeps the same
-    // neighborhood on the polygon when the clique grows or shrinks (a
-    // device reconnecting must not re-scramble the whole arrangement).
-    // Otherwise fall back to this solve's own force positions.
+    // Slot assignment must be position-coherent across solves: members
+    // that have a position in the previous solve keep their angular
+    // order around the previous clique center, so the same device keeps
+    // the same neighborhood on the polygon when the clique grows or
+    // shrinks (a device rejoining must not re-scramble the whole
+    // arrangement — only the returner travels, to a trailing slot).
+    // Members without a previous position (fresh joins) append after
+    // the coherent prefix, ordered by their current angle for
+    // determinism. With no previous positions at all, fall back to
+    // this solve's own force positions.
     let cx = 0;
     let cy = 0;
     let prevCenter: { cx: number; cy: number } | null = null;
+    const known: number[] = [];
+    const fresh: number[] = [];
     if (previous && previous.size > 0) {
-      let have = 0;
       let sx = 0;
       let sy = 0;
       for (const id of free) {
         const p = previous.get(id);
         if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-          have += 1;
+          known.push(id);
           sx += p.x;
           sy += p.y;
+        } else {
+          fresh.push(id);
         }
       }
-      if (have === n) {
-        prevCenter = { cx: sx / n, cy: sy / n };
+      if (known.length > 0) {
+        prevCenter = { cx: sx / known.length, cy: sy / known.length };
       }
+    } else {
+      fresh.push(...free);
     }
     if (prevCenter) {
       cx = prevCenter.cx;
@@ -499,17 +508,19 @@ export function snapCliquesToPolygons(
       cx /= n;
       cy /= n;
     }
-    const pointFor = (id: number): XY =>
-      prevCenter && previous
+    const pointFor = (id: number, fromPrev: boolean): XY =>
+      fromPrev && prevCenter && previous
         ? (previous.get(id) ?? byId.get(id)!)
         : byId.get(id)!;
-    const ordered = free
-      .map((id) => {
-        const p = pointFor(id);
-        return { id, a: Math.atan2(p.y - cy, p.x - cx) };
-      })
-      .sort((u, v) => u.a - v.a || u.id - v.id);
-    if (prevCenter) {
+    const byAngle = (ids: number[], fromPrev: boolean) =>
+      ids
+        .map((id) => {
+          const p = pointFor(id, fromPrev);
+          return { id, a: Math.atan2(p.y - cy, p.x - cx) };
+        })
+        .sort((u, v) => u.a - v.a || u.id - v.id);
+    const orderedKnown = byAngle(known, true);
+    if (prevCenter && orderedKnown.length > 0) {
       // Phase anchor: slot 0 sits at angle −π/2 while atan2 sorts from
       // −π/…π, and ascending order alone would rotate the ring by one
       // slot on every solve. Rotate so the member closest to the
@@ -519,15 +530,18 @@ export function snapCliquesToPolygons(
         Math.abs(Math.atan2(Math.sin(a + Math.PI / 2), Math.cos(a + Math.PI / 2)));
       let best = 0;
       let bestDelta = Number.POSITIVE_INFINITY;
-      ordered.forEach((m, i) => {
+      orderedKnown.forEach((m, i) => {
         const d = phaseDelta(m.a);
         if (d < bestDelta) {
           bestDelta = d;
           best = i;
         }
       });
-      if (best > 0) ordered.push(...ordered.splice(0, best));
+      if (best > 0) orderedKnown.push(...orderedKnown.splice(0, best));
     }
+    // Fresh members take the trailing slots, so returning devices glide
+    // in without displacing the coherent prefix.
+    const ordered = [...orderedKnown, ...byAngle(fresh, false)];
     let maxB = 0;
     for (const id of free) {
       const h = half(id);
@@ -1047,16 +1061,195 @@ export function computeCommunityLayout(
  * Outward offset of edge endpoints from node-body borders. Zero: lines
  * begin (and end) exactly touching the node bodies instead of floating
  * with a gap. Arrowhead tips overshoot the vertex by one marker unit
- * (refX 8 of a 9-wide viewport), so with zero gap the tip tucks just
- * inside the opaque body and the head reads as touching the border.
+ * (refX 8 of a 9-wide viewport); the face allocator re-projects headed
+ * ends onto a contour one tip-overhang outside the outline keep-out
+ * margin (see NODE_HEAD_MARGIN), so heads read as touching the border
+ * while every head pixel stays clear of the node and its outline.
  */
 export const BORDER_GAP = 0;
 
 /**
+ * Corner radius of the rendered node bodies (the renderer's rect
+ * `rx`). The contour helpers must model the SAME rounding: an anchor
+ * computed on the sharp-corner outline near a corner sits in the wedge
+ * outside the rounded arc — up to (√2−1)·r ≈ 3.3 units off the visible
+ * border — and the line visibly fails to touch its node.
+ */
+export const NODE_CORNER_RADIUS = 8;
+
+/**
+ * Distance along the ray (unit direction ux, uy) from the point
+ * (ox, oy) — relative to the rect center, inside the body — to the
+ * ROUNDED border, plus an outward `gap`. Rays exiting through a face's
+ * flat span use the slab distance (identical to the sharp rect); rays
+ * into a corner zone intersect the corner circle of radius `corner`,
+ * so anchors land on the rendered (rounded) border. The default origin
+ * (0, 0) is the rect center.
+ */
+export function roundedRectRayDistance(
+  hw: number,
+  hh: number,
+  ux: number,
+  uy: number,
+  gap = 0,
+  corner = NODE_CORNER_RADIUS,
+  ox = 0,
+  oy = 0,
+): number {
+  const c = Math.min(corner, hw, hh);
+  // Slab exits from the inside point (ox, oy).
+  const slabX = ux > 1e-9 ? (hw - ox) / ux : ux < -1e-9 ? (-hw - ox) / ux : Number.POSITIVE_INFINITY;
+  const slabY = uy > 1e-9 ? (hh - oy) / uy : uy < -1e-9 ? (-hh - oy) / uy : Number.POSITIVE_INFINITY;
+  const tSharp = Math.min(slabX, slabY);
+  // Exit point on the sharp rect; when it lies within the flat span of
+  // the face it exits through, rounding changes nothing there.
+  const ex = ox + ux * tSharp;
+  const ey = oy + uy * tSharp;
+  if (slabX <= slabY ? Math.abs(ey) <= hh - c + 1e-9 : Math.abs(ex) <= hw - c + 1e-9) {
+    return Math.max(0, tSharp) + gap;
+  }
+  // Corner zone: intersect the ray with the corner circle (radius c,
+  // centered at the corner inset) and take the far root — the ray
+  // enters the circle through its interior side and leaves through
+  // the arc, which is the body's border.
+  const ccx = Math.sign(ux || ox) * (hw - c);
+  const ccy = Math.sign(uy || oy) * (hh - c);
+  const px = ox - ccx;
+  const py = oy - ccy;
+  const bq = ux * px + uy * py;
+  const disc = bq * bq - (px * px + py * py - c * c);
+  if (disc <= 0) return Math.max(0, tSharp) + gap;
+  return Math.max(0, -bq + Math.sqrt(disc)) + gap;
+}
+
+/**
+ * Perimeter of the rounded-rect contour (the true border length edge
+ * feet live on).
+ */
+export function contourPerimeter(hw: number, hh: number, corner = NODE_CORNER_RADIUS): number {
+  const c = Math.min(corner, hw, hh);
+  return 4 * (hw - c) + 4 * (hh - c) + 2 * Math.PI * c;
+}
+
+/**
+ * Contour arc-length coordinate of a border point: s ∈ [0, P), running
+ * clockwise (screen sense: top face L→R, then down the right side),
+ * s = 0 at the top face's left end. Points off the contour (natural
+ * trims at other radii, test fixtures) are projected radially first.
+ * The dual of `contourSToXY`.
+ */
+export function contourXYToS(
+  px: number,
+  py: number,
+  hw: number,
+  hh: number,
+  corner = NODE_CORNER_RADIUS,
+): number {
+  const c = Math.min(corner, hw, hh);
+  // Project off-contour inputs onto the border along their ray, so the
+  // face/arc classification below sees a point on the rounded contour.
+  const rad = Math.hypot(px, py);
+  if (rad > 1e-9) {
+    const dx = Math.abs(px) - (hw - c);
+    const dy = Math.abs(py) - (hh - c);
+    const sdf =
+      Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) +
+      Math.min(Math.max(dx, dy), 0) -
+      c;
+    if (Math.abs(sdf) > 0.5) {
+      const t = roundedRectRayDistance(hw, hh, px / rad, py / rad);
+      px = (px / rad) * t;
+      py = (py / rad) * t;
+    }
+  }
+  const flatW = hw - c;
+  const flatH = hh - c;
+  const Ltop = 2 * flatW;
+  const A = (Math.PI / 2) * c;
+  const Lside = 2 * flatH;
+  const ax = Math.abs(px);
+  const ay = Math.abs(py);
+  if (ay <= flatH + 1e-9 && ax <= hw) {
+    // left or right face (the vertical flats)
+    if (px >= 0) return Ltop + A + (py + flatH);
+    return Ltop + A + Lside + A + Ltop + A + (flatH - py);
+  }
+  if (ay >= flatH && ax <= flatW + 1e-9) {
+    // top or bottom face (the horizontal flats)
+    if (py < 0) return px + flatW;
+    return Ltop + A + Lside + A + (flatW - px);
+  }
+  // corner arcs: angle from the corner's circle center
+  const ccx = Math.sign(px) * flatW;
+  const ccy = Math.sign(py) * flatH;
+  const phi = Math.atan2(py - ccy, px - ccx); // −π..π
+  if (px > 0 && py < 0) return Ltop + c * (phi + Math.PI / 2);
+  if (px > 0 && py > 0) return Ltop + A + Lside + c * phi;
+  if (px < 0 && py > 0) return Ltop + A + Lside + A + Ltop + c * (phi - Math.PI / 2);
+  // top-left: φ ∈ [−π, −π/2] → normalize to [π, 3π/2]
+  const phiN = phi < -Math.PI / 2 ? phi + 2 * Math.PI : phi;
+  return Ltop + A + Lside + A + Ltop + A + Lside + c * (phiN - Math.PI);
+}
+
+/**
+ * Border point at contour arc-length `s` (the dual of
+ * `contourXYToS`), centered coordinates.
+ */
+export function contourSToXY(
+  s: number,
+  hw: number,
+  hh: number,
+  corner = NODE_CORNER_RADIUS,
+): { x: number; y: number } {
+  const c = Math.min(corner, hw, hh);
+  const flatW = hw - c;
+  const flatH = hh - c;
+  const P = contourPerimeter(hw, hh, c);
+  let t = s % P;
+  if (t < 0) t += P;
+  const Ltop = 2 * flatW;
+  const A = (Math.PI / 2) * c;
+  const Lside = 2 * flatH;
+  if (t < Ltop) return { x: -flatW + t, y: -hh };
+  t -= Ltop;
+  if (t < A) {
+    const phi = -Math.PI / 2 + t / c;
+    return { x: flatW + Math.cos(phi) * c, y: -flatH + Math.sin(phi) * c };
+  }
+  t -= A;
+  if (t < Lside) return { x: hw, y: -flatH + t };
+  t -= Lside;
+  if (t < A) {
+    const phi = t / c;
+    return { x: flatW + Math.cos(phi) * c, y: flatH + Math.sin(phi) * c };
+  }
+  t -= A;
+  if (t < Ltop) return { x: flatW - t, y: hh };
+  t -= Ltop;
+  if (t < A) {
+    const phi = Math.PI / 2 + t / c;
+    return { x: -flatW + Math.cos(phi) * c, y: flatH + Math.sin(phi) * c };
+  }
+  t -= A;
+  if (t < Lside) return { x: -hw, y: flatH - t };
+  t -= Lside;
+  if (t < A) {
+    const phi = Math.PI + t / c;
+    return { x: -flatW + Math.cos(phi) * c, y: -flatH + Math.sin(phi) * c };
+  }
+  // numerical residue
+  return { x: -flatW, y: -hh };
+}
+
+/**
  * Shorten a center-to-center edge so it starts/ends at the node-body
  * borders (plus BORDER_GAP) instead of diving underneath the opaque
- * bodies. Overlapping bodies (e.g. mid-drag) collapse to a point
- * at the midpoint rather than inverting.
+ * bodies — on the rounded border the renderer draws, so corner-adjacent
+ * exits still touch. `c1x…c2y` optionally give the nodes' TRUE centers
+ * when (x1,y1)/(x2,y2) are lane-shifted off them: the exit is then
+ * solved for the shifted ray rather than the center ray. Overlapping
+ * bodies (e.g. mid-drag) collapse to a point at the midpoint rather
+ * than inverting.
  */
 export function trimLineToNodes(
   x1: number,
@@ -1068,6 +1261,10 @@ export function trimLineToNodes(
   w2: number,
   h2: number,
   gap = BORDER_GAP,
+  c1x = x1,
+  c1y = y1,
+  c2x = x2,
+  c2y = y2,
 ): { x1: number; y1: number; x2: number; y2: number } {
   const dx = x2 - x1;
   const dy = y2 - y1;
@@ -1075,13 +1272,14 @@ export function trimLineToNodes(
   if (!(len > 0)) return { x1, y1, x2, y2 };
   const ux = dx / len;
   const uy = dy / len;
-  const reach = (hw: number, hh: number): number => {
-    const tx = ux !== 0 ? hw / Math.abs(ux) : Infinity;
-    const ty = uy !== 0 ? hh / Math.abs(uy) : Infinity;
-    return Math.min(tx, ty);
-  };
-  const t1 = reach(w1 / 2, h1 / 2) + gap;
-  const t2 = reach(w2 / 2, h2 / 2) + gap;
+  const t1 = roundedRectRayDistance(
+    w1 / 2, h1 / 2, ux, uy, gap, NODE_CORNER_RADIUS,
+    x1 - c1x, y1 - c1y,
+  );
+  const t2 = roundedRectRayDistance(
+    w2 / 2, h2 / 2, -ux, -uy, gap, NODE_CORNER_RADIUS,
+    x2 - c2x, y2 - c2y,
+  );
   if (t1 + t2 >= len) {
     const mx = (x1 + x2) / 2;
     const my = (y1 + y2) / 2;
@@ -1735,6 +1933,29 @@ export function parallelEdgeOffset(
   return (index - (count - 1) / 2) * spacing;
 }
 
+/**
+ * Lateral offsets for every line of one pair: the gray/blue
+ * all-traffic line (when the pair renders one) takes slot 0 of the
+ * fan and each spec takes slots 1..N, so no two lines ever sit exactly
+ * on the pair axis hiding underneath each other. Without an
+ * all-traffic line the specs fan among themselves as before (a lone
+ * spec stays centered — there is nothing to hide under).
+ */
+export function pairLaneOffsets(
+  specCount: number,
+  includeBaseLine: boolean,
+): number[] {
+  if (specCount === 0) return includeBaseLine ? [0] : [];
+  if (!includeBaseLine) {
+    return Array.from({ length: specCount }, (_, i) =>
+      parallelEdgeOffset(i, specCount),
+    );
+  }
+  return Array.from({ length: specCount + 1 }, (_, i) =>
+    parallelEdgeOffset(i, specCount + 1),
+  );
+}
+
 /** Shift both endpoints of the a→b axis perpendicular by `offset` so
  *  each parallel line stays parallel to the pair's center line. */
 export function shiftPairPerpendicular(
@@ -1778,23 +1999,25 @@ export interface EdgeEndInput {
   y: number;
 }
 
-const SPREAD_TAU = Math.PI * 2;
-
 /**
  * Fan edge attachment points apart around each node body so that
  * several arrowheads converging on a node — or several lines leaving
- * it — never overlap. Ends keep their natural angular order: around
- * each shared node, every end sits at its natural angle or just past
- * its predecessor's required gap (a single forward sweep, exact and
- * deterministic), with a rigid shift only if the chain overruns the
- * circle. Every end is then re-projected onto the node's border plus
- * `gap` (BORDER_GAP by default: touching, not floating). When a node
- * carries more ends than the circle can separate at `minSep`, all
- * requirements are scaled so they exactly tile the circle (equal
- * spacing) instead of churning.
+ * it — never overlap. Ends keep their natural contour order: around
+ * each shared node, every end sits at its natural contour position or
+ * just past its predecessor's required gap (a single forward sweep,
+ * exact and deterministic), with a rigid shift only if the chain
+ * overruns the contour. Spacing is measured in TRUE ARC LENGTH along
+ * the rounded-rect border — the circle-model this used before tiles
+ * angles, which on a wide, short body (corner radii eat perimeter)
+ * leaves corner-adjacent feet squeezed to ~10 units no matter what.
+ * Every end is re-projected onto the node's border plus `gap`
+ * (BORDER_GAP by default: touching, not floating). When a node carries
+ * more ends than the contour can separate at `minSep`, the
+ * requirements scale so they exactly tile the contour (equal spacing)
+ * instead of churning.
  *
  * Ends whose bodies overlap mid-drag collapse to the node center —
- * they have no meaningful angle and are returned untouched, as are
+ * they have no meaningful position and are returned untouched, as are
  * nodes with a single end (a lone edge keeps its exact path).
  */
 export function spreadEdgeEnds(
@@ -1816,11 +2039,12 @@ export function spreadEdgeEnds(
     const box = ends[indices[0]];
     const hw = box.w / 2;
     const hh = box.h / 2;
+    const c = Math.min(NODE_CORNER_RADIUS, hw, hh);
+    const P = contourPerimeter(hw, hh, c);
 
     interface Spaced {
       i: number;
-      theta: number;
-      r: number;
+      s: number;
     }
     const items: Spaced[] = [];
     for (const i of indices) {
@@ -1828,55 +2052,52 @@ export function spreadEdgeEnds(
       const dx = e.x - e.cx;
       const dy = e.y - e.cy;
       const r = Math.hypot(dx, dy);
-      // Collapsed ends sit at the center (r≈0): no angle to spread.
+      // Collapsed ends sit at the center (r≈0): no contour position.
       if (r < 1) continue;
-      items.push({ i, theta: Math.atan2(dy, dx), r });
+      items.push({ i, s: contourXYToS(dx, dy, hw, hh, c) });
     }
     if (items.length < 2) continue;
-    items.sort((a, b) => a.theta - b.theta);
+    items.sort((a, b) => a.s - b.s);
 
     const n = items.length;
-    const req: number[] = new Array(n);
-    let total = 0;
-    for (let k = 0; k < n; k++) {
-      const a = items[k];
-      const b = items[(k + 1) % n];
-      // Arc angle that yields exactly `minSep` chord at the larger radius
-      // (c = 2r·sin(δ/2)); clamped so tiny radii ask for at most π.
-      const need = 2 * Math.asin(Math.min(minSep / (2 * Math.max(a.r, b.r)), 1));
-      req[k] = need;
-      total += need;
-    }
-    if (total > SPREAD_TAU) {
-      // More demand than the circle holds: scale every requirement so
-      // they exactly tile the circle instead of churning.
-      const scale = SPREAD_TAU / total;
-      for (let k = 0; k < n; k++) req[k] *= scale;
+    // Arc requirement whose CHORD is ≥ minSep on the tightest contour
+    // segment (a corner arc of radius c: chord = 2c·sin(arc/2c)).
+    let req =
+      minSep <= 2 * c
+        ? 2 * c * Math.asin(minSep / (2 * c))
+        : minSep;
+    if (req * n > P) {
+      // More demand than the contour holds: tile it equally (order-
+      // preserving) instead of churning. Scaling `req` keeps the sweep
+      // and the wrap arithmetic consistent with the tiled spacing.
+      req = P / n;
     }
 
-    // Single forward sweep: each end sits at its natural angle or just
-    // past its predecessor's required gap, whichever is further along.
+    // Single forward sweep: each end sits at its natural contour spot
+    // or just past its predecessor's required gap, whichever is further.
     for (let k = 0; k < n - 1; k++) {
-      const floor = items[k].theta + req[k];
-      if (items[k + 1].theta < floor) items[k + 1].theta = floor;
+      const floor = items[k].s + req;
+      if (items[k + 1].s < floor) items[k + 1].s = floor;
     }
-    // If the chain overran the circle, shift it rigidly back so the
+    // If the chain overran the contour, shift it rigidly back so the
     // wrap gap meets its requirement. Gaps are shift-invariant, so
     // every internal gap stays satisfied; when the (scaled) demands
-    // exactly tile the circle this yields exact equal spacing.
-    const overrun =
-      items[n - 1].theta + req[n - 1] - items[0].theta - SPREAD_TAU;
+    // exactly tile the contour this yields exact equal spacing.
+    const overrun = items[n - 1].s + req - items[0].s - P;
     if (overrun > 0) {
-      for (const it of items) it.theta -= overrun;
+      for (const it of items) it.s -= overrun;
     }
 
     for (const it of items) {
-      const ux = Math.cos(it.theta);
-      const uy = Math.sin(it.theta);
-      const tx = Math.abs(ux) > 1e-9 ? hw / Math.abs(ux) : Infinity;
-      const ty = Math.abs(uy) > 1e-9 ? hh / Math.abs(uy) : Infinity;
-      const t = Math.min(tx, ty) + gap;
-      out[it.i] = { x: box.cx + ux * t, y: box.cy + uy * t };
+      const p = contourSToXY(it.s, hw, hh, c);
+      // Outward gap (BORDER_GAP = 0 in practice): push radially, which
+      // is the exact outward normal on corner arcs and a close
+      // approximation along the flat faces.
+      const r = Math.hypot(p.x, p.y) || 1;
+      out[it.i] = {
+        x: box.cx + p.x + (p.x / r) * gap,
+        y: box.cy + p.y + (p.y / r) * gap,
+      };
     }
   }
 
@@ -1884,8 +2105,860 @@ export function spreadEdgeEnds(
 }
 
 // ---------------------------------------------------------------------------
-// Marker budget for short lines
+// Shared-endpoint lane discipline (anti-crossing)
 // ---------------------------------------------------------------------------
+
+/**
+ * Minimal line shape the lane passes need: a stable id plus both ends.
+ * End positions are border-trimmed, spread attachment points; mutating
+ * x/y re-lanes the line (a permutation of points at each node, so the
+ * per-node minimum-separation invariant established by spreadEdgeEnds
+ * is preserved exactly).
+ */
+export interface LaneLineInput {
+  key: string;
+  start: EdgeEndInput;
+  end: EdgeEndInput;
+  /**
+   * Optional marker info: when present, swap repairs are gated on the
+   * face-placement invariant (a swap that buries a head under a node
+   * body is rejected, so lane repair never trades one visual noise for
+   * another).
+   */
+  markerStart?: string;
+  markerEnd?: string;
+  strokeWidth?: number;
+}
+
+/**
+ * True only for a proper interior crossing: segments that merely touch
+ * at (or near) an endpoint never count, so fan lines legitimately
+ * sharing a node are never "resolved".
+ */
+export function segmentsCrossProper(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): boolean {
+  const orient = (
+    px: number,
+    py: number,
+    qx: number,
+    qy: number,
+    rx: number,
+    ry: number,
+  ): number => (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  const EPS = 1e-9;
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+  if (
+    Math.abs(o1) < EPS ||
+    Math.abs(o2) < EPS ||
+    Math.abs(o3) < EPS ||
+    Math.abs(o4) < EPS
+  ) {
+    return false;
+  }
+  return o1 > 0 !== o2 > 0 && o3 > 0 !== o4 > 0;
+}
+
+/**
+ * Give every same-pair line bundle a consistent lane order at both
+ * ends.
+ *
+ * Per-node spreading preserves local circular order, but the two ends
+ * of a straight pair are mirror images: the local order at one end is
+ * the reverse of the other (and atan2's branch cut can additionally
+ * strand near-horizontal pairs, which the spread then misreads as
+ * already separated). Preserving both local orders crosses the bundle
+ * mid-canvas and stacks the arrowheads. Instead, sort the bundle by
+ * signed offset from the pair axis at one end and reassign the other
+ * end's points in the same order, yielding non-crossing parallel
+ * lanes. Linear offsets have no branch cut, so the result is immune
+ * to the straddling that defeats the angular sweep.
+ */
+export function reconcilePairLanes(lines: LaneLineInput[]): void {
+  const byPair = new Map<string, number[]>();
+  lines.forEach((l, i) => {
+    const a = l.start.nodeKey;
+    const b = l.end.nodeKey;
+    const key = a < b ? `${a}|${b}` : `${b}|${a}`;
+    const list = byPair.get(key);
+    if (list) list.push(i);
+    else byPair.set(key, [i]);
+  });
+  for (const indices of byPair.values()) {
+    if (indices.length < 2) continue;
+    // X end: lexicographically smaller nodeKey, so the choice is
+    // independent of each line's flow orientation (one-way edges are
+    // stored flipped to face their target).
+    const xKey =
+      lines[indices[0]].start.nodeKey < lines[indices[0]].end.nodeKey
+        ? lines[indices[0]].start.nodeKey
+        : lines[indices[0]].end.nodeKey;
+    const xEndOf = (l: LaneLineInput): EdgeEndInput =>
+      l.start.nodeKey === xKey ? l.start : l.end;
+    const yEndOf = (l: LaneLineInput): EdgeEndInput =>
+      l.start.nodeKey === xKey ? l.end : l.start;
+    const xc = xEndOf(lines[indices[0]]).cx;
+    const yc = xEndOf(lines[indices[0]]).cy;
+    const xd = yEndOf(lines[indices[0]]).cx - xc;
+    const yd = yEndOf(lines[indices[0]]).cy - yc;
+    const offset = (e: EdgeEndInput): number =>
+      xd * (e.y - yc) - yd * (e.x - xc);
+    // Lines in X-lane order; Y-end points in Y-lane order; zip them so
+    // the k-th line from the axis at X is also k-th at Y. Offsets are
+    // measured from raw coordinates (points carry no node fields).
+    const lineOrder = [...indices].sort(
+      (a, b) => offset(xEndOf(lines[a])) - offset(xEndOf(lines[b])),
+    );
+    const yOff = (p: { x: number; y: number }): number =>
+      xd * (p.y - yc) - yd * (p.x - xc);
+    const yPoints = [...indices]
+      .map((i) => {
+        const e = yEndOf(lines[i]);
+        return { x: e.x, y: e.y };
+      })
+      .sort((p, q) => yOff(p) - yOff(q));
+    // Snapshot for the press gate: the re-lane is a permutation of the
+    // bundle's own feet (chord-safe), but pairing a head with a deep
+    // anchor buries it — so a re-lane that violates the face-placement
+    // invariant for any of the bundle's heads reverts entirely.
+    const snapshot = indices.map((li) => {
+      const e = yEndOf(lines[li]);
+      return { e, x: e.x, y: e.y };
+    });
+    lineOrder.forEach((li, k) => {
+      const yEnd = yEndOf(lines[li]);
+      yEnd.x = yPoints[k].x;
+      yEnd.y = yPoints[k].y;
+    });
+    const bodies = collectBodyBoxes(lines);
+    const headBuried = (li: number): boolean => {
+      const l = lines[li];
+      const sw = l.strokeWidth ?? 2;
+      if (
+        l.markerStart !== undefined &&
+        endViolates(l.start, l.end, sw, true, HEAD_ALLOW, bodies) > 0
+      ) {
+        return true;
+      }
+      return (
+        l.markerEnd !== undefined &&
+        endViolates(l.end, l.start, sw, true, HEAD_ALLOW, bodies) > 0
+      );
+    };
+    if (indices.some((li) => headBuried(li))) {
+      for (const s of snapshot) {
+        s.e.x = s.x;
+        s.e.y = s.y;
+      }
+    }
+
+    // The offset metric sorts by signed perpendicular distance to the
+    // center line, but that mixes along-axis position into the order
+    // whenever the two feet of a lane wrap the same corner (e.g. one
+    // lane anchored on the top face, its sibling on the left face,
+    // both near the shared corner): the sort reads "consistent" while
+    // the segments still properly cross. Verify with true crossings
+    // and repair: swap the crossing pair's whole feet at one end — a
+    // permutation of the node's point set, so minimum separation
+    // survives — keeping the swap only when it uncrosses (and, with
+    // marker info present, does not bury a head under a node body).
+    const pressOkSwap = (a: LaneLineInput, b: LaneLineInput): boolean => {
+      if (
+        a.markerStart === undefined &&
+        a.markerEnd === undefined &&
+        b.markerStart === undefined &&
+        b.markerEnd === undefined
+      ) {
+        return true;
+      }
+      for (const l of [a, b]) {
+        const sw = l.strokeWidth ?? 2;
+        if (
+          (l.markerStart !== undefined &&
+            endViolates(l.start, l.end, sw, true, HEAD_ALLOW, bodies) > 0) ||
+          (l.markerEnd !== undefined &&
+            endViolates(l.end, l.start, sw, true, HEAD_ALLOW, bodies) > 0)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const swapFeet = (a: EdgeEndInput, b: EdgeEndInput): void => {
+      const tx = a.x;
+      const ty = a.y;
+      a.x = b.x;
+      a.y = b.y;
+      b.x = tx;
+      b.y = ty;
+    };
+    const crosses = (i: number, j: number): boolean =>
+      segmentsCrossProper(
+        lines[i].start.x,
+        lines[i].start.y,
+        lines[i].end.x,
+        lines[i].end.y,
+        lines[j].start.x,
+        lines[j].start.y,
+        lines[j].end.x,
+        lines[j].end.y,
+      );
+    const sortedIdx = [...indices].sort(
+      (a, b) => (lines[a].key < lines[b].key ? -1 : 1),
+    );
+    for (let a = 0; a < sortedIdx.length; a++) {
+      for (let b = a + 1; b < sortedIdx.length; b++) {
+        const i = sortedIdx[a];
+        const j = sortedIdx[b];
+        if (!crosses(i, j)) continue;
+        const ya = yEndOf(lines[i]);
+        const yb = yEndOf(lines[j]);
+        swapFeet(ya, yb);
+        if (crosses(i, j) || !pressOkSwap(lines[i], lines[j])) {
+          swapFeet(ya, yb);
+          const xa = xEndOf(lines[i]);
+          const xb = xEndOf(lines[j]);
+          swapFeet(xa, xb);
+          if (crosses(i, j) || !pressOkSwap(lines[i], lines[j])) {
+            swapFeet(xa, xb);
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Resolve residual interior crossings between straight lines that
+ * share exactly one endpoint node (same-pair bundles are owned by
+ * reconcilePairLanes). The usual cause is head-tip relaxation walking
+ * a tip past its neighbor at a crowded hub; whatever the cause, the
+ * fix is the same: swap the two feet at the shared node and keep the
+ * swap only if that pair stops crossing. Swaps permute the node's
+ * point set, so minimum separation is preserved. Bounded fixpoint
+ * loop, deterministic order — best effort, never worse.
+ */
+export function resolveSharedCrossings(
+  lines: LaneLineInput[],
+  maxPasses = 8,
+): void {
+  const endsOf = (l: LaneLineInput): EdgeEndInput[] => [l.start, l.end];
+  const crosses = (a: LaneLineInput, b: LaneLineInput): boolean =>
+    segmentsCrossProper(
+      a.start.x,
+      a.start.y,
+      a.end.x,
+      a.end.y,
+      b.start.x,
+      b.start.y,
+      b.end.x,
+      b.end.y,
+    );
+  // A swap trades feet between two lines: the paired anchor changes and
+  // with it each line's direction, so the face-placement invariant
+  // (heads visible, spans leaving their bodies) can break. Reject any
+  // swap that trades a crossing for a buried head. Lines without
+  // marker info (tests) skip the gate.
+  const bodies = collectBodyBoxes(lines);
+  const pressOk = (a: LaneLineInput, b: LaneLineInput): boolean => {
+    if (a.markerStart === undefined && a.markerEnd === undefined && b.markerStart === undefined && b.markerEnd === undefined) {
+      return true;
+    }
+    for (const l of [a, b]) {
+      if (l.markerStart !== undefined) {
+        if (endViolates(l.start, l.end, l.strokeWidth ?? 2, true, HEAD_ALLOW, bodies) > 0) {
+          return false;
+        }
+      }
+      if (l.markerEnd !== undefined) {
+        if (endViolates(l.end, l.start, l.strokeWidth ?? 2, true, HEAD_ALLOW, bodies) > 0) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  for (let pass = 0; pass < maxPasses; pass++) {
+    let kept = false;
+    const order = lines
+      .map((_, i) => i)
+      .sort((a, b) => (lines[a].key < lines[b].key ? -1 : 1));
+    for (let oi = 0; oi < order.length; oi++) {
+      for (let oj = oi + 1; oj < order.length; oj++) {
+        const i = order[oi];
+        const j = order[oj];
+        const a = lines[i];
+        const b = lines[j];
+        const shared = endsOf(a)
+          .map((e) => e.nodeKey)
+          .filter((k) => endsOf(b).some((e) => e.nodeKey === k));
+        // Same-pair bundles are reconciled, not swapped: re-lane them
+        // by offset order instead of trading feet.
+        if (shared.length !== 1) continue;
+        if (!crosses(a, b)) continue;
+        const s = shared[0];
+        const ea = endsOf(a).find((e) => e.nodeKey === s)!;
+        const eb = endsOf(b).find((e) => e.nodeKey === s)!;
+        const tx = ea.x;
+        const ty = ea.y;
+        ea.x = eb.x;
+        ea.y = eb.y;
+        eb.x = tx;
+        eb.y = ty;
+        if (crosses(a, b) || !pressOk(a, b)) {
+          // Swap did not help this pair — revert.
+          eb.x = ea.x;
+          eb.y = ea.y;
+          ea.x = tx;
+          ea.y = ty;
+        } else {
+          kept = true;
+        }
+      }
+    }
+    if (!kept) break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Face-aware anchor placement (visible arrowheads, no diving ends)
+// ---------------------------------------------------------------------------
+
+/**
+ * Outward face normal(s) at a border point of a node body, in SVG's
+ * y-down coordinates (top face → (0,−1), bottom → (0,1), left →
+ * (−1,0), right → (1,0)). Corner points carry both normals. Points
+ * slightly off the border (float drift) resolve to the nearest face.
+ */
+export function rectFaceNormals(
+  px: number,
+  py: number,
+  cx: number,
+  cy: number,
+  hw: number,
+  hh: number,
+): { nx: number; ny: number }[] {
+  const EX = Math.abs(Math.abs(px - cx) - hw);
+  const EY = Math.abs(Math.abs(py - cy) - hh);
+  const eps = 0.5;
+  const out: { nx: number; ny: number }[] = [];
+  if (EX <= eps) out.push({ nx: px < cx ? -1 : 1, ny: 0 });
+  if (EY <= eps) out.push({ nx: 0, ny: py < cy ? -1 : 1 });
+  if (out.length > 0) return out;
+  // Not exactly on a face: attribute to the nearer face by relative
+  // penetration, so off-border probes still get a meaningful normal.
+  const rx = (Math.abs(px - cx) - hw) / hw;
+  const ry = (Math.abs(py - cy) - hh) / hh;
+  return ry > rx
+    ? [{ nx: 0, ny: py < cy ? -1 : 1 }]
+    : [{ nx: px < cx ? -1 : 1, ny: 0 }];
+}
+
+/** Border contour point at angle `theta` plus an outward `gap` offset,
+ *  on the rounded-rect border the renderer actually draws. */
+export function contourFootAt(
+  cx: number,
+  cy: number,
+  hw: number,
+  hh: number,
+  theta: number,
+  gap = 0,
+): { x: number; y: number } {
+  const ux = Math.cos(theta);
+  const uy = Math.sin(theta);
+  const t = roundedRectRayDistance(hw, hh, ux, uy, gap);
+  return { x: cx + ux * t, y: cy + uy * t };
+}
+
+/** Deepest distance any triangle vertex reaches into the rect interior
+ *  (0 when the triangle is fully outside). Convexity makes vertices
+ *  sufficient: the extreme of probe mass inside a convex region sits
+ *  at an extreme point of the probe. */
+export function trianglePenetrationDepth(
+  tri: HeadTriangle,
+  cx: number,
+  cy: number,
+  hw: number,
+  hh: number,
+): number {
+  let deepest = 0;
+  for (const [px, py] of tri) {
+    const dx = px - cx;
+    const dy = py - cy;
+    if (Math.abs(dx) < hw && Math.abs(dy) < hh) {
+      deepest = Math.max(
+        deepest,
+        Math.min(hw - Math.abs(dx), hh - Math.abs(dy)),
+      );
+    }
+  }
+  return deepest;
+}
+
+/**
+ * Face allocation anchor-mover: walks every line end — head or bare
+ * foot — to the border position that keeps its rendered geometry off
+ * the node body:
+ *
+ *  - an end carrying an arrowhead must have its whole triangle outside
+ *    the body AND its painted outline (probed with the NODE_HEAD_MARGIN
+ *    inflation), so at rest every head pixel is visible — never covered
+ *    by a node or its outline. Head anchors sit one tip-overhang
+ *    outside the keep-out margin; the sanctioned exception is a hovered
+ *    node's CSS grow, which may cover a head a bit;
+ *  - a bare end must leave the body immediately (never run *under*
+ *    it, which happens when a tail departs a face opposite its own
+ *    travel direction);
+ *  - ends stay ≥ `minSep` apart (the spread's invariant), verified
+ *    with true chord distance so wrap-around-corner slides can't
+ *    silently violate it.
+ *
+ * Only ends that currently violate are re-slotted — sorted worst-first,
+ * deterministically — so valid arrangements churn not at all. Each end
+ * is re-projected onto the border+`gap` contour (heads one tip-overhang
+ * further out — see the contour outset below), exactly like
+ * spreadEdgeEnds does, so bare ends never float off their node.
+ */
+export interface FaceAllocLineInput {
+  /** Stable id, defines deterministic order (same as LaneLineInput). */
+  key: string;
+  start: EdgeEndInput;
+  end: EdgeEndInput;
+  /** Rendered head presence at each end (`url(#…)` id or none). */
+  markerStart?: string;
+  markerEnd?: string;
+  strokeWidth: number;
+}
+
+interface FaceSlot {
+  lineI: number;
+  side: "s" | "e";
+  ei: EdgeEndInput;
+  other: EdgeEndInput;
+  /** This end carries an arrowhead (head probe vs bare-foot probe). */
+  head: boolean;
+  /** Marker units scale with strokeWidth. */
+  strokeWidth: number;
+}
+
+/**
+ * Node outline clearance for arrowheads. Nodes stroke their border rect
+ * (2.5px at rest, 3px when focus-highlighted) with the stroke straddling
+ * the path, so the painted outline reaches 1.5px OUTSIDE it. Head
+ * triangles are probed against the body inflated by that outline plus a
+ * 1px breathing gap, and must clear it entirely: at rest, every pixel
+ * of every arrowhead stays visible — never covered by a node or its
+ * outline. (The one sanctioned overlap is a hovered node's 1.1× CSS
+ * grow, which may cover a nearby head a bit.)
+ */
+const NODE_OUTLINE_MAX_HALF = 1.5;
+const HEAD_TIP_CLEARANCE = 1;
+/** Keep-out margin beyond the node path that arrowheads must clear. */
+export const NODE_HEAD_MARGIN = NODE_OUTLINE_MAX_HALF + HEAD_TIP_CLEARANCE;
+/** Tolerated penetration into the inflated body: float noise only. */
+const HEAD_ALLOW = 0.05;
+/** Bare feet must leave the body outright, but a float-noise graze
+ *  (dot ≥ 0.02 off the face normal) is fine. */
+const FEET_PRESS_MIN = 0.02;
+/** Contour scan resolution and reach for re-slotting a violated end.
+ *  ±202°: the spiral may need to reach the face opposite the span's
+ *  departure (a top-face tail whose span dives needs the bottom face),
+ *  and violated ends are worst-first (rare extremes land long walks). */
+const ALLOC_STEP = (2 * Math.PI) / 180;
+const ALLOC_HALF_STEPS = 202; // ±202°: any face may be reached
+
+/**
+ * How deep this end's rendered geometry reaches into its own node body,
+ * in SVG units: for a head, the deepest triangle vertex inside the
+ * rect; for a bare foot, the depth of a point on the outgoing span
+ * (0 when the span leaves the face rather than diving under it).
+ *
+ * `px, py` is the anchor and `bx, by` the line's other end. The head
+ * triangle is built with the marker's own orientation convention:
+ * its tip extends along (anchor − other) — the path arrival direction
+ * — exactly as `orient="auto"`/`auto-start-reverse` render them. So a
+ * single flip=false probe reproduces every rendered head geometry.
+ */
+function anchorPenetration(
+  slot: FaceSlot,
+  px: number,
+  py: number,
+  bx: number,
+  by: number,
+): number {
+  const hw = slot.ei.w / 2;
+  const hh = slot.ei.h / 2;
+  if (slot.head) {
+    const travelX = px - bx;
+    const travelY = py - by;
+    const len = Math.hypot(travelX, travelY);
+    if (!(len > 0)) return 0;
+    const tri = markerHeadTriangle(
+      px,
+      py,
+      travelX / len,
+      travelY / len,
+      slot.strokeWidth,
+      false,
+    );
+    // Probe against the outline-inflated body (see NODE_HEAD_MARGIN):
+    // depth 0 means the whole triangle clears the node's painted
+    // outline, not just its body.
+    return trianglePenetrationDepth(
+      tri,
+      slot.ei.cx,
+      slot.ei.cy,
+      hw + NODE_HEAD_MARGIN,
+      hh + NODE_HEAD_MARGIN,
+    );
+  }
+  // Bare foot: probe the span just past the border. If the span leaves
+  // along the face (dot of the span direction — toward the other end —
+  // with the outward normal ≥ FEET_PRESS_MIN), convexity guarantees it
+  // never runs under the body; otherwise it dives and the probe's
+  // inside-depth is the violation measure.
+  const ux = bx - px;
+  const uy = by - py;
+  const len = Math.hypot(ux, uy);
+  if (!(len > 0)) return 0;
+  const dx = ux / len;
+  const dy = uy / len;
+  const probeLen = Math.min(2 * slot.strokeWidth, len * 0.5);
+  const qx = px + dx * probeLen;
+  const qy = py + dy * probeLen;
+  const normals = rectFaceNormals(px, py, slot.ei.cx, slot.ei.cy, hw, hh);
+  let press = -Number.POSITIVE_INFINITY;
+  for (const n of normals) {
+    press = Math.max(press, n.nx * dx + n.ny * dy);
+  }
+  if (press >= FEET_PRESS_MIN) return 0;
+  const qdx = qx - slot.ei.cx;
+  const qdy = qy - slot.ei.cy;
+  if (Math.abs(qdx) < hw && Math.abs(qdy) < hh) {
+    // A sub-half-unit graze (the span nearly paralleling the border)
+    // keeps the line's own stroke fully outside the interior and is
+    // too small to see — not a dive.
+    const depth = Math.min(hw - Math.abs(qdx), hh - Math.abs(qdy)) + 0.01;
+    return depth <= 0.5 ? 0 : depth;
+  }
+  return 0;
+}
+
+/** Solver position of a slot's other end (its anchor may be in flux). */
+const slotOtherPoint = (slot: FaceSlot): { x: number; y: number } => ({
+  x: slot.other.x,
+  y: slot.other.y,
+});
+
+/** A node body's probe geometry (for foreign-body head checks). */
+interface BodyBox {
+  key: string;
+  cx: number;
+  cy: number;
+  hw: number;
+  hh: number;
+}
+
+/** Unique node-body boxes across a line set (heads must avoid all of
+ *  them, not just their own node: adjacent nodes sit 14 apart and a
+ *  16-reaching head easily stabs into the neighbor). */
+function collectBodyBoxes(
+  lines: readonly { start: EdgeEndInput; end: EdgeEndInput }[],
+): BodyBox[] {
+  const m = new Map<string, BodyBox>();
+  for (const l of lines) {
+    for (const e of [l.start, l.end]) {
+      if (!m.has(e.nodeKey)) {
+        m.set(e.nodeKey, { key: e.nodeKey, cx: e.cx, cy: e.cy, hw: e.w / 2, hh: e.h / 2 });
+      }
+    }
+  }
+  return [...m.values()];
+}
+
+/**
+ * Slot violation = probe penetration beyond the design allowance.
+ * Heads must clear the outline-inflated body outright (float-noise
+ * margin only — see NODE_HEAD_MARGIN); bare feet grant a small clearing
+ * margin so "fine" is strictly negative (a single sign convention for
+ * the allocator).
+ */
+function slotViolates(slot: FaceSlot, bodies?: BodyBox[]): number {
+  const o = slotOtherPoint(slot);
+  return endViolates(
+    slot.ei,
+    o,
+    slot.strokeWidth,
+    slot.head,
+    slot.head ? HEAD_ALLOW : 0.01,
+    bodies,
+  );
+}
+
+/**
+ * Allocate face-aware border anchors (see the interface doc above).
+ * Only ends that currently violate are re-slotted — worst first,
+ * deterministically — and each settles against every earlier placement
+ * of its node (chord ≥ minSep against the bounded set), so valid
+ * arrangements churn not at all and the fill stays overlap-free.
+ * Mutates the line inputs' EdgeEndInput x/y in place.
+ */
+export function allocateAnchorFaces(
+  lines: readonly FaceAllocLineInput[],
+  minSep: number,
+  gap = BORDER_GAP,
+): void {
+  if (lines.length === 0) return;
+  const bodies = collectBodyBoxes(lines);
+  const slotsByNode = new Map<string, FaceSlot[]>();
+  lines.forEach((l, li) => {
+    for (const side of ["s", "e"] as const) {
+      const ei = side === "s" ? l.start : l.end;
+      const other = side === "s" ? l.end : l.start;
+      if (!(ei.w > 0 && ei.h > 0)) continue;
+       const slot: FaceSlot = {
+        lineI: li,
+        side,
+        ei,
+        other,
+        head: side === "s" ? l.markerStart !== undefined : l.markerEnd !== undefined,
+        strokeWidth: l.strokeWidth,
+      };
+      const list = slotsByNode.get(ei.nodeKey);
+      if (list) list.push(slot);
+      else slotsByNode.set(ei.nodeKey, [slot]);
+    }
+  });
+
+  const nodeKeys = [...slotsByNode.keys()].sort();
+  for (const nodeKey of nodeKeys) {
+    const slots = slotsByNode.get(nodeKey)!;
+    const { cx, cy, w, h } = slots[0].ei;
+    const hw = w / 2;
+    const hh = h / 2;
+    const violates = (slot: FaceSlot): number => {
+      let v = slotViolates(slot, bodies);
+      // Chord shortfall against the nearest sibling end: tip relaxation
+      // walks can squeeze two heads past each other on a crowded face;
+      // treat that shortfall as a violation the walk must clear.
+      const self = { x: slot.ei.x, y: slot.ei.y };
+      for (const sib of slots) {
+        if (sib === slot) continue;
+        const d = Math.hypot(sib.ei.x - self.x, sib.ei.y - self.y);
+        if (d < minSep - 1e-6) v = Math.max(v, minSep - d);
+      }
+      return v;
+    };
+    let moved = true;
+    for (let round = 0; round < 3 && moved; round++) {
+      moved = false;
+      const orders = slots
+        .map((slot, i) => ({ slot, i, viol: violates(slot) }))
+        .filter((v) => v.viol >= 0)
+        .sort(
+          (a, b) =>
+            b.viol - a.viol ||
+            a.i - b.i,
+        );
+      if (orders.length === 0) break;
+      // Ends already in a valid position are settled backdrop: every
+      // re-slot plans around them so the final set keeps minSep.
+      const settled: { x: number; y: number }[] = [];
+      for (let i = 0; i < slots.length; i++) {
+        if (!orders.some((v) => v.i === i)) {
+          settled.push({ x: slots[i].ei.x, y: slots[i].ei.y });
+        }
+      }
+      for (const v of orders) {
+        const slot = v.slot;
+        // Collapsed ends (overlapping bodies) have no meaningful angle.
+        if (Math.hypot(slot.ei.x - cx, slot.ei.y - cy) < 1) continue;
+        const theta0 = Math.atan2(slot.ei.y - cy, slot.ei.x - cx);
+        let found: { x: number; y: number } | null = null;
+        for (let k = 0; k <= ALLOC_HALF_STEPS * 2 && !found; k++) {
+          const mag = Math.ceil(k / 2);
+          const sgn = k % 2 === 1 ? -1 : 1;
+          const theta = theta0 + sgn * mag * ALLOC_STEP;
+          const p = contourFootAt(
+            cx,
+            cy,
+            hw,
+            hh,
+            theta,
+            // Head anchors sit one tip-overhang outside the keep-out
+            // margin, so the tip (reaching 1·sw back toward the node)
+            // lands exactly on the clearance boundary and the whole
+            // triangle clears body + outline. Bare feet stay on the
+            // border contour, still touching the node.
+            gap + (slot.head ? NODE_HEAD_MARGIN + slot.strokeWidth : 0),
+          );
+          const probe = { ...slot, ei: { ...slot.ei, x: p.x, y: p.y } };
+          if (violates(probe) >= 0) continue;
+          let blocked = false;
+          for (const q of settled) {
+            if (Math.hypot(q.x - p.x, q.y - p.y) < minSep) {
+              blocked = true;
+              break;
+            }
+          }
+          if (blocked) continue;
+          found = p;
+        }
+        if (found) {
+          slot.ei.x = found.x;
+          slot.ei.y = found.y;
+          moved = true;
+        }
+        settled.push({ x: slot.ei.x, y: slot.ei.y });
+      }
+    }
+  }
+}
+
+/**
+ * Last-resort guarantee for arrowheads: a head whose triangle still
+ * buries under its own node body — geometry with no valid on-border
+ * slot — floats its anchor off the border along the first escape
+ * direction that clears the probe. Radially outward first (a short
+ * hover above a face reads best), then back along the line (an
+ * inverted bundle pinned between overlapping bodies). Bounded retreat,
+ * deterministic, and flips nothing that already clears. Bare tails are
+ * never floated: a detached start reads as broken, so they keep their
+ * anchored position even when their span grazes the body.
+ */
+export function floatHiddenHeads(
+  lines: readonly FaceAllocLineInput[],
+): void {
+  const bodies = collectBodyBoxes(lines);
+  for (const l of lines) {
+    const ends: { ei: EdgeEndInput; other: EdgeEndInput; head: boolean }[] = [
+      {
+        ei: l.start,
+        other: l.end,
+        head: l.markerStart !== undefined,
+      },
+      {
+        ei: l.end,
+        other: l.start,
+        head: l.markerEnd !== undefined,
+      },
+    ];
+    for (const end of ends) {
+      // Only arrowheads ever float: visibility of a head is absolute
+      // (it must never hide behind the node), so a small gap is the
+      // least-bad fallback. A bare tail, by contrast, must keep its
+      // origin anchored — a detached line start reads as broken, while
+      // a residual sub-stroke graze is effectively invisible.
+      if (!end.head) continue;
+      const sw = l.strokeWidth;
+      const allow = HEAD_ALLOW;
+      if (endViolates(end.ei, end.other, sw, end.head, allow, bodies) <= 0) continue;
+      const rdx = end.ei.x - end.ei.cx;
+      const rdy = end.ei.y - end.ei.cy;
+      const r = Math.hypot(rdx, rdy);
+      if (!(r >= 1)) continue; // collapsed end: nothing to escape along
+      const rux = rdx / r;
+      const ruy = rdy / r;
+      const dx = end.ei.x - end.other.x;
+      const dy = end.ei.y - end.other.y;
+      const len = Math.hypot(dx, dy);
+      if (!(len > 0)) continue;
+      const eux = dx / len;
+      const euy = dy / len;
+      const cap = 1.5 * FULL_MARKER_REACH * sw;
+      for (let d = 2; d <= cap; d += 2) {
+        const trials = [
+          { x: end.ei.x + rux * d, y: end.ei.y + ruy * d },
+          { x: end.ei.x + eux * d, y: end.ei.y + euy * d },
+        ];
+        let committed = false;
+        for (const t of trials) {
+          const savedX = end.ei.x;
+          const savedY = end.ei.y;
+          end.ei.x = t.x;
+          end.ei.y = t.y;
+          if (endViolates(end.ei, end.other, sw, end.head, allow, bodies) <= 0) {
+            committed = true;
+            break;
+          }
+          end.ei.x = savedX;
+          end.ei.y = savedY;
+        }
+        if (committed) break;
+      }
+    }
+  }
+}
+
+/**
+ * Positive when this end's rendered geometry still reaches deeper into
+ * a node body than `allow` — the caller's design allowance for its own
+ * body. Negative margins mean the end clears with slack, so callers
+ * can test a single sign convention. When `bodies` is supplied, a head
+ * must also clear every FOREIGN body entirely (an arrowhead stabbing
+ * into an adjacent node is exactly the noise this engine exists to
+ * prevent). Shared by the face allocation pass, the swap-repair gates,
+ * and the float fallback.
+ */
+function endViolates(
+  ei: EdgeEndInput,
+  other: { x: number; y: number },
+  strokeWidth: number,
+  head: boolean,
+  allow: number,
+  bodies?: BodyBox[],
+): number {
+  const slot: FaceSlot = {
+    lineI: -1,
+    side: "e",
+    ei,
+    other: { ...other, nodeKey: "", cx: 0, cy: 0, w: 0, h: 0 },
+    head,
+    strokeWidth,
+  };
+  const depth = anchorPenetration(
+    slot,
+    ei.x,
+    ei.y,
+    other.x,
+    other.y,
+  );
+  let v = depth - allow;
+  if (head && bodies && bodies.length > 0) {
+    const dx = ei.x - other.x;
+    const dy = ei.y - other.y;
+    const len = Math.hypot(dx, dy);
+    if (len > 0) {
+      const tri = markerHeadTriangle(ei.x, ei.y, dx / len, dy / len, strokeWidth, false);
+      for (const b of bodies) {
+        if (b.key === ei.nodeKey) continue;
+        // Foreign nodes count with their outline inflated too: a head
+        // grazing a neighbor's painted border is as hidden as one
+        // grazing its own.
+        const fd = trianglePenetrationDepth(
+          tri,
+          b.cx,
+          b.cy,
+          b.hw + NODE_HEAD_MARGIN,
+          b.hh + NODE_HEAD_MARGIN,
+        );
+        if (fd > 0.05) v = Math.max(v, fd);
+      }
+    }
+  }
+  return v;
+}
+
 
 /**
  * Line length (in SVG units) one full arrowhead reaches back from its
@@ -1895,8 +2968,21 @@ export function spreadEdgeEnds(
 export const FULL_MARKER_REACH = 8;
 /** Same for the 0.6× small variant (5.4-wide viewport, refX 4.8). */
 export const SMALL_MARKER_REACH = 4.8;
-/** Minimum bare line kept visible between arrowheads / behind a tail. */
-export const MARKER_END_PAD = 3;
+/** Minimum bare line kept visible between the two heads of a
+ *  double-headed line (covering both tips' past-vertex overhang plus a
+ *  breathing gap): below this plain length the heads shrink instead. */
+export const MARKER_END_PAD = 6;
+
+/**
+ * Small-variant marker id (`url(#arrowhead)` → `url(#arrowhead-sm)`),
+ * matching the `<defs>` ids in the renderer. Idempotent: already-small
+ * ids pass through unchanged, so double application can never produce
+ * a dangling `…-sm-sm` reference with no def behind it.
+ */
+export function toSmallMarkerId(marker: string | undefined): string | undefined {
+  if (marker === undefined) return undefined;
+  return marker.endsWith("-sm)") ? marker : marker.replace(/\)$/, "-sm)");
+}
 
 /**
  * Keep the two arrowheads of a double-headed line from intersecting
@@ -1913,7 +2999,7 @@ export function fitMarkersToLength(
   markerEnd: string | undefined,
 ): { markerStart?: string; markerEnd?: string } {
   if (!markerStart || !markerEnd) return { markerStart, markerEnd };
-  const toSmall = (m: string) => m.replace(/\)$/, "-sm)");
+  const toSmall = toSmallMarkerId;
   const full = FULL_MARKER_REACH * strokeWidth;
   const small = SMALL_MARKER_REACH * strokeWidth;
   if (len >= 2 * full + MARKER_END_PAD) return { markerStart, markerEnd };
@@ -2076,6 +3162,7 @@ const TIP_MIN_GAIN = 0.1;
  */
 export function separateHeadTips(
   lines: readonly HeadLineInput[],
+  minSep = 14,
 ): { start: { x: number; y: number }; end: { x: number; y: number } }[] {
   interface Moved {
     cx: number;
@@ -2087,8 +3174,10 @@ export function separateHeadTips(
     ox: number;
     oy: number;
     theta0: number;
+    nodeKey: string;
+    ownKey: string;
   }
-  const asMoved = (e: EdgeEndInput): Moved => ({
+  const asMoved = (e: EdgeEndInput, ownKey: string): Moved => ({
     cx: e.cx,
     cy: e.cy,
     hw: e.w / 2,
@@ -2098,6 +3187,8 @@ export function separateHeadTips(
     ox: e.x,
     oy: e.y,
     theta0: Math.atan2(e.y - e.cy, e.x - e.cx),
+    nodeKey: e.nodeKey,
+    ownKey,
   });
   const wrapAngle = (a: number): number => {
     while (a > Math.PI) a -= 2 * Math.PI;
@@ -2111,11 +3202,16 @@ export function separateHeadTips(
   // only moves that truly grow the tip distance are applied. Net
   // displacement is capped so ping-ponging between two neighbours
   // cannot burn the budget, and walks stay on the facing side.
-  const pushApart = (
+  // `pressGate` (built per moved head by the caller) rejects any
+  // candidate that would bury that head under its own node body —
+  // de-overlapping two heads must never trade one legibility defect
+  // for another.
+   const pushApart = (
     m: Moved,
     qx: number,
     qy: number,
     step: number,
+    pressGate?: (px: number, py: number) => boolean,
   ): boolean => {
     const dx = m.x - m.cx;
     const dy = m.y - m.cy;
@@ -2132,11 +3228,16 @@ export function separateHeadTips(
       if (Math.abs(wrapAngle(theta - m.theta0)) > TIP_MAX_BEND) continue;
       const ux2 = Math.cos(theta);
       const uy2 = Math.sin(theta);
-      const reachX = Math.abs(ux2) > 1e-9 ? m.hw / Math.abs(ux2) : Infinity;
-      const reachY = Math.abs(uy2) > 1e-9 ? m.hh / Math.abs(uy2) : Infinity;
-      const t = Math.min(reachX, reachY) + BORDER_GAP;
+      const t = roundedRectRayDistance(m.hw, m.hh, ux2, uy2, BORDER_GAP);
       const px = m.cx + ux2 * t;
       const py = m.cy + uy2 * t;
+      if (pressGate && !pressGate(px, py)) continue;
+      // Chord discipline: a walked head must not crowd its node's
+      // border below the spread's minimum (unless the move improves an
+      // already-cramped sibling chord) — tip walks otherwise squeeze
+      // crowded borders and the face allocator cannot undo a
+      // globally-stuck crunch.
+      if (siblingsAt(m.nodeKey, px, py, m.x, m.y, m.ownKey)) continue;
       if (Math.hypot(px - m.ox, py - m.oy) > TIP_MAX_WALK) continue;
       if (Math.hypot(px - qx, py - qy) - before < TIP_MIN_GAIN * (step / TIP_PUSH_STEP)) continue;
       m.x = px;
@@ -2154,6 +3255,37 @@ export function separateHeadTips(
     ex: l.end.x,
     ey: l.end.y,
   }));
+  // True when a candidate position (px, py) would sit closer to some
+  // sibling end of the same node than BOTH the spread's minimum and
+  // the position's current chord — i.e. only moves that worsen an
+  // already-cramped border (or create a new crunch) are blocked.
+  // Inputs can arrive cramped (converging heads from earlier passes);
+  // blocking every sub-minSep candidate would freeze them forever.
+  const siblingsAt = (
+    nodeKey: string,
+    px: number,
+    py: number,
+    curX: number,
+    curY: number,
+    ownKey: string,
+  ): boolean => {
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].key === ownKey) continue;
+      if (lines[i].start.nodeKey === nodeKey) {
+        const dNew = Math.hypot(cur[i].sx - px, cur[i].sy - py);
+        if (dNew < Math.min(Math.hypot(cur[i].sx - curX, cur[i].sy - curY), minSep) - 1e-9) {
+          return true;
+        }
+      }
+      if (lines[i].end.nodeKey === nodeKey) {
+        const dNew = Math.hypot(cur[i].ex - px, cur[i].ey - py);
+        if (dNew < Math.min(Math.hypot(cur[i].ex - curX, cur[i].ey - curY), minSep) - 1e-9) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   // Macro rounds: one relaxation pass usually converges, but a pass can
   // stall with residual pairs when early moves burn the net-walk
   // budget on pairs that a later pass resolves cheaply from the new
@@ -2161,10 +3293,10 @@ export function separateHeadTips(
   // finishes the job; TIP_MACRO_PASSES passes bound the total work.
   for (let macro = 0; macro < TIP_MACRO_PASSES; macro++) {
     const starts: Moved[] = lines.map((l, i) =>
-      asMoved({ ...l.start, x: cur[i].sx, y: cur[i].sy }),
+      asMoved({ ...l.start, x: cur[i].sx, y: cur[i].sy }, l.key),
     );
     const ends: Moved[] = lines.map((l, i) =>
-      asMoved({ ...l.end, x: cur[i].ex, y: cur[i].ey }),
+      asMoved({ ...l.end, x: cur[i].ex, y: cur[i].ey }, l.key),
     );
     let converged = false;
     for (let round = 0; round < TIP_RELAX_ROUNDS; round++) {
@@ -2237,14 +3369,48 @@ export function separateHeadTips(
         const i = keyToIndex.get(h.key)!;
         return h.tag === "s" ? starts[i] : ends[i];
       };
+      // Per-head press gate: a candidate position is accepted only when
+      // the head triangle built there (tip along anchor − other end of
+      // the same line, the markers' own orientation) stays outside the
+      // head's node body AND its painted outline (the body probed with
+      // the NODE_HEAD_MARGIN inflation).
+      // Orthogonal L-path heads render along a final axis-aligned
+      // segment that differs from this center-line geometry, so their
+      // gate would be modelled wrong — leave them ungated.
+      const gateFor = (
+        h: Head,
+      ): ((px: number, py: number) => boolean) | undefined => {
+        const i = keyToIndex.get(h.key)!;
+        const l = lines[i];
+        if (l.lPathHeads) return undefined;
+        const o = h.tag === "s" ? cur[i].ex : cur[i].sx;
+        const oy = h.tag === "s" ? cur[i].ey : cur[i].sy;
+        const sw = l.strokeWidth;
+        return (px: number, py: number): boolean => {
+          const dx = px - o;
+          const dy = py - oy;
+          const len = Math.hypot(dx, dy);
+          if (!(len > 0)) return false;
+          const tri = markerHeadTriangle(px, py, dx / len, dy / len, sw, false);
+          const moved = endOf(h);
+          return (
+            trianglePenetrationDepth(
+              tri,
+              moved.cx,
+              moved.cy,
+              moved.hw + NODE_HEAD_MARGIN,
+              moved.hh + NODE_HEAD_MARGIN,
+            ) <= HEAD_ALLOW
+          );
+        };
+      };
       const step = TIP_PUSH_STEP / (1 + round / 6);
       for (const [ha, hb] of pairs) {
         const ma = endOf(ha);
         const mb = endOf(hb);
-        pushApart(ma, mb.x, mb.y, step);
-        pushApart(mb, ma.x, ma.y, step);
-      }
-  }
+        pushApart(ma, mb.x, mb.y, step, gateFor(ha));
+        pushApart(mb, ma.x, ma.y, step, gateFor(hb));
+      }  }
     // Write the macro's settled positions back; a following macro (if
     // needed) re-runs grouping and walking from here with fresh
     // per-endpoint budgets.

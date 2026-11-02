@@ -16,6 +16,8 @@ import {
   headTrianglesIntersect,
   separateHeadTips,
   groupAclSpecs,
+  contourXYToS,
+  contourPerimeter,
   BORDER_GAP,
 } from "../client/src/lib/graphLayouts.ts";
 
@@ -108,11 +110,17 @@ function crossPairsIntersect(outs, metas) {
   }
   ok(minChord >= MIN_SEP - 1e-6, true, "converging trio: chord >= minSep");
   let onBorder = true;
+  // Border check via the rounded-rect SDF (nodes render with rx 8 —
+  // the contour model must match the rendered border, corners included).
   for (const p of out) {
-    const ux = Math.cos(ang(p));
-    const uy = Math.sin(ang(p));
-    const t = Math.min(50 / Math.abs(ux), 30 / Math.abs(uy)) + BORDER_GAP;
-    if (Math.abs(Math.hypot(p.x, p.y) - t) > 1e-6) onBorder = false;
+    const c = 8;
+    const dx = Math.abs(p.x) - (50 - c);
+    const dy = Math.abs(p.y) - (30 - c);
+    const d =
+      Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) +
+      Math.min(Math.max(dx, dy), 0) -
+      c - BORDER_GAP;
+    if (Math.abs(d) > 1e-6) onBorder = false;
   }
   ok(onBorder, true, "converging trio: all ends on border+gap");
   const thetas = out.map(ang).sort((a, b) => a - b);
@@ -139,25 +147,30 @@ function crossPairsIntersect(outs, metas) {
   }
   ok(gapsOk, true, "near-collinear ends: every gap >= required arc");
   // The far end (180°) must still be the last one, not wrapped around.
-  okNear(Math.max(...out.map(ang)), Math.PI, 0.05, "far end: stays on its side");
+  // (atan2 of a left-pointing foot yields −π for a −0.0 y residue, so
+  // normalize to [0, 2π) before the max.)
+  const norm = (a) => (a < 0 ? a + 2 * Math.PI : a);
+  okNear(Math.max(...out.map((p) => norm(ang(p)))), Math.PI, 0.05, "far end: stays on its side");
 }
 
-// 5) Over-subscribed hub (60 identical ends, requirements exceed 2π):
-//    equal spacing tiles the circle instead of churning.
+// 5) Over-subscribed hub (60 identical ends, requirements exceed the
+//    contour): equal tiling in ARC LENGTH instead of churning.
 {
   const ends = [];
   for (let i = 0; i < 60; i++) ends.push(hub(50, 0));
   const out = spreadEdgeEnds(ends, MIN_SEP);
-  const thetas = out.map(ang).sort((a, b) => a - b);
+  // gaps measured in contour arc length (the tiling domain)
+  const sOf = (p) => contourXYToS(p.x, p.y, 50, 30);
+  const ss = out.map(sOf).sort((a, b) => a - b);
   let minGap = Infinity;
   let maxGap = 0;
-  for (let k = 0; k < thetas.length; k++) {
-    const a = thetas[k];
-    const b = thetas[(k + 1) % thetas.length] + (k === thetas.length - 1 ? 2 * Math.PI : 0);
+  for (let k = 0; k < ss.length; k++) {
+    const a = ss[k];
+    const b = ss[(k + 1) % ss.length] + (k === ss.length - 1 ? contourPerimeter(50, 30) : 0);
     minGap = Math.min(minGap, b - a);
     maxGap = Math.max(maxGap, b - a);
   }
-  const tile = (2 * Math.PI) / 60;
+  const tile = contourPerimeter(50, 30) / 60;
   ok(minGap > tile - 0.01, true, "oversubscribed hub: min gap near tile");
   ok(maxGap < tile + 0.01, true, "oversubscribed hub: max gap near tile");
   ok(out.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y)), true, "oversubscribed hub: all finite");

@@ -1,4 +1,5 @@
 import type { Device } from "@shared/schema";
+import { shortDeviceName } from "./networkUtils";
 
 export type ActivityType = "connected" | "disconnected" | "unstable";
 
@@ -42,7 +43,7 @@ export function seedActivities(
     .slice(0, limit)
     .map((d) => ({
       id: `seed-${d.id}`,
-      message: `${d.name} ${statusVerb(d.status)}`,
+      message: `${shortDeviceName(d.name)} ${statusVerb(d.status)}`,
       time: new Date(d.lastSeen).toISOString(),
       type: toActivityType(d.status),
     }));
@@ -82,7 +83,7 @@ export function activityFromUpdate(
   activityCounter += 1;
   return {
     id: `live-${Date.now()}-${activityCounter}`,
-    message: `${data.name} ${statusVerb(data.status)}`,
+    message: `${shortDeviceName(data.name)} ${statusVerb(data.status)}`,
     time: new Date().toISOString(),
     type: toActivityType(data.status),
   };

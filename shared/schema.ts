@@ -91,6 +91,37 @@ export interface AclState {
   warnings: string[];
   /** ISO timestamp of the last successful policy fetch, or null. */
   updatedAt: string | null;
+  /**
+   * Tags defined by the tailnet policy (`tagOwners`), whether or not any
+   * device currently carries them. Sorted, lowercased. Empty when no
+   * policy is available.
+   */
+  definedTags: string[];
+  /**
+   * Tag-level permitted pairs resolved straight from the policy rules
+   * (`src`/`dst` selectors → tags), so relationships naming tags with
+   * no current devices survive — device-level expansion drops those.
+   * Empty when no policy is available. Absent on older servers (the
+   * client then falls back to aggregating device links).
+   */
+  tagLinks: TagLink[];
+}
+
+/**
+ * A directed "permitted by tailnet ACL policy" edge between two tags,
+ * resolved from rule selectors rather than device membership: either
+ * endpoint may name a tag no device currently carries. `via` names the
+ * source rule (e.g. `grants[2]`), `ports`/`proto`/`detail` match AclLink.
+ */
+export interface TagLink {
+  fromTag: string;
+  toTag: string;
+  via: string;
+  ports: string;
+  /** Transport/app protocol (`tcp`, `udp`→normalized, `*`, or `ssh`). */
+  proto: string;
+  /** Extra qualifier, e.g. SSH local users (`as root, ubuntu`). */
+  detail?: string;
 }
 
 export interface DeviceUpdate {

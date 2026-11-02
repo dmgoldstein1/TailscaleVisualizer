@@ -29,22 +29,31 @@ import {
   orthogonalPath,
   bundledPath,
   trimLineToNodes,
+  BORDER_GAP,
   aggregateEdges,
   groupKeyFor,
   groupLabelFor,
   groupCodeFor,
   estimateTextWidth,
   nudgeBadgeCenter,
+  boxIsFree,
   measureNodeBox,
   nodeFirstBaseline,
   ACL_SPEC_PALETTE,
   groupAclSpecs,
   aclSpecLabel,
   assignAclSpecColors,
-  parallelEdgeOffset,
+  toSmallMarkerId,
+  pairLaneOffsets,
   shiftPairPerpendicular,
   spreadEdgeEnds,
+  reconcilePairLanes,
+  resolveSharedCrossings,
+  allocateAnchorFaces,
+  floatHiddenHeads,
   fitMarkersToLength,
+  trianglePenetrationDepth,
+  NODE_HEAD_MARGIN,
   separateHeadTips,
   markerHeadTriangle,
   headTrianglesIntersect,
@@ -55,6 +64,7 @@ import {
   type ObstacleRect,
   type XY,
 } from "@/lib/graphLayouts";
+import { shortDeviceName } from "@/lib/networkUtils";
 import type { Device, Connection, AclLink } from "@shared/schema";
 
 /** Minimum chord distance between two edge attachment points on the
@@ -85,6 +95,34 @@ interface RenderedEdgeLine {
   title: string | null;
 }
 
+/**
+ * A self-access loop rendered as a semicircular arc outside one node
+ * (Tag Topology intra-tag permissions: distinct members of the tag
+ * reaching each other). Loops fan across whichever face of the node has
+ * room, overlapping their neighbor by about half instead of nesting.
+ * Styling mirrors the pair-edge rules — gray solid for an all-traffic
+ * grant with a live mesh session, blue dashed when permitted but idle,
+ * one colored arc per distinct `proto|ports` spec — so loop colors
+ * always match the edge legend. Direction is ambiguous at tag
+ * granularity, so each arc carries a single cosmetic return head: a
+ * bent triangle centered on the ARC itself — its base is a radial
+ * cross-section of the loop (the shaft bisects it) and its tip
+ * continues along the end tangent but stops just short of the node's
+ * painted outline, so every head pixel stays visible at rest (the one
+ * sanctioned overlap is a hovered node's CSS grow, which may cover a
+ * head a bit) — and the head bends around the end of the curve instead
+ * of standing rigidly on the tangent like the straight-line heads do.
+ */
+export interface NodeLoopLine {
+  /** Canonical `proto|ports` spec key, or null for the all-traffic loop. */
+  specKey: string | null;
+  title: string | null;
+  /** True when two members share a mesh session (solid vs dashed). */
+  inMesh: boolean;
+  /** True when that session is active (brighter vs darker gray). */
+  inMeshActive: boolean;
+}
+
 interface NetworkTopologyProps {
   devices: Device[];
   connections: Connection[];
@@ -95,12 +133,30 @@ interface NetworkTopologyProps {
   /** ISO timestamp of the last successful ACL fetch, or null. */
   aclUpdatedAt: string | null;
   onDeviceClick: (device: Device) => void;
+  /**
+   * localStorage key for the Layout A/B presets. Views that embed this
+   * graph with a different node identity (e.g. Tag Topology) pass their
+   * own key so saved cameras never cross-apply between views.
+   */
+  presetStorageKey?: string;
+  /**
+   * Self-access loops per node id (Tag Topology intra-tag
+   * permissions). Absent/empty in the device graph.
+   */
+  nodeLoops?: Map<number, NodeLoopLine[]>;
+  /**
+   * Pack degree-0 nodes (no mesh edges — e.g. unused tags) into a
+   * compact corner grid instead of letting force repulsion scatter
+   * them across the canvas. Tag Topology sets this; the device graph
+   * leaves every node in the arrangement.
+   */
+  packIsolatedNodes?: boolean;
 }
 
 /** Small ⓘ button showing its explanation as a hover tooltip. */
 function InfoTip({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <Tooltip>
+    <Tooltip delayDuration={200}>
       <TooltipTrigger asChild>
         <button
           type="button"
@@ -128,11 +184,13 @@ const LEGEND_DEFINITIONS = {
   Coordinator:
     "Reference node (`isCoordinator`: first imported device or an exit node). Its hostname supplies the tailnet label and it seeds hierarchical / radial layouts as the traversal root. Rendered in Tailscale blue, overriding the status fill, so it stays identifiable even when its own status changes.",
   Active:
-    "Live mesh session (`connection.status === 'active'`) where the ACL imposes no port restriction (`*`, `tcp:*`, `udp:*`) — or where no ACL data has been fetched yet. Solid gray (2px, single arrowhead). Hover the line itself for the permitting rules (`via acls[i]`). Inactive sessions use the same hue, darker and dashed.",
+    "Live mesh session (`connection.status === 'active'`) where the ACL imposes no port restriction (`*`, `tcp:*`, `udp:*`) — or where no ACL data has been fetched yet. Solid gray (2px). The arrowhead(s) show the policy's permitted direction: one when the grant is one-way (the physical session's stored direction is ignored — whoever initiated the tunnel says nothing about what the policy allows), two when both directions are permitted. Hover the line itself for the permitting rules (`via acls[i]`). Inactive sessions use the same hue, darker and dashed.",
   PermittedIdle:
     "Allowed by the tailnet ACL but with no current mesh session — typically an offline, idle, or on-demand peer. Blue dashed (1.5px, `6 3`) with arrowheads showing the allowed direction (double-headed when both directions are permitted). Dialing would succeed without a policy change.",
   AclColors:
-    "Each distinct `proto:ports` restriction gets a deterministic color (spec keys sorted, drawn from the palette). One parallel line per spec, offset symmetrically around the pair axis: solid when the pair also has a live mesh link, dashed when permitted-but-idle. Tailscale SSH always keeps its own line because login capability is distinct from open ports. Hover any line for its source rules and direction.",
+    "Each distinct `proto:ports` restriction gets a deterministic color (spec keys sorted, drawn from the palette). One parallel line per spec, fanned together with the pair's gray all-traffic line — or its blue idle line — which takes the first fan slot, so no two lines ever stack exactly on top of each other: solid when the pair also has a live mesh link, dashed when permitted-but-idle. Tailscale SSH always keeps its own line because login capability is distinct from open ports. Hover any line for its source rules and direction.",
+  SelfAccess:
+    "A loop arcing outside a tag node means distinct members of that tag are permitted to reach each other — the tag can communicate with itself. Loops fan across whichever side of the node has room (overlapping rings rather than a nested stack). Colors follow the same rules as pair edges: gray solid for all traffic over a live mesh session (darker dashed when that session is inactive), blue dashed when permitted but idle, one spec-colored arc per distinct `proto:ports` restriction (Tailscale SSH keeps its own arc). Hover a loop for its source rules.",
 } as const;
 
 /** Per-spec definition for a dynamic ACL color entry (`proto|ports` key). */
@@ -153,6 +211,33 @@ function aclSpecDefinition(key: string): string {
   return `Only ${proto.toUpperCase()} ${ports} permitted (e.g. ${proto} ${ports}). Parallel colored line — solid with a live mesh session, dashed when permitted-but-idle. Hover the line for its source rules and direction.`;
 }
 
+/** Render `code` spans inside a plain definition string as <code>. */
+function RichDefinition({ text }: { text: string }) {
+  const parts = text.split("`");
+  return (
+    <>
+      {parts.map((part, i) =>
+        i % 2 === 1 ? (
+          <code
+            key={i}
+            className="rounded bg-muted px-1 py-px font-mono text-[11px] text-foreground"
+          >
+            {part}
+          </code>
+        ) : (
+          <span key={i}>{part}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+/** Strip backticks for screen-reader labels (they would be read aloud). */
+function plainLabel(term: string, definition: ReactNode): string {
+  if (typeof definition !== "string") return term;
+  return `${term} — ${definition.replaceAll("`", "")}`;
+}
+
 /** One legend row wrapped in a hover tooltip showing its full definition. */
 function LegendItem({
   term,
@@ -164,12 +249,12 @@ function LegendItem({
   children: ReactNode;
 }) {
   return (
-    <Tooltip>
+    <Tooltip delayDuration={200}>
       <TooltipTrigger asChild>
         <div
           className="flex items-center space-x-2 cursor-help"
           tabIndex={0}
-          aria-label={`${term} — ${typeof definition === "string" ? definition : term}`}
+          aria-label={plainLabel(term, definition)}
         >
           {children}
           <Info className="h-3 w-3 text-muted-foreground/60 shrink-0" />
@@ -178,7 +263,11 @@ function LegendItem({
       <TooltipContent side="right" className="max-w-xs">
         <p className="text-xs font-medium mb-1">{term}</p>
         <div className="text-xs text-muted-foreground leading-snug">
-          {definition}
+          {typeof definition === "string" ? (
+            <RichDefinition text={definition} />
+          ) : (
+            definition
+          )}
         </div>
       </TooltipContent>
     </Tooltip>
@@ -199,11 +288,16 @@ function pairKeyOf(a: number, b: number): string {
   return a < b ? `${a}>${b}` : `${b}>${a}`;
 }
 
-/** Initial visualization method; `?layout=<id>` deep-links a specific view. */
-function initialLayoutMode(): LayoutMode {
+/** Layout id deep-linked via `?layout=<id>`, or null when not deep-linked. */
+function deepLinkedLayoutMode(): LayoutMode | null {
   const q = new URLSearchParams(window.location.search).get("layout");
   if (q && (LAYOUTS.some((l) => l.id === q) as boolean)) return q as LayoutMode;
-  return "force";
+  return null;
+}
+
+/** Initial visualization method when the URL deep-links none. */
+function initialLayoutMode(): LayoutMode {
+  return deepLinkedLayoutMode() ?? "force";
 }
 
 /** Preset slot ids for the visualization-bar Layout A/B column. */
@@ -223,10 +317,12 @@ interface SavedLayout {
 const LAYOUT_PRESET_KEY = "tailscale-viz-layout-presets-v1";
 
 /** Load persisted A/B presets (null slots when absent or invalid). */
-function loadLayoutPresets(): Record<PresetSlot, SavedLayout | null> {
+function loadLayoutPresets(
+  storageKey: string = LAYOUT_PRESET_KEY,
+): Record<PresetSlot, SavedLayout | null> {
   const empty = { A: null, B: null } as Record<PresetSlot, SavedLayout | null>;
   try {
-    const raw = localStorage.getItem(LAYOUT_PRESET_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return empty;
     const parsed = JSON.parse(raw) as Partial<Record<PresetSlot, SavedLayout>>;
     return {
@@ -276,6 +372,25 @@ function parseSavedLayout(data: unknown): SavedLayout | null {
   };
 }
 
+/**
+ * Live-view snapshot of the last displayed state per `presetStorageKey`
+ * (module memory, not persistent storage). Radix Tabs unmounts the
+ * inactive tab panel, so leaving Network Topology / Tag Topology
+ * discards every in-memory view parameter; the component's next mount
+ * replays this snapshot so a round-trip through another tab is lossless
+ * — whether or not that view was saved into a Layout A/B slot.
+ * Deliberately session-scoped: a fresh page load starts with a clean
+ * autofit (explicit Layout Apply is what survives reloads via the
+ * localStorage presets above).
+ */
+const liveViewStore = new Map<string, SavedLayout>();
+
+/** Live-state snapshot this view had when it was last unmounted. */
+function loadLiveView(storageKey: string): SavedLayout | null {
+  const snap = liveViewStore.get(storageKey);
+  return snap ? parseSavedLayout(snap) : null;
+}
+
 export function NetworkTopology({
   devices,
   connections,
@@ -283,22 +398,43 @@ export function NetworkTopology({
   aclWarnings,
   aclUpdatedAt,
   onDeviceClick,
+  presetStorageKey = LAYOUT_PRESET_KEY,
+  nodeLoops,
+  packIsolatedNodes = false,
 }: NetworkTopologyProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
+  // Boot restore: reopening this view replays the live snapshot taken
+  // when it was last on screen (captured once per mount, before the
+  // state initializers below). A `?layout=` deep link is an explicit
+  // intent, so no restore happens for it. The mount autofit effects
+  // further down still run; the re-assert effect near them re-applies
+  // the camera afterwards, and the persistence effect (below) keeps the
+  // store current whenever any user-changeable parameter changes.
+  const bootViewRef = useRef<SavedLayout | null | undefined>(undefined);
+  if (bootViewRef.current === undefined) {
+    bootViewRef.current =
+      deepLinkedLayoutMode() === null ? loadLiveView(presetStorageKey) : null;
+  }
+  const bootView = bootViewRef.current;
+
   // View transform in viewBox units: screen(x) = pan + scale * x
-  const [scale, setScale] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [scale, setScale] = useState(bootView?.scale ?? 1);
+  const [pan, setPan] = useState(bootView?.pan ?? { x: 0, y: 0 });
   // Per-node drag offsets in viewBox units (local only, never mutates props)
-  const [nodeOffsets, setNodeOffsets] = useState<Map<number, { x: number; y: number }>>(new Map());
+  const [nodeOffsets, setNodeOffsets] = useState<Map<number, { x: number; y: number }>>(
+    () => new Map(bootView?.nodeOffsets ?? []),
+  );
 
   // --- Visualization-method state (Graph-Drawing-Algorithms.md §1 + §5) ---
-  const [layoutMode, setLayoutMode] = useState<LayoutMode>(initialLayoutMode);
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>(
+    () => bootView?.layoutMode ?? initialLayoutMode(),
+  );
   // Edge aggregation (§2C): collapse inter-group links into one thick edge.
-  const [aggregate, setAggregate] = useState(false);
+  const [aggregate, setAggregate] = useState(bootView?.aggregate ?? false);
   // Focus-plus-context (§2D): hovering a node dims non-neighbors.
-  const [focusOn, setFocusOn] = useState(true);
+  const [focusOn, setFocusOn] = useState(bootView?.focusOn ?? true);
   const [focusId, setFocusId] = useState<number | null>(null);
   // Line-hover isolation (§2D): hovering a rendered edge keeps that line
   // plus its two endpoint nodes lit while everything else fades. Takes
@@ -333,7 +469,9 @@ export function NetworkTopology({
   // A pending timer must never fire after unmount (tab switches).
   useEffect(() => () => cancelFocusTimer(), []);
   // Community supernodes: which clusters are expanded.
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(
+    () => new Set(bootView?.expanded ?? []),
+  );
 
   // Active gesture bookkeeping (refs so handlers stay fresh without re-binding)
   const gestureRef = useRef<
@@ -364,7 +502,7 @@ export function NetworkTopology({
   // and the camera: zoom, pan, manual node drags). Persisted so Apply
   // survives reloads.
   const [presets, setPresets] = useState<Record<PresetSlot, SavedLayout | null>>(
-    loadLayoutPresets,
+    () => loadLayoutPresets(presetStorageKey),
   );
   // Set while applying a preset whose method differs: skips the
   // layoutMode effect's reset + autofit so the restored camera survives.
@@ -384,14 +522,14 @@ export function NetworkTopology({
       setPresets((prev) => {
         const next = { ...prev, [slot]: preset };
         try {
-          localStorage.setItem(LAYOUT_PRESET_KEY, JSON.stringify(next));
+          localStorage.setItem(presetStorageKey, JSON.stringify(next));
         } catch {
           // Storage full/blocked: keep the in-memory preset only.
         }
         return next;
       });
     },
-    [layoutMode, aggregate, focusOn, expanded, scale, pan, nodeOffsets],
+    [layoutMode, aggregate, focusOn, expanded, scale, pan, nodeOffsets, presetStorageKey],
   );
 
   const applyPreset = useCallback(
@@ -430,6 +568,14 @@ export function NetworkTopology({
     [layoutMode, aggregate, focusOn, expanded, scale, pan, nodeOffsets],
   );
 
+  // Live-view persistence: whenever any user-changeable parameter changes,
+  // record the snapshot so this view's next mount (a tab round-trip
+  // unmounts and remounts the component) shows exactly what was on
+  // screen when it went away — preset-applied or freehand alike.
+  useEffect(() => {
+    liveViewStore.set(presetStorageKey, snapshotPreset());
+  }, [snapshotPreset, presetStorageKey]);
+
   const downloadPreset = useCallback(
     (slot: PresetSlot) => {
       const preset = presets[slot] ?? snapshotPreset();
@@ -439,13 +585,16 @@ export function NetworkTopology({
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `tailscale-layout-${slot}.json`;
+      const fileSlug = presetStorageKey.includes("tag")
+        ? "tailscale-tag-layout"
+        : "tailscale-layout";
+      a.download = `${fileSlug}-${slot}.json`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
     },
-    [presets, snapshotPreset],
+    [presets, snapshotPreset, presetStorageKey],
   );
 
   const [importError, setImportError] = useState<string | null>(null);
@@ -470,7 +619,7 @@ export function NetworkTopology({
           setPresets((prev) => {
             const next = { ...prev, [slot]: parsed };
             try {
-              localStorage.setItem(LAYOUT_PRESET_KEY, JSON.stringify(next));
+              localStorage.setItem(presetStorageKey, JSON.stringify(next));
             } catch {
               // Storage full/blocked: keep the in-memory preset only.
             }
@@ -493,7 +642,7 @@ export function NetworkTopology({
           );
         });
     },
-    [layoutMode],
+    [layoutMode, presetStorageKey],
   );
 
   // Status colors (nodes are rounded rects filled by status)
@@ -570,13 +719,168 @@ export function NetworkTopology({
       expandedSet,
       VIEW_W,
       VIEW_H,
-      (d) => measureNodeBox(d.name, d.ipAddress, true),
+      (d) => measureNodeBox(shortDeviceName(d.name), d.ipAddress, true),
       cached ? cached.result.positions : undefined,
     );
     layoutCacheRef.current = { key: layoutInputKey, result };
     return result;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layoutInputKey, layoutNonce, devices, connections, expandedSet, layoutMode]);
+
+  // Layout modes with no per-node positional semantics: isolated nodes
+  // may be packed into a corner grid without breaking a metaphor.
+  // Compound / constraint / community arrange nodes deliberately
+  // (containers, type columns, clusters), so packing stays off there.
+  const PACKABLE_LAYOUTS: ReadonlySet<LayoutMode> = useMemo(
+    () => new Set<LayoutMode>(["force", "hierarchical", "orthogonal", "radial", "bundled"]),
+    [],
+  );
+
+  // --- Isolated-node packing (space efficiency) -------------------------
+  // Degree-0 nodes (no mesh edges — e.g. unused tags) shape the force
+  // arrangement not at all, yet all-pairs repulsion still scatters them
+  // across the canvas, pushing connected nodes apart and wasting space.
+  // When packIsolatedNodes is set, they are flowed into a compact block
+  // (rows of variable-width nodes, capped block width) placed in the
+  // corner with the least overlap over arranged nodes, each nudged
+  // clear with the same spiral search badge pills use (no text is
+  // involved, so the legibility contract is unaffected). A pure
+  // function of the layout inputs, so caching, tweening, and the
+  // presence-not-topology rule all keep working: the packed map simply
+  // replaces the raw positions as the tween target.
+  const displayPositions = useMemo(() => {
+    if (
+      !packIsolatedNodes ||
+      layoutMode === "matrix" ||
+      (layoutResult.groups?.length ?? 0) > 0 ||
+      !PACKABLE_LAYOUTS.has(layoutMode)
+    ) {
+      return layoutResult.positions;
+    }
+    const degree = new Map<number, number>();
+    for (const d of devices) degree.set(d.id, 0);
+    for (const c of connections) {
+      degree.set(c.fromDeviceId, (degree.get(c.fromDeviceId) ?? 0) + 1);
+      degree.set(c.toDeviceId, (degree.get(c.toDeviceId) ?? 0) + 1);
+    }
+    const isolated = devices.filter((d) => (degree.get(d.id) ?? 0) === 0);
+    if (isolated.length === 0) return layoutResult.positions;
+    // Worst-case boxes (IP line assumed visible) so packed nodes clear
+    // neighbors at any zoom level.
+    const boxes = new Map<number, { w: number; h: number }>();
+    for (const d of isolated) {
+      boxes.set(
+        d.id,
+        measureNodeBox(shortDeviceName(d.name), d.ipAddress, true),
+      );
+    }
+    // Obstacles: arranged (non-isolated) node rects at solved positions.
+    const obstacles: ObstacleRect[] = [];
+    for (const d of devices) {
+      if ((degree.get(d.id) ?? 0) === 0) continue;
+      const p = layoutResult.positions.get(d.id);
+      if (!p) continue;
+      const b = measureNodeBox(shortDeviceName(d.name), d.ipAddress, true);
+      obstacles.push({ x: p.x - b.w / 2, y: p.y - b.h / 2, w: b.w, h: b.h });
+    }
+    const order = [...isolated].sort((a, b) => a.id - b.id);
+    const GAP_X = 14;
+    const GAP_Y = 12;
+    const MARGIN = 48;
+    // Flow rows left-to-right up to a capped block width so one
+    // long-named tag cannot coarsen the whole grid.
+    const MAX_BLOCK_W = 400;
+    interface FlowRow {
+      ids: number[];
+      w: number;
+      h: number;
+    }
+    const rows: FlowRow[] = [];
+    for (const d of order) {
+      const b = boxes.get(d.id)!;
+      const w = b.w + GAP_X;
+      const h = b.h + GAP_Y;
+      const cur = rows[rows.length - 1];
+      if (cur && cur.w + w <= MAX_BLOCK_W + GAP_X) {
+        cur.ids.push(d.id);
+        cur.w += w;
+        cur.h = Math.max(cur.h, h);
+      } else {
+        rows.push({ ids: [d.id], w, h });
+      }
+    }
+    const blockH = rows.reduce((s, r) => s + r.h, 0);
+    const blockW = Math.max(...rows.map((r) => r.w));
+    // Candidate top-left origins: the four corners. Score each by how
+    // many arranged node rects the un-nudged block would cover, and
+    // take the emptiest (ties prefer bottom-left).
+    const hitsAt = (ox: number, oy: number): number => {
+      let n = 0;
+      let y = oy;
+      for (const row of rows) {
+        let x = ox;
+        for (const id of row.ids) {
+          const b = boxes.get(id)!;
+          if (!boxIsFree({ x, y, w: b.w, h: b.h }, obstacles, [])) n++;
+          x += b.w + GAP_X;
+        }
+        y += row.h;
+      }
+      return n;
+    };
+    const corners = [
+      { x: MARGIN, y: VIEW_H - MARGIN - blockH }, // bottom-left
+      { x: VIEW_W - MARGIN - blockW, y: VIEW_H - MARGIN - blockH }, // bottom-right
+      { x: MARGIN, y: MARGIN }, // top-left
+      { x: VIEW_W - MARGIN - blockW, y: MARGIN }, // top-right
+    ];
+    let origin = corners[0]!;
+    let best = Infinity;
+    for (const c of corners) {
+      const n = hitsAt(c.x, c.y);
+      if (n < best) {
+        best = n;
+        origin = c;
+      }
+    }
+    const clampBox = (x: number, y: number, w: number, h: number) => ({
+      x: Math.min(Math.max(x, w / 2 + 8), VIEW_W - w / 2 - 8),
+      y: Math.min(Math.max(y, h / 2 + 8), VIEW_H - h / 2 - 8),
+    });
+    const out = new Map(layoutResult.positions);
+    const placed: ObstacleRect[] = [];
+    let ry = origin.y;
+    for (const row of rows) {
+      let rx = origin.x;
+      for (const id of row.ids) {
+        const b = boxes.get(id)!;
+        const c = nudgeBadgeCenter(
+          rx + b.w / 2,
+          ry + b.h / 2,
+          b.w,
+          b.h,
+          [],
+          [...obstacles, ...placed],
+        );
+        const rect = { x: c.x - b.w / 2, y: c.y - b.h / 2, w: b.w, h: b.h };
+        if (c.placed) {
+          placed.push(rect);
+        }
+        const cl = clampBox(c.x, c.y, b.w, b.h);
+        out.set(id, { x: cl.x, y: cl.y });
+        rx += b.w + GAP_X;
+      }
+      ry += row.h;
+    }
+    return out;
+  }, [
+    packIsolatedNodes,
+    layoutResult,
+    layoutMode,
+    PACKABLE_LAYOUTS,
+    devices,
+    connections,
+  ]);
 
   // --- Node motion smoothing --------------------------------------------
   // When a fresh layout result places nodes differently, interpolate the
@@ -594,13 +898,13 @@ export function NetworkTopology({
   const snapTweenNow = useCallback(() => {
     if (tweenRafRef.current !== null) cancelAnimationFrame(tweenRafRef.current);
     tweenRafRef.current = null;
-    const snap = new Map(layoutResult.positions);
+    const snap = new Map(displayPositions);
     smoothRef.current = snap;
     setSmoothPositions(snap);
-  }, [layoutResult]);
+  }, [displayPositions]);
 
   const restartNodeTween = useCallback(() => {
-    const targets = layoutResult.positions;
+    const targets = displayPositions;
     if (gestureRef.current) {
       // A gesture is in flight: render the target as-is, never animate
       // anything under the user's hand.
@@ -634,7 +938,7 @@ export function NetworkTopology({
       tweenRafRef.current = t < 1 ? requestAnimationFrame(tick) : null;
     };
     tweenRafRef.current = requestAnimationFrame(tick);
-  }, [layoutResult, snapTweenNow]);
+  }, [displayPositions, snapTweenNow]);
 
   useEffect(() => {
     restartNodeTween();
@@ -652,7 +956,7 @@ export function NetworkTopology({
     return devices.map((d) => {
       const base =
         smoothPositions.get(d.id) ??
-        layoutResult.positions.get(d.id) ?? {
+        displayPositions.get(d.id) ?? {
           x: VIEW_W / 2,
           y: VIEW_H / 2,
         };
@@ -663,7 +967,7 @@ export function NetworkTopology({
         layoutY: base.y + (offset?.y ?? 0),
       };
     });
-  }, [devices, layoutResult, nodeOffsets, smoothPositions]);
+  }, [devices, displayPositions, nodeOffsets, smoothPositions]);
 
   const deviceById = useMemo(
     () => new Map(positionedDevices.map((d) => [d.id, d])),
@@ -852,13 +1156,31 @@ export function NetworkTopology({
     return m;
   }, [permittedPairs]);
 
+  // Spec keys used only by self-access loops (no inter-node pair
+  // carries them): their colors must still join the deterministic
+  // assignment so loop arcs match the edge legend.
+  const loopOnlySpecKeys = useMemo(() => {
+    if (!nodeLoops) return [];
+    const pairKeys = new Set(
+      [...pairSpecInfo.values()].flatMap((p) => p.specs.map((s) => s.key)),
+    );
+    const out: string[] = [];
+    for (const loops of nodeLoops.values()) {
+      for (const loop of loops) {
+        if (loop.specKey && !pairKeys.has(loop.specKey)) out.push(loop.specKey);
+      }
+    }
+    return out;
+  }, [nodeLoops, pairSpecInfo]);
+
   // Deterministic spec colors across the whole view.
   const specColors = useMemo(
     () =>
-      assignAclSpecColors(
-        [...pairSpecInfo.values()].flatMap((p) => p.specs.map((s) => s.key)),
-      ),
-    [pairSpecInfo],
+      assignAclSpecColors([
+        ...[...pairSpecInfo.values()].flatMap((p) => p.specs.map((s) => s.key)),
+        ...loopOnlySpecKeys,
+      ]),
+    [pairSpecInfo, loopOnlySpecKeys],
   );
   const usedSpecColorIdxs = useMemo(
     () => new Set(specColors.indices.values()),
@@ -957,7 +1279,7 @@ export function NetworkTopology({
       m.set(
         d.id,
         measureNodeBox(
-          d.name,
+          shortDeviceName(d.name),
           d.ipAddress,
           showDetails && layoutMode !== "matrix",
           showGroupCodes ? groupCodeFor(d.deviceType) : undefined,
@@ -1305,7 +1627,7 @@ export function NetworkTopology({
       maxY = Math.max(maxY, y + h / 2);
     };
     for (const d of positionedDevices) {
-      const b = measureNodeBox(d.name, d.ipAddress, true);
+      const b = measureNodeBox(shortDeviceName(d.name), d.ipAddress, true);
       eat(d.layoutX, d.layoutY, b.w, b.h);
     }
     for (const g of collapsedSupernodes) {
@@ -1360,6 +1682,20 @@ export function NetworkTopology({
     userMovedRef.current = false;
     fitViewRef.current();
   }, [deviceSignature]);
+  // Boot-restore re-assert: the two autofit effects above run
+  // unconditionally on mount and would clobber the restored camera and
+  // drags; re-apply them here so the view the user left has the final
+  // word. Mount-only (empty deps) — later autofits on genuine tailnet
+  // membership changes must still win.
+  useEffect(() => {
+    const restored = bootViewRef.current;
+    if (!restored) return;
+    userMovedRef.current = true;
+    setScale(restored.scale);
+    setPan(restored.pan);
+    setNodeOffsets(new Map(restored.nodeOffsets));
+  }, []);
+
   // Window resizes change the viewport geometry, which can strand content
   // outside the visible area — refit, unless the user arranged the view
   // themselves (their pan/zoom/drag wins over automation).
@@ -1480,7 +1816,10 @@ export function NetworkTopology({
     b: number;
     dirs: AclDir[];
   }): string => {
-    const nm = (id: number) => deviceById.get(id)?.name ?? `#${id}`;
+    const nm = (id: number) => {
+      const full = deviceById.get(id)?.name ?? `#${id}`;
+      return full.startsWith("#") ? full : shortDeviceName(full);
+    };
     const parts = pair.dirs.slice(0, 2).map((d) => {
       const proto = d.proto && d.proto !== "*" ? `${d.proto} ` : "";
       const ports =
@@ -1524,7 +1863,10 @@ export function NetworkTopology({
     const drafts: Draft[] = [];
 
     // 1) Standard gray mesh edges (ACL-covered specific-only pairs are
-    //    skipped — they render as colored parallels below).
+    //    skipped — they render as colored parallels below). Unrestricted
+    //    pairs keep the gray line even when they also carry ssh-auth or
+    //    other spec lines — and it joins their fan (slot 0 of N+1) so
+    //    no line ever hides exactly underneath another.
     for (const connection of individualEdges) {
       const fromDevice = deviceById.get(connection.fromDeviceId);
       const toDevice = deviceById.get(connection.toDeviceId);
@@ -1547,15 +1889,68 @@ export function NetworkTopology({
       }
       const dimmed = edgeDimmed(connection.fromDeviceId, connection.toDeviceId);
       const active = connection.status === "active";
+      // The physical session's stored from→to is arbitrary (whichever
+      // peer initiated the tunnel), so the arrow must show the POLICY's
+      // permitted direction instead: a one-way grant flips the line so
+      // the head points at the permitted target; grants in both
+      // directions render double-headed. Without ACL data the stored
+      // direction is all that is known, so the single head stays.
+      const pair = hasAclData ? permittedPairs.get(key) : undefined;
+      const fromPermitted = pair?.dirs.some(
+        (d) => d.from === connection.fromDeviceId,
+      ) ?? false;
+      const toPermitted = pair?.dirs.some(
+        (d) => d.from === connection.toDeviceId,
+      ) ?? false;
+      const bothWays = fromPermitted && toPermitted;
+      const flip = !!pair && !fromPermitted && toPermitted;
+      // The lane shift must live in ONE canonical frame per pair (the
+      // sorted-id axis the spec lines use): shifting the flipped line's
+      // own axis would move it to the opposite lateral side — onto its
+      // sibling's lane — stacking the pair and crossing it. So shift
+      // the canonical axis, then merely re-orient the line.
+      const aId = Math.min(connection.fromDeviceId, connection.toDeviceId);
+      const bId = Math.max(connection.fromDeviceId, connection.toDeviceId);
+      const aDev = deviceById.get(aId)!;
+      const bDev = deviceById.get(bId)!;
+      // Fan with the pair's spec parallels (slot 0 of N+1) instead of
+      // sitting on the center line underneath them.
+      const laneShift =
+        specInfo && specInfo.unrestricted && specInfo.specs.length > 0
+          ? pairLaneOffsets(specInfo.specs.length, true)[0]!
+          : 0;
+      const sc = shiftPairPerpendicular(
+        aDev.layoutX,
+        aDev.layoutY,
+        bDev.layoutX,
+        bDev.layoutY,
+        laneShift,
+      );
+      // Orientation: the ACL-permitted source (the stored direction is
+      // arbitrary). The trim runs along the shifted canonical axis in
+      // the line's own direction.
+      const sId = flip ? connection.toDeviceId : connection.fromDeviceId;
+      const tId = flip ? connection.fromDeviceId : connection.toDeviceId;
+      const sDev = deviceById.get(sId)!;
+      const tDev = deviceById.get(tId)!;
+      const sBox = nodeBoxOf.get(sId)!;
+      const tBox = nodeBoxOf.get(tId)!;
+      const sPt = sId === aId ? { x: sc.ax, y: sc.ay } : { x: sc.bx, y: sc.by };
+      const tPt = tId === aId ? { x: sc.ax, y: sc.ay } : { x: sc.bx, y: sc.by };
       const e = trimLineToNodes(
-        fromDevice.layoutX,
-        fromDevice.layoutY,
-        fromBox.w,
-        fromBox.h,
-        toDevice.layoutX,
-        toDevice.layoutY,
-        toBox.w,
-        toBox.h,
+        sPt.x,
+        sPt.y,
+        sBox.w,
+        sBox.h,
+        tPt.x,
+        tPt.y,
+        tBox.w,
+        tBox.h,
+        BORDER_GAP,
+        sDev.layoutX,
+        sDev.layoutY,
+        tDev.layoutX,
+        tDev.layoutY,
       );
       drafts.push({
         key: `mesh-${connection.id}`,
@@ -1563,26 +1958,27 @@ export function NetworkTopology({
         a: connection.fromDeviceId,
         b: connection.toDeviceId,
         start: {
-          nodeKey: `n${fromDevice.id}`,
-          cx: fromDevice.layoutX,
-          cy: fromDevice.layoutY,
-          w: fromBox.w,
-          h: fromBox.h,
+          nodeKey: `n${sDev.id}`,
+          cx: sDev.layoutX,
+          cy: sDev.layoutY,
+          w: sBox.w,
+          h: sBox.h,
           x: e.x1,
           y: e.y1,
         },
         end: {
-          nodeKey: `n${toDevice.id}`,
-          cx: toDevice.layoutX,
-          cy: toDevice.layoutY,
-          w: toBox.w,
-          h: toBox.h,
+          nodeKey: `n${tDev.id}`,
+          cx: tDev.layoutX,
+          cy: tDev.layoutY,
+          w: tBox.w,
+          h: tBox.h,
           x: e.x2,
           y: e.y2,
         },
         stroke: active ? "hsl(240, 5%, 65%)" : "hsl(240, 5%, 35%)",
         strokeWidth: 2,
         strokeDasharray: active ? "none" : "5,5",
+        markerStart: bothWays ? "url(#arrowhead-start)" : undefined,
         markerEnd: "url(#arrowhead)",
         opacity: dimmed ? 0.08 : 0.7,
         title,
@@ -1593,7 +1989,8 @@ export function NetworkTopology({
     //    mesh edge already covers active pairs). Specific-only pairs
     //    are skipped (their colored parallels render below), but
     //    unrestricted pairs keep the blue line even when they also
-    //    carry an ssh-auth line.
+    //    carry an ssh-auth line — fanned with the specs (slot 0 of N+1)
+    //    so it never hides underneath them.
     for (const pair of permittedPairs.values()) {
       const pairKey = `${pair.a}>${pair.b}`;
       const specInfo = pairSpecInfo.get(pairKey);
@@ -1613,15 +2010,37 @@ export function NetworkTopology({
       const t = flip ? aDev : bDev;
       const sBox = flip ? bBox : aBox;
       const tBox = flip ? aBox : bBox;
+      // Fan with the pair's spec parallels (slot 0 of N+1); the shift
+      // is orientation-independent, so flip assignment is unaffected.
+      const laneShift =
+        specInfo && specInfo.unrestricted && specInfo.specs.length > 0
+          ? pairLaneOffsets(specInfo.specs.length, true)[0]!
+          : 0;
+      const asc = shiftPairPerpendicular(
+        aDev.layoutX,
+        aDev.layoutY,
+        bDev.layoutX,
+        bDev.layoutY,
+        laneShift,
+      );
+      const sCx = flip ? asc.bx : asc.ax;
+      const sCy = flip ? asc.by : asc.ay;
+      const tCx = flip ? asc.ax : asc.bx;
+      const tCy = flip ? asc.ay : asc.by;
       const e = trimLineToNodes(
-        s.layoutX,
-        s.layoutY,
+        sCx,
+        sCy,
         sBox.w,
         sBox.h,
-        t.layoutX,
-        t.layoutY,
+        tCx,
+        tCy,
         tBox.w,
         tBox.h,
+        BORDER_GAP,
+        s.layoutX,
+        s.layoutY,
+        t.layoutX,
+        t.layoutY,
       );
       const bothWays =
         pair.dirs.some((d) => d.from === pair.a) &&
@@ -1665,7 +2084,10 @@ export function NetworkTopology({
     //    specific-only pairs (solid when the pair has a live mesh link,
     //    dashed when permitted but idle) as well as ssh-auth lines for
     //    unrestricted pairs (ssh keeps its own line so Tailscale login
-    //    stays visible next to the gray "all traffic" edge).
+    //    stays visible next to the gray "all traffic" edge). When the
+    //    pair also renders a gray/blue line, that line takes slot 0 of
+    //    the same fan (slots 1..N for the specs) so parallel lines never
+    //    stack exactly on top of each other.
     for (const pair of permittedPairs.values()) {
       const pairKey = `${pair.a}>${pair.b}`;
       const info = pairSpecInfo.get(pairKey);
@@ -1678,6 +2100,12 @@ export function NetworkTopology({
       const bBox = nodeBoxOf.get(pair.b);
       if (!aBox || !bBox) continue;
       const dimmed = edgeDimmed(pair.a, pair.b);
+      // Unrestricted pairs render their gray/blue line in the same fan;
+      // specific-only pairs fan the specs among themselves.
+      const grouped = info.unrestricted && info.specs.length > 0;
+      const laneOffsets = grouped
+        ? pairLaneOffsets(info.specs.length, true)
+        : pairLaneOffsets(info.specs.length, false);
       info.specs.forEach((spec, i) => {
         const fromFirst = spec.dirs.some((d) => d.from === pair.a);
         const fromSecond = spec.dirs.some((d) => d.from === pair.b);
@@ -1688,12 +2116,14 @@ export function NetworkTopology({
         const color = specColors.colors.get(spec.key)!;
         // Offset both endpoints of the canonical a→b axis so the
         // parallel lines stay parallel regardless of orientation.
+        // laneOffsets[0] belongs to the gray/blue line; specs take 1..N
+        // (or 0..N-1 when the pair has no gray/blue line).
         const shifted = shiftPairPerpendicular(
           aDev.layoutX,
           aDev.layoutY,
           bDev.layoutX,
           bDev.layoutY,
-          parallelEdgeOffset(i, info.specs.length),
+          laneOffsets[grouped ? i + 1 : i]!,
         );
         const sCx = flip ? shifted.bx : shifted.ax;
         const sCy = flip ? shifted.by : shifted.ay;
@@ -1712,6 +2142,11 @@ export function NetworkTopology({
           tCy,
           tBox.w,
           tBox.h,
+          BORDER_GAP,
+          sDev.layoutX,
+          sDev.layoutY,
+          tDev.layoutX,
+          tDev.layoutY,
         );
         drafts.push({
           key: `spec-${pairKey}-${spec.key}`,
@@ -1772,6 +2207,21 @@ export function NetworkTopology({
       ),
     );
 
+    // Lane discipline for shared endpoints (straight-line modes only:
+    // orthogonal L-paths and bundled curves cross by routing style, and
+    // the matrix has no lines). Same-pair bundles get a consistent lane
+    // order at both ends — per-node spreading mirrors their order,
+    // which otherwise crosses the bundle mid-canvas and stacks the
+    // arrowheads. Residual fan crossings (typically a tip-relaxation
+    // walk leapfrogging a neighbor at a crowded hub) are swapped out.
+    // Both passes permute each node's point set, so the minimum
+    // separation established above is preserved; head clearance is
+    // re-derived below on the final lanes.
+    if (layoutMode !== "orthogonal" && layoutMode !== "bundled" && layoutMode !== "matrix") {
+      reconcilePairLanes(drafts);
+      resolveSharedCrossings(drafts);
+    }
+
     // Walk apart arrowheads that would otherwise intersect in open
     // space — typically one source fanning out to adjacent targets,
     // where per-node port spreading cannot help because the colliding
@@ -1798,6 +2248,35 @@ export function NetworkTopology({
       drafts[i].start.y = relaxed[i].start.y;
       drafts[i].end.x = relaxed[i].end.x;
       drafts[i].end.y = relaxed[i].end.y;
+    }
+
+    // Post-relaxation lane check (same straight-line modes): head-tip
+    // walks are bounded at a crowded hub a tip can still migrate
+    // past its neighbor, inverting a lane. Re-reconcile same-pair
+    // bundles and re-resolve fan crossings on the final geometry; the
+    // overlap fallback below then re-derives head sizes on the
+    // uncrossed lanes.
+    if (layoutMode !== "orthogonal" && layoutMode !== "bundled" && layoutMode !== "matrix") {
+      reconcilePairLanes(drafts);
+      resolveSharedCrossings(drafts);
+    }
+
+    // Face-aware endpoint repair (same straight-line modes): line ends
+    // whose rendered geometry runs under their own node body — arrowhead
+    // triangles whose base sinks behind the opaque node, or bare spans
+    // diving below it — are re-slotted along each node's border to a
+    // face the line actually presses into, keeping ≥ EDGE_END_MIN_SEP
+    // chord distance from every sibling end. One press-gated lane pass
+    // follows (allocation walks can invert a same-pair bundle's lane
+    // order; the re-lane fixes crossings and its press gate keeps heads
+    // visible), and heads with no valid on-border slot at all finally
+    // float a hair off the border — arrowheads only — always visible.
+    // The exact final geometry then feeds the fit/shrink fallback below.
+    if (layoutMode !== "orthogonal" && layoutMode !== "bundled" && layoutMode !== "matrix") {
+      allocateAnchorFaces(drafts, EDGE_END_MIN_SEP);
+      reconcilePairLanes(drafts);
+      resolveSharedCrossings(drafts);
+      floatHiddenHeads(drafts);
     }
 
     // Post-relaxation fallback: heads that still overlap after the
@@ -1848,8 +2327,56 @@ export function NetworkTopology({
       if (overlaps.size === 0) break;
       for (const k of overlaps) shrunk.add(k);
     }
-    const toSmall = (m: string | undefined) =>
-      m === undefined ? undefined : m.replace(/\)$/, "-sm)");
+    // Foreign-body stabs: a head whose reach (8·sw + tip) exceeds the
+    // gap to an ADJACENT node pokes its base into that neighbor's
+    // opaque body or outline — unavoidable at full size, fully cleared
+    // by the 0.6× variant whenever the gap is ≥ 4.8·sw. Neighbors are
+    // probed with the NODE_HEAD_MARGIN inflation so a head grazing a
+    // neighbor's painted border counts as covered, per the same
+    // visibility rule as the head's own node. Mark such heads small.
+    {
+      const bodies = visibleDevices
+        .map((d) => {
+          const b = nodeBoxOf.get(d.id);
+          return b
+            ? { key: `n${d.id}`, cx: d.layoutX, cy: d.layoutY, hw: b.w / 2, hh: b.h / 2 }
+            : null;
+        })
+        .filter(Boolean) as { key: string; cx: number; cy: number; hw: number; hh: number }[];
+      for (const d of drafts) {
+        const dx = d.end.x - d.start.x;
+        const dy = d.end.y - d.start.y;
+        const len = Math.hypot(dx, dy);
+        if (!(len > 0)) continue;
+        let ux = dx / len;
+        let uy = dy / len;
+        if (d.kind === "mesh" && layoutMode === "orthogonal" && Math.abs(dx) >= 4 && Math.abs(dy) >= 4) {
+          ux = Math.sign(dx);
+          uy = 0;
+        }
+        const stabbed = (anchorX: number, anchorY: number, flip: boolean, headKey: string) => {
+          const tri = markerHeadTriangle(anchorX, anchorY, ux, uy, d.strokeWidth, flip, shrunk.has(headKey));
+          for (const b of bodies) {
+            if (b.key === (flip ? d.start.nodeKey : d.end.nodeKey)) continue;
+            if (
+              trianglePenetrationDepth(
+                tri,
+                b.cx,
+                b.cy,
+                b.hw + NODE_HEAD_MARGIN,
+                b.hh + NODE_HEAD_MARGIN,
+              ) > 0.05
+            ) {
+              shrunk.add(headKey);
+              return;
+            }
+          }
+        };
+        if (d.markerStart) stabbed(d.start.x, d.start.y, true, d.key + ":s");
+        if (d.markerEnd) stabbed(d.end.x, d.end.y, false, d.key + ":e");
+      }
+    }
+    const toSmall = toSmallMarkerId;
 
     return drafts.map((d) => {
       const x1 = d.start.x;
@@ -1898,6 +2425,263 @@ export function NetworkTopology({
     // (deviceById, focusSet), so the memo stays correct without them.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   ]);
+
+  // Self-access loops: one semicircular arc per entry, drawn as a fan
+  // of same-radius arcs overlapping their neighbor by about half
+  // (consecutive centers slide along the face by one radius — crossing
+  // rings, not a nested stack), planted on whichever face of the node
+  // has the clearest outward space and the fewest attached line ends
+  // (ties keep top → right → bottom → left). Each arc ends on the node
+  // border with a small return head — direction is ambiguous at tag
+  // granularity, so the head marks the arc rejoining the node rather
+  // than asserting a flow. Styling mirrors the pair rules exactly:
+  // gray solid for an all-traffic grant over a live mesh session
+  // (darker dashed when that session is inactive), blue dashed when
+  // permitted but idle, one spec-colored arc per distinct spec (solid
+  // with mesh, dashed when idle). Hovering a loop isolates its node
+  // via the shared focusLine mechanism (a === b).
+  interface RenderedLoop {
+    key: string;
+    nodeId: number;
+    d: string;
+    /**
+     * Filled bent triangle for the return head, precomputed in the
+     * arc's local frame: base is a radial cross-section centered on the
+     * shaft (the curve bisects it), tip continues along the end tangent
+     * but stops NODE_HEAD_MARGIN short of the node path — clear of the
+     * painted outline. Drawn by the head-overlay group in the loop's
+     * exact stroke color (no marker underneath).
+     */
+    headPath: string;
+    stroke: string;
+    strokeWidth: number;
+    strokeDasharray: string;
+    opacity: number;
+    title: string | null;
+  }
+  const LOOP_BASE_R = 15;
+  type LoopFace = "top" | "right" | "bottom" | "left";
+  const loopLines = useMemo<RenderedLoop[]>(() => {
+    if (!nodeLoops) return [];
+    const out: RenderedLoop[] = [];
+    // Approximate edge-foot counts per node face (center-to-center
+    // direction picks the exit face) so loops prefer the quiet side of
+    // a hub instead of threading through its fan of lines.
+    const feetPerFace = new Map<number, Record<LoopFace, number>>();
+    const bump = (id: number, face: LoopFace) => {
+      const rec = feetPerFace.get(id) ?? { top: 0, right: 0, bottom: 0, left: 0 };
+      rec[face] += 1;
+      feetPerFace.set(id, rec);
+    };
+    for (const c of individualEdges) {
+      const f = deviceById.get(c.fromDeviceId);
+      const t = deviceById.get(c.toDeviceId);
+      if (!f || !t) continue;
+      const dx = t.layoutX - f.layoutX;
+      const dy = t.layoutY - f.layoutY;
+      const h = Math.abs(dx) > Math.abs(dy);
+      bump(f.id, h ? (dx > 0 ? "right" : "left") : dy > 0 ? "bottom" : "top");
+      bump(t.id, h ? (dx > 0 ? "left" : "right") : dy > 0 ? "top" : "bottom");
+    }
+    for (const [nodeId, loops] of nodeLoops) {
+      const node = deviceById.get(nodeId);
+      if (!node) continue;
+      if (isHiddenByCollapse(nodeId)) continue;
+      const box = nodeBoxOf.get(nodeId);
+      if (!box) continue;
+      const dimmed = focusSet !== null && !focusSet.has(nodeId);
+      const hw = box.w / 2;
+      const hh = box.h / 2;
+      const left = node.layoutX - hw;
+      const right = node.layoutX + hw;
+      const top = node.layoutY - hh;
+      const bottom = node.layoutY + hh;
+      const feet = feetPerFace.get(nodeId) ?? { top: 0, right: 0, bottom: 0, left: 0 };
+      // Outward clearance per face: the gap to the nearest other node
+      // body standing ON THAT SIDE (bodies elsewhere don't block the
+      // face), with the perpendicular span expanded by a loop radius.
+      const clearance = (face: LoopFace): number => {
+        let mn = Number.POSITIVE_INFINITY;
+        for (const d of visibleDevices) {
+          if (d.id === nodeId) continue;
+          const b = nodeBoxOf.get(d.id);
+          if (!b) continue;
+          const oL = d.layoutX - b.w / 2 - LOOP_BASE_R;
+          const oR = d.layoutX + b.w / 2 + LOOP_BASE_R;
+          const oT = d.layoutY - b.h / 2 - LOOP_BASE_R;
+          const oB = d.layoutY + b.h / 2 + LOOP_BASE_R;
+          const dBottom = d.layoutY + b.h / 2;
+          const dTop = d.layoutY - b.h / 2;
+          const dRight = d.layoutX + b.w / 2;
+          const dLeft = d.layoutX - b.w / 2;
+          if (face === "top") {
+            if (oR <= left || oL >= right) continue;
+            if (dBottom > top + 0.5) continue; // not above this node
+            mn = Math.min(mn, top - dBottom);
+          } else if (face === "bottom") {
+            if (oR <= left || oL >= right) continue;
+            if (dTop < bottom - 0.5) continue; // not below this node
+            mn = Math.min(mn, dTop - bottom);
+          } else if (face === "left") {
+            if (oB <= top || oT >= bottom) continue;
+            if (dRight > left + 0.5) continue; // not left of this node
+            mn = Math.min(mn, left - dRight);
+          } else {
+            if (oB <= top || oT >= bottom) continue;
+            if (dLeft < right - 0.5) continue; // not right of this node
+            mn = Math.min(mn, dLeft - right);
+          }
+        }
+        return mn;
+      };
+      const faces: { id: LoopFace; clear: number; feet: number; len: number }[] = [
+        { id: "top", clear: clearance("top"), feet: feet.top, len: box.w },
+        { id: "right", clear: clearance("right"), feet: feet.right, len: box.h },
+        { id: "bottom", clear: clearance("bottom"), feet: feet.bottom, len: box.w },
+        { id: "left", clear: clearance("left"), feet: feet.left, len: box.h },
+      ];
+      const n = loops.length;
+      let best = faces[0];
+      let bestCost = Number.POSITIVE_INFINITY;
+      for (const f of faces) {
+        // A face without room for even the apex loses outright; ties
+        // keep the declaration order (top first) so the choice is
+        // stable whenever space is equal.
+        const cost = (f.clear < LOOP_BASE_R + 2 ? 1000 : 0) + f.feet * 10;
+        if (cost < bestCost) {
+          bestCost = cost;
+          best = f;
+        }
+      }
+      // Same-radius overlapping fan: consecutive centers one radius
+      // apart (each loop overlaps its neighbor by half the loop), so
+      // the span is r·(n+1); shrink the radius uniformly when the face
+      // is too short for the fan, and keep the apex clear of the
+      // nearest body on this face when space allows.
+      const faceLen = best.len;
+      const r = Math.max(
+        8,
+        Math.min(LOOP_BASE_R, (faceLen - 8) / (n + 1), best.clear - 2),
+      );
+      const step = r;
+      loops.forEach((loop, j) => {
+        const off = (j - (n - 1) / 2) * step;
+        let d: string;
+        // Arc end + local frame for the return head: e = end point on
+        // the border, (rx, ry) the radial-out unit there, (ux, uy) the
+        // tangent pointing INTO the node. In this frame the loop circle
+        // is P(θ) = C + r·(cosθ·(rx,ry) + sinθ·(ux,uy)) with
+        // C = e − r·(rx,ry): θ=0 is the end, θ>0 continues the arc
+        // into the node, θ<0 traces back along the drawn arc — uniform
+        // across all four faces.
+        let ex: number;
+        let ey: number;
+        let rx: number;
+        let ry: number;
+        let ux: number;
+        let uy: number;
+        if (best.id === "top") {
+          const cxj = node.layoutX + off;
+          d = `M ${cxj - r} ${top} A ${r} ${r} 0 0 1 ${cxj + r} ${top}`;
+          ex = cxj + r;
+          ey = top;
+          rx = 1;
+          ry = 0;
+          ux = 0;
+          uy = 1;
+        } else if (best.id === "bottom") {
+          const cxj = node.layoutX + off;
+          d = `M ${cxj - r} ${bottom} A ${r} ${r} 0 0 0 ${cxj + r} ${bottom}`;
+          ex = cxj + r;
+          ey = bottom;
+          rx = 1;
+          ry = 0;
+          ux = 0;
+          uy = -1;
+        } else if (best.id === "left") {
+          const cyj = node.layoutY + off;
+          d = `M ${left} ${cyj - r} A ${r} ${r} 0 0 0 ${left} ${cyj + r}`;
+          ex = left;
+          ey = cyj + r;
+          rx = 0;
+          ry = 1;
+          ux = 1;
+          uy = 0;
+        } else {
+          const cyj = node.layoutY + off;
+          d = `M ${right} ${cyj - r} A ${r} ${r} 0 0 1 ${right} ${cyj + r}`;
+          ex = right;
+          ey = cyj + r;
+          rx = 0;
+          ry = 1;
+          ux = -1;
+          uy = 0;
+        }
+        let stroke: string;
+        let strokeWidth: number;
+        let strokeDasharray: string;
+        if (loop.specKey) {
+          stroke = specColors.colors.get(loop.specKey)!;
+          strokeWidth = loop.inMesh ? 2 : 1.5;
+          strokeDasharray = loop.inMesh ? "none" : "6 3";
+        } else if (loop.inMesh) {
+          const active = loop.inMeshActive;
+          stroke = active ? "hsl(240, 5%, 65%)" : "hsl(240, 5%, 35%)";
+          strokeWidth = 2;
+          strokeDasharray = active ? "none" : "5,5";
+        } else {
+          stroke = "hsl(217, 91%, 60%)";
+          strokeWidth = 1.5;
+          strokeDasharray = "6 3";
+        }
+        // Bent return head — a sharp triangle centered on the ARC rather
+        // than standing rigidly on the end tangent: its base is a radial
+        // cross-section of the loop (the shaft passes exactly through
+        // its midpoint, so the curve bisects the head), and its tip
+        // continues along the end tangent but stops NODE_HEAD_MARGIN
+        // short of the node path — clear of the painted outline — so
+        // every head pixel stays visible at rest (a hovered node's CSS
+        // grow may still cover it a bit). The base therefore tilts with
+        // the curve's bend while the silhouette stays a clean triangle.
+        // Sized to match the straight edge heads (4·sw along the shaft,
+        // ±3·sw radial half-width), scaled down proportionally on
+        // small-radius loops.
+        const hw = Math.min(3 * strokeWidth, r * 0.45);
+        const span = Math.min((4 * strokeWidth) / r, 1.1);
+        const ccx = ex - r * rx;
+        const ccy = ey - r * ry;
+        const at = (angle: number, radius: number): string =>
+          `${ccx + radius * (Math.cos(angle) * rx + Math.sin(angle) * ux)},${
+            ccy + radius * (Math.cos(angle) * ry + Math.sin(angle) * uy)
+          }`;
+        const headPath =
+          `M ${ex - ux * NODE_HEAD_MARGIN},${ey - uy * NODE_HEAD_MARGIN} ` +
+          `L ${at(-span, r + hw)} ` +
+          `L ${at(-span, r - hw)} Z`;
+        out.push({
+          key: `loop-${nodeId}-${loop.specKey ?? "all"}`,
+          nodeId,
+          d,
+          headPath,
+          stroke,
+          strokeWidth,
+          strokeDasharray,
+          opacity: dimmed ? 0.08 : loop.specKey || !loop.inMesh ? 0.9 : 0.7,
+          title: loop.title,
+        });
+      });
+    }
+    return out;
+  }, [nodeLoops, deviceById, isHiddenByCollapse, nodeBoxOf, focusSet, specColors, visibleDevices, individualEdges]);
+
+  /** Loop arc/head opacity with line-hover isolation applied. Shared by
+   *  the visible arcs and their arrowhead overlays so both dim exactly
+   *  together when another loop or line is isolated. */
+  const renderedLoopOpacity = useCallback(
+    (loop: RenderedLoop): number =>
+      lineFocusActive && focusLine?.key !== loop.key ? 0.08 : loop.opacity,
+    [lineFocusActive, focusLine],
+  );
 
   const isMatrix = layoutMode === "matrix";
 
@@ -1952,6 +2736,31 @@ export function NetworkTopology({
           refX="4.8"
           refY="1.8"
           orient="auto"
+          fill="hsl(240, 5%, 65%)"
+        >
+          <polygon points="0 0, 5.4 1.8, 0 3.6" />
+        </marker>
+        {/* Start-side heads for double-headed gray mesh lines (both
+            directions permitted): same shape as arrowhead-acl-start,
+            gray fill. */}
+        <marker
+          id="arrowhead-start"
+          markerWidth="9"
+          markerHeight="6"
+          refX="8"
+          refY="3"
+          orient="auto-start-reverse"
+          fill="hsl(240, 5%, 65%)"
+        >
+          <polygon points="0 0, 9 3, 0 6" />
+        </marker>
+        <marker
+          id="arrowhead-start-sm"
+          markerWidth="5.4"
+          markerHeight="3.6"
+          refX="4.8"
+          refY="1.8"
+          orient="auto-start-reverse"
           fill="hsl(240, 5%, 65%)"
         >
           <polygon points="0 0, 5.4 1.8, 0 3.6" />
@@ -2258,6 +3067,135 @@ export function NetworkTopology({
               })}
             </g>
 
+            {/* Self-access loops (see loopLines): arcs fanned outside
+                their node's quietest face (overlapping rings), one per
+                self-access grant — gray solid for all-traffic over a
+                live mesh session, blue dashed when permitted but idle,
+                spec-colored otherwise. Each arc closes with a curved
+                return head (see loop.headPath — drawn only by the head
+                overlay below, in the loop's exact color), and carries a
+                fat hit stroke that isolates its node while hovered, like
+                edge lines do. */}
+            <g>
+              {loopLines.map((loop) => {
+                const titleEl = loop.title ? <title>{loop.title}</title> : null;
+                const renderedOpacity = renderedLoopOpacity(loop);
+                return (
+                  <g
+                    key={loop.key}
+                    onMouseEnter={() =>
+                      onEdgeEnter({
+                        key: loop.key,
+                        a: loop.nodeId,
+                        b: loop.nodeId,
+                      } as RenderedEdgeLine)
+                    }
+                    onMouseLeave={() => onEdgeLeave()}
+                  >
+                    <path
+                      d={loop.d}
+                      fill="none"
+                      stroke={loop.stroke}
+                      strokeWidth={loop.strokeWidth}
+                      strokeDasharray={loop.strokeDasharray}
+                      opacity={renderedOpacity}
+                      className="network-connection"
+                    >
+                      {titleEl}
+                    </path>
+                    <path
+                      d={loop.d}
+                      fill="none"
+                      stroke="transparent"
+                      strokeWidth={12}
+                      pointerEvents="stroke"
+                    />
+                  </g>
+                );
+              })}
+            </g>
+
+            {/* Head overlays: every rendered arrowhead re-drawn as a
+                filled polygon on top of ALL lines, so a head can never
+                be buried under a neighbor's body no matter how crowded
+                the hub. Geometry, size variant, color, and opacity match
+                the marker heads exactly (same triangle function the
+                shrink pass uses); pointer events stay on the fat hit
+                strokes below. Heads are placed by the geometry engine so
+                the whole triangle — tip included — clears every node
+                body and its painted outline at rest; a hovered node's
+                1.1× grow may still cover a nearby head a bit. Bundled-
+                mesh lines are headless by design and orthogonal-mesh
+                heads follow the L-path's final axis rather than this
+                center line, so both keep their markers only. Loop return
+                heads join the same protection: bent triangles centered
+                on the arc itself, drawn in the loop's exact stroke color
+                for every variant. */}
+            <g pointerEvents="none">
+              {edgeLines.map((line) => {
+                if (
+                  line.kind === "mesh" &&
+                  (layoutMode === "orthogonal" || layoutMode === "bundled")
+                ) {
+                  return null;
+                }
+                const dx = line.x2 - line.x1;
+                const dy = line.y2 - line.y1;
+                const len = Math.hypot(dx, dy);
+                if (!(len > 0)) return null;
+                const ux = dx / len;
+                const uy = dy / len;
+                const renderedOpacity =
+                  lineFocusActive && line.key !== focusLine?.key
+                    ? 0.08
+                    : line.opacity;
+                const heads: { key: string; points: string }[] = [];
+                if (line.markerEnd) {
+                  const tri = markerHeadTriangle(
+                    line.x2, line.y2, ux, uy, line.strokeWidth, false,
+                    line.markerEnd.endsWith("-sm)"),
+                  );
+                  heads.push({
+                    key: `${line.key}-e`,
+                    points: tri.map((p) => p.join(",")).join(" "),
+                  });
+                }
+                if (line.markerStart) {
+                  const tri = markerHeadTriangle(
+                    line.x1, line.y1, ux, uy, line.strokeWidth, true,
+                    line.markerStart.endsWith("-sm)"),
+                  );
+                  heads.push({
+                    key: `${line.key}-s`,
+                    points: tri.map((p) => p.join(",")).join(" "),
+                  });
+                }
+                if (heads.length === 0) return null;
+                return (
+                  <g key={line.key} opacity={renderedOpacity}>
+                    {heads.map((h) => (
+                      <polygon key={h.key} points={h.points} fill={line.stroke} />
+                    ))}
+                  </g>
+                );
+              })}
+              {/* Loop return heads: bent triangles precomputed per loop
+                  (loop.headPath) — base is a radial cross-section centered
+                  on the shaft, tip continues along the end tangent but
+                  stops NODE_HEAD_MARGIN short of the node path, clear of
+                  the painted outline. Drawn only here — no marker
+                  underneath, since no straight marker matches this bent
+                  silhouette — always in the loop's exact stroke color. No
+                  shrink pass: the face was chosen for ≥ LOOP_BASE_R + 2
+                  clearance, so the head always fits in the loop's own
+                  outward space. */}
+              {loopLines.map((loop) => (
+                <g key={loop.key} opacity={renderedLoopOpacity(loop)}>
+                  <path d={loop.headPath} fill={loop.stroke} />
+                </g>
+              ))}
+            </g>
+
             {/* Collapsed community supernodes: caption inside the body */}
             {layoutMode === "community" &&
               groups
@@ -2334,7 +3272,7 @@ export function NetworkTopology({
                       }, FOCUS_OFF_DELAY)
                     }
                   >
-                    <title>{`${device.name} (${device.ipAddress})`}</title>
+                    <title>{`${shortDeviceName(device.name)} (${device.ipAddress})`}</title>
                     <rect
                       x={device.layoutX - box.w / 2}
                       y={device.layoutY - box.h / 2}
@@ -2461,12 +3399,11 @@ export function NetworkTopology({
             <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               Visualization
             </p>
-            <Tooltip>
+            <Tooltip delayDuration={200}>
               <TooltipTrigger asChild>
                 <button
                   type="button"
                   aria-label={`About: ${activeLayout.label}`}
-                  title={`${activeLayout.subtitle} — ${activeLayout.description}`}
                   className="text-muted-foreground hover:text-foreground"
                 >
                   <Info className="h-3.5 w-3.5" />
@@ -2770,6 +3707,28 @@ export function NetworkTopology({
                 />
                 <span className="text-xs">Permitted, idle</span>
               </LegendItem>
+              {loopLines.length > 0 && (
+                <LegendItem
+                  term="Self-access loop"
+                  definition={LEGEND_DEFINITIONS.SelfAccess}
+                >
+                  <svg
+                    width="18"
+                    height="12"
+                    viewBox="0 0 18 12"
+                    aria-hidden="true"
+                    className="shrink-0 text-muted-foreground"
+                  >
+                    <path
+                      d="M3 11 A 6 6 0 0 1 15 11"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                    />
+                  </svg>
+                  <span className="text-xs">Self-access (tag members)</span>
+                </LegendItem>
+              )}
               {hasAclData && specColors.order.length > 0 && (
                 <LegendItem
                   term="ACL rule colors"
@@ -2781,7 +3740,7 @@ export function NetworkTopology({
                 </LegendItem>
               )}
               {hasAclData &&
-                specColors.order.map((key) => (
+                specColors.order.slice(0, 6).map((key) => (
                   <LegendItem
                     key={key}
                     term={aclSpecLabel(key)}

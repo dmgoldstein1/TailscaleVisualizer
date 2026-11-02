@@ -1,4 +1,4 @@
-import { Terminal, Zap, X, Monitor, Smartphone, Server } from "lucide-react";
+import { X, Monitor, Smartphone, Server } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -8,6 +8,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import type { Device } from "@shared/schema";
+import { shortDeviceName, shortTagName } from "@/lib/networkUtils";
 import { formatDistanceToNow } from "date-fns";
 
 interface DeviceModalProps {
@@ -56,19 +57,9 @@ export function DeviceModal({ device, isOpen, onClose }: DeviceModalProps) {
     }
   };
 
-  const handleSSHConnect = () => {
-    // In a real implementation, this would open an SSH connection
-    console.log(`SSH connecting to ${device.ipAddress}`);
-  };
-
-  const handlePingTest = () => {
-    // In a real implementation, this would run a ping test
-    console.log(`Pinging ${device.ipAddress}`);
-  };
-
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-md" showCloseButton={false}>
         <DialogHeader>
           <DialogTitle className="flex items-center justify-between">
             Device Details
@@ -85,7 +76,7 @@ export function DeviceModal({ device, isOpen, onClose }: DeviceModalProps) {
               {getDeviceIcon(device.deviceType)}
             </div>
             <div className="flex-1 min-w-0">
-              <h4 className="font-medium truncate">{device.name}</h4>
+              <h4 className="font-medium truncate">{shortDeviceName(device.name)}</h4>
               <p className="text-sm text-muted-foreground capitalize">
                 {device.deviceType}
               </p>
@@ -154,32 +145,13 @@ export function DeviceModal({ device, isOpen, onClose }: DeviceModalProps) {
               <div className="flex flex-wrap gap-1">
                 {device.tags.map((tag, index) => (
                   <Badge key={index} variant="outline" className="text-xs">
-                    {tag}
+                    {shortTagName(tag)}
                   </Badge>
                 ))}
               </div>
             </div>
           )}
 
-          {/* Actions */}
-          <div className="flex space-x-2 pt-4">
-            <Button
-              className="flex-1 bg-tailscale-blue hover:bg-tailscale-blue/90"
-              onClick={handleSSHConnect}
-              disabled={device.status === "disconnected"}
-            >
-              <Terminal className="h-4 w-4 mr-2" />
-              SSH Connect
-            </Button>
-            <Button
-              variant="outline"
-              className="flex-1"
-              onClick={handlePingTest}
-            >
-              <Zap className="h-4 w-4 mr-2" />
-              Ping Test
-            </Button>
-          </div>
         </div>
       </DialogContent>
     </Dialog>

@@ -61,6 +61,12 @@ services:
       # file changes (some Docker Desktop file-sharing setups need
       # polling instead of filesystem events).
       - VITE_FILE_POLL=${VITE_FILE_POLL:-}
+      # tsx --watch (backend auto-restart) bundles chokidar, which
+      # honors this too: without it, server-side edits on a macOS
+      # bind mount can go unnoticed and the API keeps serving stale
+      # code (e.g. /api/network/acl without definedTags) until the
+      # container is restarted by hand.
+      - CHOKIDAR_USEPOLLING=${CHOKIDAR_USEPOLLING:-1}
     restart: "no"
     healthcheck:
       # Plain node has no shell/wget/curl: probe with node itself.

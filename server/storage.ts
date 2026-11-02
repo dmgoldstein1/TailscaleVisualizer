@@ -7,6 +7,7 @@ import type {
   InsertConnection,
   NetworkStats,
   NetworkTopology,
+  TagLink,
 } from "@shared/schema";
 import type {
   PolicyAnalysis,
@@ -16,7 +17,7 @@ import type {
 } from "@shared/policy";
 import { getTailscaleClient, isTailscaleConfigured } from "./tailscale";
 import type { TailscaleDevice } from "./tailscale";
-import { expandAclToLinks, type AclPolicyFile } from "./acl";
+import { expandAclToLinks, definedPolicyTags, type AclPolicyFile } from "./acl";
 import {
   analyzePolicy,
   getPolicyEngineStatus,
@@ -73,6 +74,10 @@ export class MemStorage implements IStorage {
   private aclLinks: AclLink[] = [];
   private aclWarnings: string[] = [];
   private aclUpdatedAt: Date | null = null;
+  /** Tags declared by the tailnet policy (`tagOwners`), used or not. */
+  private definedTags: string[] = [];
+  /** Tag-level permitted pairs (survive tags with no devices). */
+  private tagLinks: TagLink[] = [];
 
   // The live policy is kept as raw HuJSON, not normalized JSON: comments are
   // part of what the analyzer reviews, and they must survive a write-back.
@@ -248,6 +253,8 @@ export class MemStorage implements IStorage {
           "Tailscale API is not configured: no permitted-link data.",
         ];
         this.aclUpdatedAt = null;
+        this.definedTags = [];
+        this.tagLinks = [];
         this.resetPolicyState(
           "none",
           "Tailscale API is not configured: no policy to analyze.",
@@ -333,10 +340,12 @@ export class MemStorage implements IStorage {
       }
 
       if (policy) {
-        const { links, warnings } = expandAclToLinks(policy, devices);
+        const { links, warnings, tagLinks } = expandAclToLinks(policy, devices);
         this.aclLinks = links;
         this.aclWarnings = warnings;
         this.aclUpdatedAt = new Date();
+        this.definedTags = definedPolicyTags(policy);
+        this.tagLinks = tagLinks;
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -349,6 +358,8 @@ export class MemStorage implements IStorage {
       links: [...this.aclLinks],
       warnings: [...this.aclWarnings],
       updatedAt: this.aclUpdatedAt ? this.aclUpdatedAt.toISOString() : null,
+      definedTags: [...this.definedTags],
+      tagLinks: this.tagLinks.map((l) => ({ ...l })),
     };
   }
 
@@ -437,6 +448,8 @@ export class MemStorage implements IStorage {
       "No tailnet ACL policy loaded: connect with a Tailscale API key to see permitted links.",
     ];
     this.aclUpdatedAt = null;
+    this.definedTags = [];
+    this.tagLinks = [];
     this.resetPolicyState(
       "demo",
       "No tailnet policy loaded. Paste a policy in the Policy panel to analyze it locally.",
@@ -721,6 +734,8 @@ export class MemStorage implements IStorage {
         "Manual device lists carry no tailnet ACL policy: no permitted links.",
       ];
       this.aclUpdatedAt = null;
+      this.definedTags = [];
+      this.tagLinks = [];
       this.resetPolicyState(
         "manual",
         "Manual device imports carry no tailnet policy. Paste one in the Policy panel to analyze it locally.",

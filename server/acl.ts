@@ -16,7 +16,7 @@
  * `autogroup:internet`, caps-only grants) are skipped silently.
  */
 import type { TailscaleDevice } from "./tailscale";
-import type { AclLink } from "@shared/schema";
+import type { AclLink, TagLink } from "@shared/schema";
 
 export interface AclPolicyFile {
   acls?: AclRule[];
@@ -56,6 +56,31 @@ export interface GrantRule {
 export interface AclExpansion {
   links: AclLink[];
   warnings: string[];
+  /**
+   * The same permitted pairs resolved to tags instead of devices, so
+   * relationships naming tags with no current devices survive (device
+   * expansion drops those). Deterministic order (sorted by rule key).
+   */
+  tagLinks: TagLink[];
+}
+
+/**
+ * Tags declared by the tailnet policy (`tagOwners`), whether or not any
+ * device currently carries them. Normalized the same way device tags
+ * are matched (trimmed, lowercased), sorted, deduplicated. Only
+ * `tag:`-prefixed keys count — anything else is policy noise, not a tag
+ * a device could carry.
+ */
+export function definedPolicyTags(
+  policy: AclPolicyFile | null | undefined,
+): string[] {
+  const owners = policy?.tagOwners ?? {};
+  const out = new Set<string>();
+  for (const key of Object.keys(owners)) {
+    const tag = key.trim().toLowerCase();
+    if (tag.startsWith("tag:") && tag.length > 4) out.add(tag);
+  }
+  return [...out].sort();
 }
 
 interface DeviceLite {
@@ -148,6 +173,17 @@ export function expandAclToLinks(
   }
   const groups = policy?.groups ?? {};
   const hosts = policy?.hosts ?? {};
+  // Tags declared in tagOwners (lowercased): a rule naming one is
+  // resolvable even when no device currently carries it — it expands
+  // to zero links, honestly, instead of an "unresolvable" warning.
+  const declaredTags = new Set(
+    Object.keys(policy?.tagOwners ?? {}).map((k) => k.trim().toLowerCase()),
+  );
+  // Every tag carried by a device. Broad selectors (`*`,
+  // `autogroup:member`) resolve to this set: they describe current
+  // membership, so (unlike a literal `tag:` selector) they never name
+  // an empty tag on their own.
+  const carriedTags = new Set<string>(byTag.keys());
 
   const hostToDevices = (host: string): { ids: Set<string>; unknown: boolean } => {
     const h = host.trim().toLowerCase();
@@ -194,7 +230,11 @@ export function expandAclToLinks(
     // tag:name
     if (h.startsWith("tag:")) {
       const found = byTag.get(h) ?? [];
-      return { ids: new Set(found.map((d) => d.id)), unknown: found.length === 0 };
+      if (found.length > 0) {
+        return { ids: new Set(found.map((d) => d.id)), unknown: false };
+      }
+      // Declared in the policy but carried by no device: known-empty.
+      return { ids: new Set<string>(), unknown: !declaredTags.has(h) };
     }
     // hosts alias (single IP/CIDR or a list of them)
     const aliasedRaw =
@@ -290,6 +330,66 @@ export function expandAclToLinks(
     });
   };
 
+  // Devices' tags by device id (lowercased, matching byTag keys).
+  const tagsById = new Map<string, string[]>();
+  for (const d of lite) tagsById.set(d.id, d.tags);
+  const tagsOfIds = (ids: Set<string>): Set<string> => {
+    const out = new Set<string>();
+    for (const id of ids) {
+      for (const t of tagsById.get(id) ?? []) out.add(t);
+    }
+    return out;
+  };
+
+  /**
+   * Resolve one rule selector to the tags it denotes. Literal `tag:`
+   * selectors name their tag directly — even when no device carries it
+   * (declared or carried tags only; typos resolve to nothing). Every
+   * other selector resolves through the devices it matches, exactly
+   * like device expansion; broad selectors (`*`, `autogroup:member`)
+   * cover every tag with member devices. Emits no warnings: the device
+   * path owns those.
+   */
+  const tagsOfSelector = (sel: string): Set<string> => {
+    const h = sel.trim().toLowerCase();
+    if (h.startsWith("tag:")) {
+      return byTag.has(h) || declaredTags.has(h) ? new Set([h]) : new Set();
+    }
+    if (h === "*" || h === "autogroup:member") return new Set(carriedTags);
+    if (h === "autogroup:shared") {
+      return tagsOfIds(
+        new Set(lite.filter((d) => d.isExternal).map((d) => d.id)),
+      );
+    }
+    if (h === "tag:internet" || h === "autogroup:internet") {
+      return new Set();
+    }
+    return tagsOfIds(hostToDevices(sel).ids);
+  };
+
+  const tagLinks: TagLink[] = [];
+  const seenTag = new Set<string>();
+  const addTagLink = (
+    fromTag: string,
+    toTag: string,
+    via: string,
+    ports: string,
+    proto = "*",
+    detail?: string,
+  ) => {
+    const key = `${fromTag}>${toTag}>${via}>${ports}>${proto}>${detail ?? ""}`;
+    if (seenTag.has(key)) return;
+    seenTag.add(key);
+    tagLinks.push({
+      fromTag,
+      toTag,
+      via,
+      ports,
+      proto,
+      ...(detail === undefined ? {} : { detail }),
+    });
+  };
+
   const acls = policy?.acls ?? [];
   acls.forEach((rule, i) => {
     if ((rule.action ?? "accept").toLowerCase() !== "accept") return;
@@ -309,6 +409,26 @@ export function expandAclToLinks(
     }
     if (srcUnknown) {
       warn(`acls[${i}]: cannot expand some sources (e.g. role-based autogroups); matching links may be missing.`);
+    }
+    // Tag-level pairs for the tag topology: resolved from the rule's
+    // selectors, so relationships naming tags with no current devices
+    // survive (device expansion below drops those). Runs before the
+    // device-membership early return and emits no warnings.
+    {
+      const srcTags = new Set<string>();
+      for (const s of srcs) {
+        for (const t of tagsOfSelector(s)) srcTags.add(t);
+      }
+      for (const d of dsts) {
+        const { host, ports } = splitHostPorts(d);
+        const p = rulePorts || ports;
+        const dstTags = tagsOfSelector(host);
+        for (const fromTag of srcTags) {
+          for (const toTag of dstTags) {
+            addTagLink(fromTag, toTag, `acls[${i}]`, p || "*", proto);
+          }
+        }
+      }
     }
     if (srcIds.size === 0) return;
     for (const d of dsts) {
@@ -337,6 +457,27 @@ export function expandAclToLinks(
     }
     if (srcUnknown) {
       warn(`grants[${i}]: cannot expand some sources; matching links may be missing.`);
+    }
+    // Tag-level pairs for the tag topology: resolved from the rule's
+    // selectors, so relationships naming tags with no current devices
+    // survive (device expansion below drops those). Runs before the
+    // device-membership early return and emits no warnings.
+    {
+      const srcTags = new Set<string>();
+      for (const s of grant.src ?? []) {
+        for (const t of tagsOfSelector(s)) srcTags.add(t);
+      }
+      for (const d of grant.dst ?? []) {
+        const { host } = splitHostPorts(d);
+        const dstTags = tagsOfSelector(host);
+        for (const fromTag of srcTags) {
+          for (const toTag of dstTags) {
+            for (const net of nets) {
+              addTagLink(fromTag, toTag, `grants[${i}]`, net.ports, net.proto);
+            }
+          }
+        }
+      }
     }
     if (srcIds.size === 0) return;
     for (const d of grant.dst ?? []) {
@@ -372,6 +513,28 @@ export function expandAclToLinks(
     }
     if (srcIds.size === 0) return;
     const asUsers = [...new Set((rule.users ?? []).map((u) => String(u).trim()).filter(Boolean))];
+    // Tag-level pairs for the tag topology: resolved from the rule's
+    // selectors, so relationships naming tags with no current devices
+    // survive. The device-membership early return above only means no
+    // *device* carries the source — the tag edge is still real, so it
+    // is emitted unconditionally and warns nothing.
+    {
+      const srcTags = new Set<string>();
+      for (const s of rule.src ?? []) {
+        for (const t of tagsOfSelector(s)) srcTags.add(t);
+      }
+      const sshDetail =
+        asUsers.length > 0 ? `as ${asUsers.join(", ")}` : undefined;
+      for (const d of rule.dst ?? []) {
+        const { host } = splitHostPorts(d);
+        const dstTags = tagsOfSelector(host);
+        for (const fromTag of srcTags) {
+          for (const toTag of dstTags) {
+            addTagLink(fromTag, toTag, `ssh[${i}]`, "*", "ssh", sshDetail);
+          }
+        }
+      }
+    }
     for (const d of rule.dst ?? []) {
       const { host } = splitHostPorts(d);
       const r = hostToDevices(host);
@@ -393,5 +556,23 @@ export function expandAclToLinks(
     }
   });
 
-  return { links, warnings };
+  // Deterministic order: rule order is stable, but device iteration is
+  // not — sort so the same policy always yields the same list.
+  tagLinks.sort((a, b) =>
+    a.fromTag < b.fromTag
+      ? -1
+      : a.fromTag > b.fromTag
+        ? 1
+        : a.toTag < b.toTag
+          ? -1
+          : a.toTag > b.toTag
+            ? 1
+            : a.via < b.via
+              ? -1
+              : a.via > b.via
+                ? 1
+                : 0,
+  );
+
+  return { links, warnings, tagLinks };
 }

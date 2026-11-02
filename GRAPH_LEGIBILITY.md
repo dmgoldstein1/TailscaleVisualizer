@@ -60,6 +60,33 @@ Corollaries:
 - Edges terminate at node-body borders (`trimLineToNodes`), never at
   node centers, so arrowheads stay visible instead of buried under the
   opaque node bodies.
+- **Every arrowhead is visible — a hard invariant.** Termination alone
+  is not enough: an anchor that lands on a face the line does not press
+  into (e.g. after an anti-overlap walk slides it around a corner)
+  wraps its marker triangle into the opaque node body and the head
+  disappears behind it. Straight-line modes therefore run a
+  face-aware repair on the final geometry: `allocateAnchorFaces`
+  re-slots any violating end along its node's border to a face its
+  rendered head presses into (tip-tuck ≤ ~1 stroke unit is the design
+  allowance), keeping ≥ `EDGE_END_MIN_SEP` chord distance from every
+  sibling end and treating chord shortfall ("unnecessarily close"
+  anchors after tip-relaxation walks) as a violation too;
+  `reconcilePairLanes` / `resolveSharedCrossings` swaps are gated on
+  the same probe so lane repair can never bury a head, and
+  `separateHeadTips` walks reject candidates that would. Ends that
+  still cannot find an on-border seat (rare geometric extremes) float
+  a hair off the border via `floatHiddenHeads` rather than hide.
+  `scripts/verify-head-visibility.mts` asserts the invariant, including
+  the live two-node opposite-direction bundle geometry that exposed
+  this.
+- **Same-pair bundles never cross.** `reconcilePairLanes` lane order
+  was previously derived from signed perpendicular offsets only, which
+  mis-sorts lanes whose two anchors wrap the same corner (their
+  along-axis contamination says "consistent order" while the segments
+  still cross — the live my-hardware ↔ limit-test pair case). It now
+  verifies the bundle with true segment crossings and repairs by
+  swapping whole feet (a permutation, so minimum separation survives),
+  keeping the swap only when it uncrosses.
 - ACL edge encoding (when a tailnet policy is loaded): a pair with any
   **unrestricted** rule renders as the standard gray mesh line ("all
   traffic permitted" — further specific rules add nothing). A pair
@@ -67,8 +94,17 @@ Corollaries:
   one colored parallel line per distinct `proto|ports` spec
   (`aclSpecKey`), fanned around the center line
   (`parallelEdgeOffset` / `shiftPairPerpendicular`) so e.g. tcp:2222
-  and tcp:2223 read as two lines. Solid = active mesh link; dashed =
-  permitted but idle. Colors come from `ACL_SPEC_PALETTE` (never gray,
+  and tcp:2223 read as two lines. When an unrestricted pair also has
+  spec lines (Tailscale SSH always keeps its own), the gray — or blue
+  idle — line takes slot 0 of the same fan (slots 1..N for the specs),
+  so parallel lines never stack exactly on top of each other. Same-pair
+  bundles additionally get a consistent lane order at both ends
+  (`reconcilePairLanes`) and residual shared-endpoint crossings are
+  swapped out (`resolveSharedCrossings`). Every rendered arrowhead is
+  additionally painted as a filled polygon on top of all lines, so a
+  head can never hide under a neighbor's body no matter how crowded
+  the hub. Solid = active mesh link;
+  dashed = permitted but idle. Colors come from `ACL_SPEC_PALETTE` (never gray,
   blue, green, yellow, or red — those already carry meaning),
   deterministically assigned by sorted spec key, and listed in the
   legend. Beyond 6 distinct specs the palette cycles and the legend
@@ -89,6 +125,11 @@ Corollaries:
   until their layouts learn node separation. Graph-mode measurement uses `getBBox()` mapped through the
   svg CTM — never `getBoundingClientRect()` on SVG text, which Firefox
   misreports after view transforms.
+- Additional offline suites: `scripts/verify-edge-spread.mjs`
+  (endpoint spreading + marker budgets), `verify-lane-crossings.mjs`
+  (lane order/swap repair), and `verify-head-visibility.mts`
+  (arrowheads always visible, same-pair bundles uncrossed, no diving
+  tails — including the live pair geometry that exposed the defects).
 
 ## Checklist for any visualization change
 

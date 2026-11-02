@@ -1,10 +1,9 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { Search, Bell, Sun, Moon, Network, RefreshCw, Settings, ChartColumn, ChevronRight, ChevronLeft, PanelLeftOpen, ShieldCheck } from "lucide-react";
+import { Bell, Sun, Moon, Network, RefreshCw, Settings, ChartColumn, ChevronRight, ShieldCheck, Tags, PanelLeftOpen } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -15,6 +14,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { NetworkTopology } from "@/components/NetworkTopology";
+import { TagTopology } from "@/components/TagTopology";
 import { Sidebar } from "@/components/Sidebar";
 import { DeviceModal } from "@/components/DeviceModal";
 import { DeviceChart } from "@/components/DeviceChart";
@@ -23,13 +23,16 @@ import { PolicyPanel } from "@/components/PolicyPanel";
 import type { TailscaleConfigStatus } from "@/components/TailscaleSettingsDialog";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { useTheme } from "@/components/ThemeProvider";
-import { getTailnetDisplay } from "@/lib/networkUtils";
+import { getTailnetDisplay, shortDeviceName } from "@/lib/networkUtils";
 import { formatDistanceToNow } from "date-fns";
 import {
-  seedActivities,
   activityFromUpdate,
-  type ActivityEntry,
 } from "@/lib/activity";
+import {
+  applyNodeFilters,
+  defaultNodeFilters,
+  filterConnections,
+} from "@/lib/nodeFilters";
 import type {
   Device,
   NetworkTopology as NetworkTopologyType,
@@ -49,27 +52,28 @@ interface Notification {
 export default function Dashboard() {
   const { theme, toggleTheme } = useTheme();
   const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [policyOpen, setPolicyOpen] = useState(false);
-  const [activities, setActivities] = useState<ActivityEntry[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [nodeFilters, setNodeFilters] = useState(defaultNodeFilters);
+  // Sidebar collapse: a slim rail replaces the filter panel. Persisted
+  // so the choice survives reloads, like the other view preferences.
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => localStorage.getItem("tailscale-viz-sidebar-collapsed") === "1",
+  );
   const { toast } = useToast();
-  // Collapsible Network Overview bar so the chart gets more viewport.
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("topo.sidebar") !== "closed";
-    } catch {
-      return true;
-    }
-  });
-  useEffect(() => {
-    try {
-      localStorage.setItem("topo.sidebar", sidebarOpen ? "open" : "closed");
-    } catch {
-      // Private-mode storage may throw; the bar just defaults to open.
-    }
-  }, [sidebarOpen]);
+
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("tailscale-viz-sidebar-collapsed", next ? "1" : "0");
+      } catch {
+        // Storage full/blocked: keep the in-memory state only.
+      }
+      return next;
+    });
+  }, []);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
@@ -152,24 +156,6 @@ export default function Dashboard() {
 
   const { isConnected, lastMessage } = useWebSocket();
 
-  // Seed the activity feed from the current snapshot. Re-seed whenever the
-  // device set itself changes (e.g. demo data -> real Tailscale sync) so
-  // stale entries from a previous dataset never linger; live WebSocket
-  // events keep it fresh in between.
-  const deviceSignature = topology
-    ? topology.devices
-        .map((d) => d.id)
-        .sort((a, b) => a - b)
-        .join(",")
-    : "";
-  const [seedSignature, setSeedSignature] = useState<string | null>(null);
-  useEffect(() => {
-    if (topology && seedSignature !== deviceSignature) {
-      setSeedSignature(deviceSignature);
-      setActivities(seedActivities(topology.devices));
-    }
-  }, [topology, deviceSignature, seedSignature]);
-
   // Handle real-time updates
   useEffect(() => {
     if (!lastMessage) return;
@@ -201,7 +187,6 @@ export default function Dashboard() {
 
       const entry = activityFromUpdate(message);
       if (entry) {
-        setActivities((prev) => [entry, ...prev].slice(0, 8));
         pushNotification({
           title: entry.message,
           variant: entry.type === "disconnected" ? "destructive" : "info",
@@ -212,13 +197,35 @@ export default function Dashboard() {
     }
   }, [lastMessage, refetch, pushNotification]);
 
-  const filteredDevices =
-    topology?.devices?.filter(
-      (device) =>
-        device.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        device.hostname.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        device.ipAddress.includes(searchQuery),
-    ) || [];
+  // Node membership for the graph: the left panel's facets (status,
+  // device type, tags, connection kind, per-node toggles) AND together.
+  // Connections touching a removed node are dropped as well so no edge
+  // ever dangles off a missing endpoint.
+  const visibleDevices = useMemo(
+    () =>
+      topology
+        ? applyNodeFilters(topology.devices, aclState?.links ?? [], nodeFilters)
+        : [],
+    [topology, aclState, nodeFilters],
+  );
+  const visibleIds = useMemo(
+    () => new Set(visibleDevices.map((d) => d.id)),
+    [visibleDevices],
+  );
+  const visibleConnections = useMemo(
+    () => (topology ? filterConnections(topology.connections, visibleIds) : []),
+    [topology, visibleIds],
+  );
+
+  // Policy-defined tags minus the hidden facet entries (compared
+  // case-insensitively — a hidden device-reported spelling also hides
+  // the same policy-declared tag node).
+  const visibleDefinedTags = useMemo(() => {
+    const hidden = new Set(nodeFilters.hiddenTags.map((t) => t.toLowerCase()));
+    return (aclState?.definedTags ?? []).filter(
+      (t) => !hidden.has(t.toLowerCase()),
+    );
+  }, [aclState, nodeFilters.hiddenTags]);
 
   if (!topology) {
     return (
@@ -232,16 +239,13 @@ export default function Dashboard() {
   }
 
   return (
-    <div className="min-h-screen bg-background">
+    <div className="h-screen flex flex-col overflow-hidden bg-background">
       {/* Header */}
-      <header className="border-b bg-card/50 backdrop-blur supports-[backdrop-filter]:bg-card/50">
+      <header className="shrink-0 border-b bg-card/50 backdrop-blur supports-[backdrop-filter]:bg-card/50">
         <div className="flex h-16 items-center px-6">
-          <div className="flex items-center space-x-4">
-            <div className="flex items-center space-x-2">
-              <Network className="h-6 w-6 text-primary" />
+            <div className="flex items-center space-x-4">
               <h1 className="text-xl font-semibold">Tailscale Network</h1>
-            </div>
-            <div className="flex items-center space-x-2 text-sm text-muted-foreground">
+              <div className="flex items-center space-x-2 text-sm text-muted-foreground">
               <span>
                 {getTailnetDisplay(
                   topology.devices,
@@ -256,16 +260,6 @@ export default function Dashboard() {
           </div>
 
           <div className="flex items-center space-x-4 ml-auto">
-            <div className="relative">
-              <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <Input
-                placeholder="Search devices..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-9 w-64"
-              />
-            </div>
-
             <Button
               variant="outline"
               size="icon"
@@ -393,53 +387,56 @@ export default function Dashboard() {
         </div>
       </header>
 
-      <div className="flex items-stretch">
-        {/* Sidebar (collapsible) */}
-        {sidebarOpen ? (
-          <div className="relative">
-            <Sidebar
-              stats={topology.stats}
-              devices={topology.devices}
-              activities={activities}
-            />
-            <Button
-              variant="outline"
-              size="icon"
-              aria-label="Collapse Network Overview bar"
-              title="Collapse Network Overview bar"
-              onClick={() => setSidebarOpen(false)}
-              className="absolute -right-4 top-1/2 -translate-y-1/2 z-10 h-8 w-8 rounded-full bg-card shadow"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </Button>
-          </div>
-        ) : (
-          <div className="flex flex-col items-center border-r bg-card/50 px-1 py-4">
+      <div className="flex flex-1 min-h-0 items-stretch">
+        {/* Node filter panel: collapsible, scrolls independently */}
+        {sidebarCollapsed ? (
+          <div className="w-11 shrink-0 bg-card border-r flex flex-col items-center pt-3">
             <Button
               variant="ghost"
               size="icon"
-              aria-label="Expand Network Overview bar"
-              title="Expand Network Overview bar"
-              onClick={() => setSidebarOpen(true)}
+              className="h-8 w-8"
+              onClick={toggleSidebar}
+              aria-label="Expand node filters panel"
+              title="Expand node filters panel"
             >
               <PanelLeftOpen className="h-4 w-4" />
             </Button>
           </div>
+        ) : (
+          <Sidebar
+            devices={topology.devices}
+            aclLinks={aclState?.links ?? []}
+            filters={nodeFilters}
+            onChange={setNodeFilters}
+            visibleIds={visibleIds}
+            definedTags={aclState?.definedTags ?? []}
+            onCollapse={toggleSidebar}
+          />
         )}
 
         {/* Main Content */}
-        <main className="flex-1 flex flex-col">
-          {/* Tab Navigation */}
-          <div className="border-b bg-card/50 backdrop-blur supports-[backdrop-filter]:bg-card/50">
-            <div className="px-6 py-4">
-              <Tabs defaultValue="topology" className="w-full">
-                <TabsList className="grid w-full grid-cols-2">
+        <main className="flex-1 flex flex-col min-h-0">
+          <Tabs
+            defaultValue="topology"
+            className="w-full flex-1 min-h-0 flex flex-col"
+          >
+            {/* Tab Navigation */}
+            <div className="shrink-0 border-b bg-card/50 backdrop-blur supports-[backdrop-filter]:bg-card/50">
+              <div className="px-6 py-4">
+                <TabsList className="grid w-full grid-cols-3">
                   <TabsTrigger
                     value="topology"
                     className="flex items-center space-x-2"
                   >
                     <Network className="h-4 w-4" />
                     <span>Network Topology</span>
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value="tags"
+                    className="flex items-center space-x-2"
+                  >
+                    <Tags className="h-4 w-4" />
+                    <span>Tag Topology</span>
                   </TabsTrigger>
                   <TabsTrigger
                     value="chart"
@@ -449,87 +446,102 @@ export default function Dashboard() {
                     <span>Device Chart</span>
                   </TabsTrigger>
                 </TabsList>
-
-                <TabsContent value="topology" className="mt-6">
-                  <div className="h-[calc(100vh-12rem)]">
-                    <NetworkTopology
-                      devices={filteredDevices}
-                      connections={topology.connections}
-                      aclLinks={aclState?.links ?? []}
-                      aclWarnings={aclState?.warnings ?? []}
-                      aclUpdatedAt={aclState?.updatedAt ?? null}
-                      onDeviceClick={setSelectedDevice}
-                    />
-                  </div>
-                </TabsContent>
-
-                <TabsContent value="chart" className="mt-6">
-                  <div className="p-6 space-y-4">
-                    <DeviceChart devices={filteredDevices} />
-
-                    <div className="space-y-2">
-                      <h3 className="text-md font-medium">
-                        Devices ({filteredDevices.length})
-                      </h3>
-                      {filteredDevices.length === 0 ? (
-                        <p className="text-sm text-muted-foreground">
-                          No devices match the current search.
-                        </p>
-                      ) : (
-                        <div className="rounded-lg border divide-y">
-                          {filteredDevices.map((device) => (
-                            <button
-                              key={device.id}
-                              type="button"
-                              onClick={() => setSelectedDevice(device)}
-                              className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-muted/50 transition-colors"
-                            >
-                              <span
-                                className={`h-2.5 w-2.5 rounded-full shrink-0 ${
-                                  device.status === "connected"
-                                    ? "bg-connected-green"
-                                    : device.status === "unstable"
-                                      ? "bg-warning-yellow"
-                                      : "bg-muted-foreground"
-                                }`}
-                              />
-                              <span className="flex-1 min-w-0">
-                                <span className="block text-sm font-medium truncate">
-                                  {device.name}
-                                </span>
-                                <span className="block text-xs text-muted-foreground truncate">
-                                  {device.hostname}
-                                </span>
-                              </span>
-                              <span className="hidden md:block text-xs font-mono text-muted-foreground">
-                                {device.ipAddress}
-                              </span>
-                              <span className="hidden sm:block text-xs text-muted-foreground capitalize">
-                                {device.deviceType} • {device.os}
-                              </span>
-                              <Badge
-                                variant={
-                                  device.status === "connected"
-                                    ? "default"
-                                    : device.status === "unstable"
-                                      ? "destructive"
-                                      : "secondary"
-                                }
-                                className="capitalize"
-                              >
-                                {device.status}
-                              </Badge>
-                              <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </TabsContent>
-              </Tabs>
+              </div>
             </div>
-          </div>
+
+            <TabsContent value="topology" className="mt-6 px-6 flex-1 min-h-0">
+              <div className="h-full">
+                <NetworkTopology
+                  devices={visibleDevices}
+                  connections={visibleConnections}
+                  aclLinks={aclState?.links ?? []}
+                  aclWarnings={aclState?.warnings ?? []}
+                  aclUpdatedAt={aclState?.updatedAt ?? null}
+                  onDeviceClick={setSelectedDevice}
+                />
+              </div>
+            </TabsContent>
+
+            <TabsContent value="tags" className="mt-6 px-6 flex-1 min-h-0">
+              <div className="h-full">
+                <TagTopology
+                  devices={visibleDevices}
+                  connections={visibleConnections}
+                  aclLinks={aclState?.links ?? []}
+                  aclWarnings={aclState?.warnings ?? []}
+                  aclUpdatedAt={aclState?.updatedAt ?? null}
+                  definedTags={visibleDefinedTags}
+                  serverTagLinks={aclState?.tagLinks ?? null}
+                  onDeviceClick={setSelectedDevice}
+                />
+              </div>
+            </TabsContent>
+
+            <TabsContent value="chart" className="mt-6 px-6 flex-1 min-h-0">
+              <div className="p-6 space-y-4 h-full overflow-y-auto">
+                <DeviceChart devices={visibleDevices} />
+
+                <div className="space-y-2">
+                  <h3 className="text-md font-medium">
+                    Devices ({visibleDevices.length})
+                  </h3>
+                  {visibleDevices.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">
+                      No devices match the current filters.
+                    </p>
+                  ) : (
+                    <div className="rounded-lg border divide-y">
+                      {visibleDevices.map((device) => (
+                        <button
+                          key={device.id}
+                          type="button"
+                          onClick={() => setSelectedDevice(device)}
+                          className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-muted/50 transition-colors"
+                        >
+                          <span
+                            className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                              device.status === "connected"
+                                ? "bg-connected-green"
+                                : device.status === "unstable"
+                                  ? "bg-warning-yellow"
+                                  : "bg-muted-foreground"
+                            }`}
+                          />
+                          <span className="flex-1 min-w-0">
+                            <span className="block text-sm font-medium truncate">
+                              {shortDeviceName(device.name)}
+                            </span>
+                            <span className="block text-xs text-muted-foreground truncate">
+                              {device.hostname}
+                            </span>
+                          </span>
+                          <span className="hidden md:block text-xs font-mono text-muted-foreground">
+                            {device.ipAddress}
+                          </span>
+                          <span className="hidden sm:block text-xs text-muted-foreground capitalize">
+                            {device.deviceType} • {device.os}
+                          </span>
+                          <Badge
+                            variant={
+                              device.status === "connected"
+                                ? "default"
+                                : device.status === "unstable"
+                                  ? "destructive"
+                                  : "secondary"
+                            }
+                            className="capitalize"
+                          >
+                            {device.status}
+                          </Badge>
+                          <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </TabsContent>
+          </Tabs>
         </main>
       </div>
 

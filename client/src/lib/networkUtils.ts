@@ -143,6 +143,27 @@ export function getDeviceIcon(
 }
 
 /**
+ * Short display name for a node: strips the tailnet suffix from FQDN
+ * device names (`laptop.tail8658d.ts.net` → `laptop`). Short hostnames
+ * and non-tailnet FQDNs pass through untouched.
+ */
+export function shortDeviceName(name: string): string {
+  const short = name
+    .replace(/\.[^.]+\.ts\.net$/i, "")
+    .replace(/\.ts\.net$/i, "");
+  return short || name;
+}
+
+/**
+ * Short display form of a Tailscale tag (`tag:prod` → `prod`).
+ * Non-tag strings pass through untouched.
+ */
+export function shortTagName(tag: string): string {
+  const short = tag.replace(/^tag:/i, "");
+  return short || tag;
+}
+
+/**
  * Tailnet name shown in the header. Prefers the coordinator hostname,
  * then the parent domain of any device hostname *or* name (the real API
  * returns short hostnames like "laptop" but FQDN names like

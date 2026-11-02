@@ -166,6 +166,24 @@ const pairs = (r) => r.links.map((l) => `${l.fromTailscaleId}>${l.toTailscaleId}
   const r = expandAclToLinks({ grants: [{ src: ["*"], dst: ["b"], ip: ["tcp"] }] }, ds);
   eq("bare proto grant", [r.links[0].proto, r.links[0].ports], ["tcp", "*"]);
 }
+// declared-but-unused tags are known-empty: no links, no warnings.
+// Undeclared tags still warn so typos stay visible.
+{
+  const ds = [dev("a", { tags: ["tag:used"] })];
+  const policy = {
+    tagOwners: { "tag:used": ["admin@x.com"], "tag:idle": ["admin@x.com"] },
+    acls: [{ action: "accept", src: ["tag:used"], dst: ["tag:idle:*", "tag:typo:*"] }],
+  };
+  const r = expandAclToLinks(policy, ds);
+  eq("unused tag expands to nothing", pairs(r), []);
+  eq("only the undeclared tag warns", r.warnings, [
+    'acls[0]: cannot expand destination "tag:typo"; matching links may be missing.',
+  ]);
+  eq("tagLinks name the empty tag", r.tagLinks.map((l) => `${l.fromTag}>${l.toTag} ${l.via} ${l.ports}`), [
+    "tag:used>tag:idle acls[0] *",
+  ]);
+  eq("typo tag appears in no tagLink", r.tagLinks.some((l) => l.fromTag === "tag:typo" || l.toTag === "tag:typo"), false);
+}
 
 if (fails > 0) {
   console.log(`${fails} FAILURE(S)`);
