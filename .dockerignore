@@ -24,3 +24,8 @@ grafana
 prometheus
 attached_assets
 scripts
+.layout-verification
+.shots
+.screenshots
+*.env
+.data

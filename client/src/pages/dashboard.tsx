@@ -23,7 +23,7 @@ import { PolicyPanel } from "@/components/PolicyPanel";
 import type { TailscaleConfigStatus } from "@/components/TailscaleSettingsDialog";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { useTheme } from "@/components/ThemeProvider";
-import { getTailnetDisplay, shortDeviceName } from "@/lib/networkUtils";
+import { getTailnetDisplay, shortDeviceName, shortTagName } from "@/lib/networkUtils";
 import { formatDistanceToNow } from "date-fns";
 import {
   activityFromUpdate,
@@ -154,7 +154,7 @@ export default function Dashboard() {
     },
   });
 
-  const { isConnected, lastMessage } = useWebSocket();
+  const { lastMessage } = useWebSocket();
 
   // Handle real-time updates
   useEffect(() => {
@@ -239,10 +239,13 @@ export default function Dashboard() {
   }
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden bg-background">
+    <Tabs
+      defaultValue="topology"
+      className="h-screen flex flex-col gap-0 overflow-hidden bg-background"
+    >
       {/* Header */}
       <header className="shrink-0 border-b bg-card/50 backdrop-blur supports-[backdrop-filter]:bg-card/50">
-        <div className="flex h-16 items-center px-6">
+        <div className="flex h-16 items-center px-6 gap-6">
             <div className="flex items-center space-x-4">
               <h1 className="text-xl font-semibold">Tailscale Network</h1>
               <div className="flex items-center space-x-2 text-sm text-muted-foreground">
@@ -257,12 +260,24 @@ export default function Dashboard() {
                       configStatus?.tailnet,
                     )}
               </span>
-              <div
-                className={`w-2 h-2 rounded-full ${isConnected ? "bg-connected-green" : "bg-error-red"}`}
-              />
-              <span>{isConnected ? "Connected" : "Disconnected"}</span>
             </div>
           </div>
+
+          {/* View tabs share the header row to leave more room for the chart */}
+          <TabsList className="grid flex-1 min-w-0 grid-cols-3 w-auto">
+            <TabsTrigger value="topology" className="flex items-center justify-center space-x-2 px-3 min-w-0">
+              <Network className="h-4 w-4 shrink-0" />
+              <span className="truncate">Network Topology</span>
+            </TabsTrigger>
+            <TabsTrigger value="tags" className="flex items-center justify-center space-x-2 px-3 min-w-0">
+              <Tags className="h-4 w-4 shrink-0" />
+              <span className="truncate">Tag Topology</span>
+            </TabsTrigger>
+            <TabsTrigger value="chart" className="flex items-center justify-center space-x-2 px-3 min-w-0">
+              <ChartColumn className="h-4 w-4 shrink-0" />
+              <span className="truncate">Device Chart</span>
+            </TabsTrigger>
+          </TabsList>
 
           <div className="flex items-center space-x-4 ml-auto">
             <Button
@@ -420,41 +435,9 @@ export default function Dashboard() {
         )}
 
         {/* Main Content */}
-        <main className="flex-1 flex flex-col min-h-0">
-          <Tabs
-            defaultValue="topology"
-            className="w-full flex-1 min-h-0 flex flex-col"
-          >
-            {/* Tab Navigation */}
-            <div className="shrink-0 border-b bg-card/50 backdrop-blur supports-[backdrop-filter]:bg-card/50">
-              <div className="px-6 py-4">
-                <TabsList className="grid w-full grid-cols-3">
-                  <TabsTrigger
-                    value="topology"
-                    className="flex items-center space-x-2"
-                  >
-                    <Network className="h-4 w-4" />
-                    <span>Network Topology</span>
-                  </TabsTrigger>
-                  <TabsTrigger
-                    value="tags"
-                    className="flex items-center space-x-2"
-                  >
-                    <Tags className="h-4 w-4" />
-                    <span>Tag Topology</span>
-                  </TabsTrigger>
-                  <TabsTrigger
-                    value="chart"
-                    className="flex items-center space-x-2"
-                  >
-                    <ChartColumn className="h-4 w-4" />
-                    <span>Device Chart</span>
-                  </TabsTrigger>
-                </TabsList>
-              </div>
-            </div>
-
-            <TabsContent value="topology" className="mt-6 px-6 flex-1 min-h-0">
+        <main className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden">
+          <div className="w-full flex-1 min-h-0 min-w-0 flex flex-col">
+            <TabsContent value="topology" className="mt-3 px-6 pb-3 flex-1 min-h-0">
               <div className="h-full">
                 <NetworkTopology
                   devices={visibleDevices}
@@ -467,7 +450,7 @@ export default function Dashboard() {
               </div>
             </TabsContent>
 
-            <TabsContent value="tags" className="mt-6 px-6 flex-1 min-h-0">
+            <TabsContent value="tags" className="mt-3 px-6 pb-3 flex-1 min-h-0">
               <div className="h-full">
                 <TagTopology
                   devices={visibleDevices}
@@ -482,7 +465,7 @@ export default function Dashboard() {
               </div>
             </TabsContent>
 
-            <TabsContent value="chart" className="mt-6 px-6 flex-1 min-h-0">
+            <TabsContent value="chart" className="mt-3 px-6 pb-3 flex-1 min-h-0">
               <div className="p-6 space-y-4 h-full overflow-y-auto">
                 <DeviceChart devices={visibleDevices} />
 
@@ -503,15 +486,6 @@ export default function Dashboard() {
                           onClick={() => setSelectedDevice(device)}
                           className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-muted/50 transition-colors"
                         >
-                          <span
-                            className={`h-2.5 w-2.5 rounded-full shrink-0 ${
-                              device.status === "connected"
-                                ? "bg-connected-green"
-                                : device.status === "unstable"
-                                  ? "bg-warning-yellow"
-                                  : "bg-muted-foreground"
-                            }`}
-                          />
                           <span className="flex-1 min-w-0">
                             <span className="block text-sm font-medium truncate">
                               {shortDeviceName(device.name)}
@@ -526,18 +500,13 @@ export default function Dashboard() {
                           <span className="hidden sm:block text-xs text-muted-foreground capitalize">
                             {device.deviceType} • {device.os}
                           </span>
-                          <Badge
-                            variant={
-                              device.status === "connected"
-                                ? "default"
-                                : device.status === "unstable"
-                                  ? "destructive"
-                                  : "secondary"
-                            }
-                            className="capitalize"
-                          >
-                            {device.status}
-                          </Badge>
+                          <span className="hidden lg:flex flex-wrap gap-1 justify-end max-w-[220px]">
+                            {(device.tags ?? []).map((t) => (
+                              <Badge key={t} variant="outline" className="text-[11px]">
+                                {shortTagName(t)}
+                              </Badge>
+                            ))}
+                          </span>
                           <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
                         </button>
                       ))}
@@ -546,7 +515,7 @@ export default function Dashboard() {
                 </div>
               </div>
             </TabsContent>
-          </Tabs>
+          </div>
         </main>
       </div>
 
@@ -571,6 +540,6 @@ export default function Dashboard() {
         onClose={() => setPolicyOpen(false)}
         state={policyState}
       />
-    </div>
+    </Tabs>
   );
 }

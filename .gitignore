@@ -27,3 +27,5 @@ npm-debug.log*
 migrations
 .shots/
 .screenshots/
+.layout-verification/
+topology_layout_agent_plan_revised.md

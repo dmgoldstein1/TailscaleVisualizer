@@ -49,12 +49,6 @@ interface SidebarProps {
   onCollapse?: () => void;
 }
 
-function statusDot(status: string): string {
-  if (status === "connected") return "bg-connected-green";
-  if (status === "unstable") return "bg-warning-yellow";
-  return "bg-muted-foreground";
-}
-
 function FacetRow({
   id,
   checked,
@@ -117,11 +111,6 @@ export function Sidebar({
     });
 
   const counts = useMemo(() => {
-    const status: Record<string, number> = {
-      connected: 0,
-      disconnected: 0,
-      unstable: 0,
-    };
     const type: Record<string, number> = {
       desktop: 0,
       mobile: 0,
@@ -130,14 +119,12 @@ export function Sidebar({
     const tag: Record<string, number> = {};
     let untagged = 0;
     for (const d of devices) {
-      if (d.status in status) status[d.status] += 1;
-      else status.disconnected += 1;
       if (d.deviceType in type) type[d.deviceType] += 1;
       const tags = d.tags ?? [];
       if (tags.length === 0) untagged += 1;
       for (const t of tags) tag[t] = (tag[t] ?? 0) + 1;
     }
-    return { status, type, tag, untagged };
+    return { type, tag, untagged };
   }, [devices]);
 
   const tags = useMemo(() => {
@@ -295,9 +282,6 @@ export function Sidebar({
                       patch({ hiddenIds: toggleId(filters.hiddenIds, d.id) })
                     }
                   />
-                  <span
-                    className={`h-2 w-2 rounded-full shrink-0 ${statusDot(d.status)}`}
-                  />
                   <label
                     htmlFor={`node-filter-node-${d.id}`}
                     className="text-sm flex-1 min-w-0 truncate cursor-pointer"
@@ -307,45 +291,6 @@ export function Sidebar({
                 </div>
               );
             })}
-          </div>
-        </div>
-
-        <Separator />
-
-        {/* Status */}
-        <div className="space-y-3">
-          <h3 className="text-md font-medium">Status</h3>
-          <div className="space-y-2">
-            <FacetRow
-              id="node-filter-online"
-              checked={filters.showConnected}
-              onChecked={(c) => patch({ showConnected: c })}
-              label="Online"
-              count={counts.status.connected}
-              dimmed={!lit(hovered?.status === "connected")}
-            />
-            <FacetRow
-              id="node-filter-offline"
-              checked={filters.showDisconnected}
-              onChecked={(c) => patch({ showDisconnected: c })}
-              label="Offline"
-              count={counts.status.disconnected}
-              dimmed={
-                !lit(
-                  hovered !== null &&
-                    hovered.status !== "connected" &&
-                    hovered.status !== "unstable",
-                )
-              }
-            />
-            <FacetRow
-              id="node-filter-unstable"
-              checked={filters.showUnstable}
-              onChecked={(c) => patch({ showUnstable: c })}
-              label="Unstable"
-              count={counts.status.unstable}
-              dimmed={!lit(hovered?.status === "unstable")}
-            />
           </div>
         </div>
 

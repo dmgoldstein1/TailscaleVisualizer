@@ -14,19 +14,22 @@ const app = express();
 const isDev = process.env.NODE_ENV !== "production";
 app.use(
   helmet({
-    contentSecurityPolicy: isDev
-      ? {
-          directives: {
-            "default-src": ["'self'"],
-            "script-src": ["'self'", "'unsafe-inline'"],
-            "style-src": ["'self'", "'unsafe-inline'"],
-            "connect-src": ["'self'", "ws:", "wss:"],
-            "img-src": ["'self'", "data:", "blob:"],
-            "font-src": ["'self'", "data:"],
-            "object-src": ["'none'"],
-          },
-        }
-      : undefined, // production: helmet's strict defaults
+    contentSecurityPolicy: {
+      directives: {
+        "default-src": ["'self'"],
+        "script-src": isDev ? ["'self'", "'unsafe-inline'"] : ["'self'"],
+        "style-src": ["'self'", "'unsafe-inline'"],
+        "connect-src": ["'self'", "ws:", "wss:"],
+        "img-src": ["'self'", "data:", "blob:"],
+        "font-src": ["'self'", "data:"],
+        "worker-src": ["'self'", "blob:"],
+        "object-src": ["'none'"],
+        "base-uri": ["'self'"],
+        "frame-ancestors": ["'self'"],
+        // Do not force HTTPS upgrades on plain-HTTP local/Docker deployments.
+        "upgrade-insecure-requests": null,
+      },
+    },
   }),
 );
 

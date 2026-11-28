@@ -1,10 +1,8 @@
 import { useMemo } from "react";
 import {
-  PieChart,
-  Pie,
-  Cell,
   BarChart,
   Bar,
+  Cell,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -16,44 +14,40 @@ import {
   ChartTooltipContent,
   type ChartConfig,
 } from "@/components/ui/chart";
+import { shortTagName } from "@/lib/networkUtils";
 import type { Device } from "@shared/schema";
 
 interface DeviceChartProps {
   devices: Device[];
 }
 
-const STATUS_META = [
-  { key: "connected", label: "Connected", color: "hsl(158, 64%, 52%)" },
-  { key: "unstable", label: "Unstable", color: "hsl(43, 96%, 56%)" },
-  { key: "disconnected", label: "Offline", color: "hsl(240, 5%, 65%)" },
-] as const;
-
-const statusConfig = {
-  connected: { label: "Connected", color: "hsl(158, 64%, 52%)" },
-  unstable: { label: "Unstable", color: "hsl(43, 96%, 56%)" },
-  disconnected: { label: "Offline", color: "hsl(240, 5%, 65%)" },
-} satisfies ChartConfig;
-
 const typeConfig = {
   desktop: { label: "Desktop", color: "hsl(217, 91%, 60%)" },
   mobile: { label: "Mobile", color: "hsl(199, 89%, 48%)" },
-  server: { label: "Server", color: "hsl(158, 64%, 52%)" },
+  server: { label: "Server", color: "hsl(262, 83%, 58%)" },
   other: { label: "Other", color: "hsl(240, 5%, 65%)" },
+} satisfies ChartConfig;
+
+const tagConfig = {
+  count: { label: "Devices", color: "hsl(199, 89%, 48%)" },
 } satisfies ChartConfig;
 
 const TYPE_ORDER = ["desktop", "mobile", "server", "other"] as const;
 
 export function DeviceChart({ devices }: DeviceChartProps) {
-  const statusData = useMemo(
-    () =>
-      STATUS_META.map((s) => ({
-        name: s.label,
-        key: s.key,
-        value: devices.filter((d) => d.status === s.key).length,
-        fill: `var(--color-${s.key})`,
-      })),
-    [devices],
-  );
+  const tagData = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const d of devices) {
+      const tags = d.tags && d.tags.length > 0 ? d.tags : ["(untagged)"];
+      for (const t of tags) {
+        const label = t === "(untagged)" ? "Untagged" : shortTagName(t);
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tag, count]) => ({ tag, count }));
+  }, [devices]);
 
   const typeData = useMemo(() => {
     const counts = new Map<string, number>();
@@ -75,7 +69,7 @@ export function DeviceChart({ devices }: DeviceChartProps) {
       <Card>
         <CardContent className="p-6">
           <p className="text-muted-foreground">
-            No devices match the current search.
+            No devices match the current filters.
           </p>
         </CardContent>
       </Card>
@@ -86,39 +80,34 @@ export function DeviceChart({ devices }: DeviceChartProps) {
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-base">Devices by status</CardTitle>
+          <CardTitle className="text-base">Devices by tag</CardTitle>
         </CardHeader>
         <CardContent>
-          <ChartContainer config={statusConfig} className="h-[240px] w-full">
-            <PieChart>
-              <ChartTooltip content={<ChartTooltipContent hideLabel />} />
-              <Pie
-                data={statusData}
-                dataKey="value"
-                nameKey="name"
-                innerRadius={55}
-                outerRadius={85}
-                strokeWidth={2}
+          <ChartContainer config={tagConfig} className="h-[240px] w-full">
+            <BarChart data={tagData} margin={{ left: -20 }}>
+              <CartesianGrid vertical={false} />
+              <XAxis
+                dataKey="tag"
+                tickLine={false}
+                axisLine={false}
+                tickMargin={8}
+                fontSize={11}
+              />
+              <YAxis
+                allowDecimals={false}
+                tickLine={false}
+                axisLine={false}
+                fontSize={12}
+              />
+              <ChartTooltip content={<ChartTooltipContent />} />
+              <Bar
+                dataKey="count"
+                fill="var(--color-count)"
+                radius={[4, 4, 0, 0]}
                 isAnimationActive={false}
-              >
-                {statusData.map((entry) => (
-                  <Cell key={entry.key} fill={entry.fill} />
-                ))}
-              </Pie>
-            </PieChart>
+              />
+            </BarChart>
           </ChartContainer>
-          <div className="mt-2 flex items-center justify-center gap-4 text-xs">
-            {STATUS_META.map((s) => (
-              <span key={s.key} className="flex items-center gap-1.5">
-                <span
-                  className="h-2.5 w-2.5 rounded-full"
-                  style={{ backgroundColor: s.color }}
-                />
-                {s.label}:{" "}
-                {devices.filter((d) => d.status === s.key).length}
-              </span>
-            ))}
-          </div>
         </CardContent>
       </Card>
 
