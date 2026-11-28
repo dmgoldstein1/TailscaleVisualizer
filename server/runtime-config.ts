@@ -27,6 +27,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseTailnetInput } from "@shared/tailnet";
 import { loadOAuthCredentialsFromFile, type OAuthClientCredentials } from "./oauth";
+import {
+  getTailscaleApiBaseUrl,
+  getTailscaleApiDisplayHost,
+  isTailscaleEmulatorUrl,
+} from "./tailscale-base-url";
 
 const PERSIST_BROWSER_CREDS = process.env.PERSIST_BROWSER_CREDS === "1";
 const BROWSER_CREDS_FILE =
@@ -216,7 +221,13 @@ export function getTailscaleConfigStatus(): {
   hasApiKey: boolean;
   tailnet: string | null;
   keyLast4: string | null;
+  apiBaseUrl: string;
+  apiDisplayHost: string | null;
+  isEmulator: boolean;
 } {
+  const apiBaseUrl = getTailscaleApiBaseUrl();
+  const apiDisplayHost = getTailscaleApiDisplayHost(apiBaseUrl);
+  const isEmulator = isTailscaleEmulatorUrl(apiBaseUrl);
   const effective = getEffectiveTailscaleConfig();
   if (!effective) {
     const rawTailnet = process.env.TAILSCALE_TAILNET?.trim();
@@ -227,6 +238,9 @@ export function getTailscaleConfigStatus(): {
       hasApiKey: false,
       tailnet: rawTailnet ? parseTailnetInput(rawTailnet) : null,
       keyLast4: null,
+      apiBaseUrl,
+      apiDisplayHost,
+      isEmulator,
     };
   }
   const credentialType: TailscaleCredentialType =
@@ -242,5 +256,8 @@ export function getTailscaleConfigStatus(): {
     hasApiKey: credentialType === "apiKey",
     tailnet: effective.tailnet,
     keyLast4: secret.slice(-4),
+    apiBaseUrl,
+    apiDisplayHost,
+    isEmulator,
   };
 }

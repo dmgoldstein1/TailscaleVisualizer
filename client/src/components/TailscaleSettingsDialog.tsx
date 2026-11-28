@@ -24,6 +24,9 @@ interface TailscaleConfigStatus {
   hasApiKey: boolean;
   tailnet: string | null;
   keyLast4: string | null;
+  apiBaseUrl: string;
+  apiDisplayHost: string | null;
+  isEmulator: boolean;
 }
 
 export type { TailscaleConfigStatus };
@@ -180,9 +183,11 @@ export function TailscaleSettingsDialog({
             <span className="text-muted-foreground">Status:</span>
             {status?.configured ? (
               <Badge variant="default">
-                {status.source === "browser"
-                  ? "Configured in browser"
-                  : "Configured via environment"}
+                {status.isEmulator
+                  ? `Emulator @ ${status.apiDisplayHost ?? "localhost"}`
+                  : status.source === "browser"
+                    ? "Configured in browser"
+                    : "Configured via environment"}
                 {status.credentialType === "oauth" ? " · OAuth" : ""}
                 {status.keyLast4 ? ` ••••${status.keyLast4}` : ""}
               </Badge>

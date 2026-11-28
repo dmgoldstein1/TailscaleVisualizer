@@ -49,8 +49,13 @@ const tailscaleCredentialsSchema = z.union([
 ]);
 
 // Only allow updating mutable device fields via PATCH.
-// insertDeviceSchema omits id/lastSeen/x/y already; .partial() makes all optional.
-const updateDeviceSchema = insertDeviceSchema.partial();
+// insertDeviceSchema omits id/lastSeen/x/y; .partial() makes the rest
+// optional. x/y are re-added so the draw.io (maxGraph) canvas can persist
+// user-arranged node positions.
+const updateDeviceSchema = insertDeviceSchema.partial().extend({
+  x: z.number().int().min(0).max(10000).optional(),
+  y: z.number().int().min(0).max(10000).optional(),
+});
 
 // Policy bodies are bounded by the 100kb JSON parser limit. The analyzer
 // rejects anything that is not a policy object; these only reject malformed
@@ -355,13 +360,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const device = await storage.updateDevice(id, parsed.data);
 
-      // Update network stats
-      await storage.updateNetworkStats({});
-      const stats = await storage.getNetworkStats();
+      // Position-only updates (canvas drags) must not fan out as
+      // device_status broadcasts — every drag would spam notifications
+      // and trigger a topology refetch for zero data change.
+      const keys = Object.keys(parsed.data);
+      const positionOnly =
+        keys.length > 0 && keys.every((k) => k === "x" || k === "y");
+      if (!positionOnly) {
+        // Update network stats
+        await storage.updateNetworkStats({});
+        const stats = await storage.getNetworkStats();
 
-      // Broadcast updates
-      broadcastUpdate({ type: "device_status", data: device });
-      broadcastUpdate({ type: "stats_updated", data: stats });
+        // Broadcast updates
+        broadcastUpdate({ type: "device_status", data: device });
+        broadcastUpdate({ type: "stats_updated", data: stats });
+      }
 
       res.json(device);
     } catch (error) {

@@ -46,10 +46,10 @@ export const TAG_LAYOUT_PRESET_KEY = "tailscale-viz-tag-layout-presets-v1";
  * ACL-permitted pairs collapse to tag↔tag edges (see lib/tagTopology),
  * so every layout, edge color, tooltip, and interaction behaves exactly
  * like the device graph. Tags defined by the tailnet policy always get
- * a node, even when no device carries them. A loop arcing outside a tag
- * node (on whichever side has room) shows the tag can communicate with
- * itself (all traffic, specific ports, and/or Tailscale SSH). Clicking a
- * tag lists its member devices.
+ * a node, even when no device carries them. A small circular arrow inside
+ * a tag node (top-right corner) shows the tag can communicate with itself
+ * (all traffic, specific ports, and/or Tailscale SSH). Clicking a tag
+ * lists its member devices.
  */
 export function TagTopology({
   devices,

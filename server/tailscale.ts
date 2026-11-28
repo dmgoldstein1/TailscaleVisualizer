@@ -4,6 +4,7 @@ import {
   getEffectiveTailscaleConfig,
   getTailscaleConfigStatus,
 } from "./runtime-config";
+import { getTailscaleApiBaseUrl } from "./tailscale-base-url";
 import { OAuthTokenSource } from "./oauth";
 
 /**
@@ -147,7 +148,10 @@ export class TailscaleClient {
   private readonly auth: TailscaleAuth;
   private readonly tokenSource: OAuthTokenSource | null;
   private tailnet: string;
-  private baseUrl = "https://api.tailscale.com/api/v2";
+  // Overridable for local development against the Tailscale API emulator
+  // (e.g. TAILSCALE_API_BASE_URL=http://tailscale-snapshot-emulator:8080/api/v2).
+  // Defaults to the live Tailscale API. See ./tailscale-base-url.ts.
+  private baseUrl = getTailscaleApiBaseUrl();
 
   constructor(auth: TailscaleAuth, tailnet: string) {
     this.auth = auth;

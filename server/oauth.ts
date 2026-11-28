@@ -29,13 +29,14 @@
  */
 
 import * as fs from "node:fs";
+import { getTailscaleApiBaseUrl } from "./tailscale-base-url";
 
 export interface OAuthClientCredentials {
   clientId: string;
   clientSecret: string;
 }
 
-const TOKEN_ENDPOINT = "https://api.tailscale.com/api/v2/oauth/token";
+const TOKEN_ENDPOINT = `${getTailscaleApiBaseUrl()}/oauth/token`;
 const TOKEN_TIMEOUT_MS = 10_000;
 // Refresh this long before the server-reported expiry so an in-flight
 // request never races a token that just died.

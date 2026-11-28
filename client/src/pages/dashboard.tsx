@@ -246,11 +246,16 @@ export default function Dashboard() {
             <div className="flex items-center space-x-4">
               <h1 className="text-xl font-semibold">Tailscale Network</h1>
               <div className="flex items-center space-x-2 text-sm text-muted-foreground">
-              <span>
-                {getTailnetDisplay(
-                  topology.devices,
-                  configStatus?.tailnet,
-                )}
+              <span title={configStatus?.apiBaseUrl}>
+                {configStatus?.isEmulator
+                  ? `Emulator @ ${configStatus.apiDisplayHost ?? "localhost"} · ${getTailnetDisplay(
+                      topology.devices,
+                      configStatus?.tailnet,
+                    )}`
+                  : getTailnetDisplay(
+                      topology.devices,
+                      configStatus?.tailnet,
+                    )}
               </span>
               <div
                 className={`w-2 h-2 rounded-full ${isConnected ? "bg-connected-green" : "bg-error-red"}`}
