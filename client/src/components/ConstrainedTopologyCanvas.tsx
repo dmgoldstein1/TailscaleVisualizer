@@ -1418,7 +1418,7 @@ export function ConstrainedTopologyCanvas({
       cellTooltipsRef.current = tooltips;
 
       if (reframe && containerRef.current) {
-        fitToBounds(graph, containerRef.current, res);
+        fitToBounds(graph, containerRef.current, scene);
       } else {
         try {
           graph.getView().validate();
@@ -1983,7 +1983,11 @@ export function ConstrainedTopologyCanvas({
     const g = graphRef.current;
     const c = containerRef.current;
     if (g && c && committedResult) {
-      fitToBounds(g, c, committedResult);
+      const target =
+        routingModeRef.current === "orthogonal"
+          ? applyOrthogonalRouting(committedResult)
+          : committedResult;
+      fitToBounds(g, c, target);
       publishDiagnostics(g, committedResult);
     }
   }, [committedResult, fitToBounds, publishDiagnostics]);
