@@ -29,6 +29,13 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { shortDeviceName } from "@/lib/networkUtils";
 import { aclSpecKey } from "@/lib/graphLayouts";
 import {
@@ -43,6 +50,7 @@ import {
 } from "@/lib/drawioFile";
 import {
   ENGINE_VERSION,
+  applyOrthogonalRouting,
   applyUserNodeMove,
   clearPersistedAnchors,
   computeAnchorRevision,
@@ -76,6 +84,28 @@ import {
 } from "@maxgraph/core";
 
 const NODE_FONT_FAMILY = "Inter, system-ui, sans-serif";
+
+type EdgeRoutingMode = "smooth" | "orthogonal";
+const ROUTING_MODE_KEY = "tailscale-viz:edge-routing-mode";
+const ROUTING_MODE_EVENT = "tailscale-viz:edge-routing-mode-change";
+
+function loadRoutingMode(): EdgeRoutingMode {
+  try {
+    return localStorage.getItem(ROUTING_MODE_KEY) === "orthogonal"
+      ? "orthogonal"
+      : "smooth";
+  } catch {
+    return "smooth";
+  }
+}
+
+function persistRoutingMode(mode: EdgeRoutingMode): void {
+  try {
+    localStorage.setItem(ROUTING_MODE_KEY, mode);
+  } catch {
+    // Non-fatal: the mode still applies for this session.
+  }
+}
 
 /** Line height factor maxGraph uses to stack label lines. */
 const LABEL_LINE_HEIGHT = 1.2;
@@ -767,6 +797,7 @@ export function ConstrainedTopologyCanvas({
 
   const [fontsReady, setFontsReady] = useState(false);
   const [showEdgeLabels, setShowEdgeLabels] = useState(false);
+  const [routingMode, setRoutingMode] = useState<EdgeRoutingMode>(loadRoutingMode);
   const [redraftSeq, setRedraftSeq] = useState(0);
   const [anchorVersion, setAnchorVersion] = useState(0);
   const [importError, setImportError] = useState<string | null>(null);
@@ -1027,6 +1058,14 @@ export function ConstrainedTopologyCanvas({
   redraftSeqRef.current = redraftSeq;
   const showEdgeLabelsRef = useRef(showEdgeLabels);
   showEdgeLabelsRef.current = showEdgeLabels;
+  const routingModeRef = useRef(routingMode);
+  routingModeRef.current = routingMode;
+
+  const changeRoutingMode = useCallback((mode: EdgeRoutingMode) => {
+    persistRoutingMode(mode);
+    setRoutingMode(mode);
+    window.dispatchEvent(new CustomEvent<EdgeRoutingMode>(ROUTING_MODE_EVENT, { detail: mode }));
+  }, []);
 
   // Solve layout deterministically whenever input content, anchors, fontsReady,
   // redraftSeq, or showEdgeLabels actually changes.
@@ -1223,6 +1262,10 @@ export function ConstrainedTopologyCanvas({
     (graph: Graph, res: LayoutResult, reframe: boolean) => {
       const parent = graph.getDefaultParent();
       const savedWaypoints = loadViewWaypoints(viewKind);
+      const orthogonal = routingModeRef.current === "orthogonal";
+      // Orthogonal mode is a pure routing pass over the existing solved nodes
+      // and ports. The automatic solver output is never mutated.
+      const scene = orthogonal ? applyOrthogonalRouting(res) : res;
       const vertexCells: unknown[] = [];
       const tooltips = new Map<string, string>();
 
@@ -1289,7 +1332,7 @@ export function ConstrainedTopologyCanvas({
         }
 
         // 2. Insert routed edges with exact boundary ports & smooth curve/straight/polyline style
-        for (const e of res.edges) {
+        for (const e of scene.edges) {
           const srcCell = placedCellMap.get(e.sourceId);
           const tgtCell = placedCellMap.get(e.targetId);
           if (!srcCell || !tgtCell) continue;
@@ -1317,6 +1360,9 @@ export function ConstrainedTopologyCanvas({
               entryX: e.targetPort.normX,
               entryY: e.targetPort.normY,
               entryPerimeter: false,
+              // Orthogonal routes are generated from ports; dragging bend points
+              // would let a human reintroduce diagonal segments.
+              editable: !orthogonal,
               fontColor: "#0f172a",
               labelBackgroundColor: "#f8fafc",
               labelBorderColor: "#cbd5e1",
@@ -1324,8 +1370,9 @@ export function ConstrainedTopologyCanvas({
             } as never,
           });
 
-          // Manual human-dragged waypoints win over default draft waypoints
-          const userWps = savedWaypoints[e.id];
+          // Manual human-dragged waypoints win in Smooth mode. Orthogonal mode
+          // ignores them so every visible segment stays axis-aligned.
+          const userWps = orthogonal ? undefined : savedWaypoints[e.id];
           const pts = userWps && userWps.length > 0 ? userWps : e.waypoints;
           if (pts.length > 0) {
             const geo = edgeCell.getGeometry();
@@ -1336,26 +1383,30 @@ export function ConstrainedTopologyCanvas({
           }
         }
 
-        // 3. Insert visible crossing indicators (D1) inside each permitted crossing disc
-        for (const x of res.validation.crossings) {
-          const r = res.validation.crossings.length > 50 ? 3.2 : 5;
-          graph.insertVertex({
-            id: `cross-${x.id}`,
-            value: "",
-            position: [x.point.x - r, x.point.y - r],
-            size: [r * 2, r * 2],
-            style: {
-              shape: "ellipse",
-              fillColor: "#f59e0b",
-              fillOpacity: res.validation.crossings.length > 50 ? 15 : 25,
-              strokeColor: "#f59e0b",
-              strokeWidth: res.validation.crossings.length > 50 ? 0.9 : 1.3,
-              movable: false,
-              selectable: false,
-              editable: false,
-              resizable: false,
-            } as never,
-          });
+        // 3. Insert visible crossing indicators (D1) inside each permitted crossing disc.
+        // Crossing analysis describes the automatic smooth routes, so it is not
+        // overlaid on the independent orthogonal routing pass.
+        if (!orthogonal) {
+          for (const x of res.validation.crossings) {
+            const r = res.validation.crossings.length > 50 ? 3.2 : 5;
+            graph.insertVertex({
+              id: `cross-${x.id}`,
+              value: "",
+              position: [x.point.x - r, x.point.y - r],
+              size: [r * 2, r * 2],
+              style: {
+                shape: "ellipse",
+                fillColor: "#f59e0b",
+                fillOpacity: res.validation.crossings.length > 50 ? 15 : 25,
+                strokeColor: "#f59e0b",
+                strokeWidth: res.validation.crossings.length > 50 ? 0.9 : 1.3,
+                movable: false,
+                selectable: false,
+                editable: false,
+                resizable: false,
+              } as never,
+            });
+          }
         }
 
         // Bring node vertices to front so clicks never get swallowed by edges
@@ -1847,6 +1898,24 @@ export function ConstrainedTopologyCanvas({
     renderResultToGraph(graph, committedResult, shouldReframe);
   }, [committedResult, redraftSeq, renderResultToGraph]);
 
+  // Switching line style only changes edge geometry: re-render the already
+  // solved result without re-solving or refitting the viewport.
+  useEffect(() => {
+    const graph = graphRef.current;
+    const result = committedResultRef.current;
+    if (graph && result) renderResultToGraph(graph, result, false);
+  }, [routingMode, renderResultToGraph]);
+
+  // Keep both topology views in sync when they are mounted together.
+  useEffect(() => {
+    const onModeChange = (event: Event) => {
+      const mode = (event as CustomEvent<EdgeRoutingMode>).detail;
+      if (mode === "smooth" || mode === "orthogonal") setRoutingMode(mode);
+    };
+    window.addEventListener(ROUTING_MODE_EVENT, onModeChange);
+    return () => window.removeEventListener(ROUTING_MODE_EVENT, onModeChange);
+  }, []);
+
   // Re-publish diagnostics on hover state change
   useEffect(() => {
     const graph = graphRef.current;
@@ -2068,7 +2137,7 @@ export function ConstrainedTopologyCanvas({
 
   return (
     <div className="flex flex-col gap-3 h-full">
-      {/* Toolbar: NO layout-mode dropdown; preserves Redraft, Zoom, Fit, .drawio Export/Import, Labels */}
+      {/* Toolbar: line-style selector plus Redraft, Zoom, Fit, .drawio Export/Import, Labels */}
       <div className="flex flex-wrap items-center gap-2">
         <Button
           variant="outline"
@@ -2078,6 +2147,22 @@ export function ConstrainedTopologyCanvas({
         >
           <RotateCcw className="h-4 w-4 mr-1" /> Redraft
         </Button>
+        <Select
+          value={routingMode}
+          onValueChange={(value) => changeRoutingMode(value as EdgeRoutingMode)}
+        >
+          <SelectTrigger
+            className="h-8 w-[152px] text-xs"
+            aria-label="Line routing mode"
+            title="Choose how connection lines are routed"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="smooth">Smooth curves</SelectItem>
+            <SelectItem value="orthogonal">Orthogonal (90°)</SelectItem>
+          </SelectContent>
+        </Select>
         <Button
           variant="outline"
           size="sm"

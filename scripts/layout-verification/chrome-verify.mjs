@@ -72,14 +72,16 @@ async function run() {
     ),
   );
 
-  // Check toolbar controls (no layout-mode Select combobox; Redraft/.drawio/Import/Labels present)
+  // Check toolbar controls (line-routing Select present; Redraft/.drawio/Import/Labels preserved)
   const toolbarCheck = await page.evaluate(() => {
-    const selects = document.querySelectorAll('[role="combobox"]').length;
+    const selects = [...document.querySelectorAll('[role="combobox"]')].filter(
+      (el) => el.getAttribute("aria-label") === "Line routing mode",
+    ).length;
     const buttons = [...document.querySelectorAll("button")].map((b) =>
       b.textContent?.trim(),
     );
     return {
-      layoutDropdownCount: selects,
+      routingDropdownCount: selects,
       hasRedraft: buttons.some((t) => t === "Redraft"),
       hasDrawio: buttons.some((t) => t === ".drawio"),
       hasImport: buttons.some((t) => t === "Import"),
