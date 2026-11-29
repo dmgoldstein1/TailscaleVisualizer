@@ -1,0 +1,8 @@
+# Localhost-only binding for the live instance.
+# Use together with docker-compose.yml:
+#   docker compose --env-file .env.live -p tailscalevisualizer-live \
+#     -f docker-compose.yml -f docker-compose.live.yml --profile policy up -d
+services:
+  app:
+    ports: !override
+      - "127.0.0.1:${HOST_PORT:-5006}:${PORT:-5000}"
