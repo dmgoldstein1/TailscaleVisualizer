@@ -40,15 +40,15 @@ export const SPECIFIC_ACL_PALETTE = [
   "#ec4899", // pink / magenta
   "#10b981", // emerald
   "#eab308", // amber-gold
-  "#818cf8", // indigo
-  "#f43f5e", // rose
-  "#2dd4bf", // teal / mint
+  "#f43f5e", // rose / crimson
   "#a3e635", // lime
+  "#2dd4bf", // teal / mint
   "#38bdf8", // sky
   "#fb923c", // tangerine
   "#d946ef", // fuchsia
   "#facc15", // yellow
   "#fb7185", // coral
+  "#818cf8", // indigo (kept in overflow to avoid confusion with #3b82f6 All traffic)
 ] as const;
 
 export const UNRESTRICTED_ACL_COLOR = "#3b82f6";
@@ -137,9 +137,16 @@ function specSortCompare(a: string, b: string): number {
 /**
  * Assign deterministic visual styles to every distinct ACL spec present in the
  * current topology view, preferring solid lines until palette colors repeat.
+ *
+ * When `globalSpecKeys` is provided (the union of all specs across the full
+ * tailnet policy / all views), palette slots are assigned consistently against
+ * the global union so a given protocol/port always keeps the exact same color
+ * across Network Topology and Tag Topology, while `legend` still contains only
+ * specs active in the current view.
  */
 export function buildAclSpecVisuals(
   specKeys: Iterable<string>,
+  globalSpecKeys?: Iterable<string>,
 ): {
   byKey: Map<string, AclSpecVisual>;
   legend: AclSpecVisual[];
@@ -151,7 +158,15 @@ export function buildAclSpecVisuals(
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
 
-  const orderedKeys = [...counts.keys()].sort(specSortCompare);
+  const allKeySet = new Set<string>(counts.keys());
+  if (globalSpecKeys) {
+    for (const raw of globalSpecKeys) {
+      const { proto, ports } = parseAclSpecKey(raw);
+      allKeySet.add(aclSpecKey(proto, ports));
+    }
+  }
+
+  const orderedKeys = [...allKeySet].sort(specSortCompare);
   const byKey = new Map<string, AclSpecVisual>();
   const legend: AclSpecVisual[] = [];
 
@@ -200,7 +215,9 @@ export function buildAclSpecVisuals(
     }
 
     byKey.set(key, visual);
-    legend.push(visual);
+    if (count > 0) {
+      legend.push(visual);
+    }
   }
 
   return { byKey, legend };

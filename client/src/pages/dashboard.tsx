@@ -24,6 +24,7 @@ import type { TailscaleConfigStatus } from "@/components/TailscaleSettingsDialog
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { useTheme } from "@/components/ThemeProvider";
 import { getTailnetDisplay, shortDeviceName, shortTagName } from "@/lib/networkUtils";
+import { aclSpecKey } from "@/lib/graphLayouts";
 import { formatDistanceToNow } from "date-fns";
 import {
   activityFromUpdate,
@@ -227,6 +228,19 @@ export default function Dashboard() {
     );
   }, [aclState, nodeFilters.hiddenTags]);
 
+  // Union of all ACL spec keys across device links and tag links so every
+  // protocol/port keeps identical colors between Network and Tag Topology.
+  const globalAclSpecKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const l of aclState?.links ?? []) {
+      keys.add(aclSpecKey(l.proto, l.ports));
+    }
+    for (const l of aclState?.tagLinks ?? []) {
+      keys.add(aclSpecKey(l.proto, l.ports));
+    }
+    return [...keys];
+  }, [aclState]);
+
   if (!topology) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
@@ -264,18 +278,18 @@ export default function Dashboard() {
           </div>
 
           {/* View tabs share the header row to leave more room for the chart */}
-          <TabsList className="grid flex-1 min-w-0 grid-cols-3 w-auto">
-            <TabsTrigger value="topology" className="flex items-center justify-center space-x-2 px-3 min-w-0">
+          <TabsList className="inline-flex shrink-0 items-center w-fit">
+            <TabsTrigger value="topology" className="flex items-center justify-center space-x-2 px-3 whitespace-nowrap">
               <Network className="h-4 w-4 shrink-0" />
-              <span className="truncate">Network Topology</span>
+              <span>Network Topology</span>
             </TabsTrigger>
-            <TabsTrigger value="tags" className="flex items-center justify-center space-x-2 px-3 min-w-0">
+            <TabsTrigger value="tags" className="flex items-center justify-center space-x-2 px-3 whitespace-nowrap">
               <Tags className="h-4 w-4 shrink-0" />
-              <span className="truncate">Tag Topology</span>
+              <span>Tag Topology</span>
             </TabsTrigger>
-            <TabsTrigger value="chart" className="flex items-center justify-center space-x-2 px-3 min-w-0">
+            <TabsTrigger value="chart" className="flex items-center justify-center space-x-2 px-3 whitespace-nowrap">
               <ChartColumn className="h-4 w-4 shrink-0" />
-              <span className="truncate">Device Chart</span>
+              <span>Device Chart</span>
             </TabsTrigger>
           </TabsList>
 
@@ -445,6 +459,7 @@ export default function Dashboard() {
                   aclLinks={aclState?.links ?? []}
                   aclWarnings={aclState?.warnings ?? []}
                   aclUpdatedAt={aclState?.updatedAt ?? null}
+                  globalSpecKeys={globalAclSpecKeys}
                   onDeviceClick={setSelectedDevice}
                 />
               </div>
@@ -460,6 +475,7 @@ export default function Dashboard() {
                   aclUpdatedAt={aclState?.updatedAt ?? null}
                   definedTags={visibleDefinedTags}
                   serverTagLinks={aclState?.tagLinks ?? null}
+                  globalSpecKeys={globalAclSpecKeys}
                   onDeviceClick={setSelectedDevice}
                 />
               </div>

@@ -22,6 +22,7 @@
  */
 
 import type {
+  EdgeLabelPlacement,
   LayoutResult,
   PlacedNode,
   Point2D,
@@ -31,6 +32,7 @@ import type {
   Side,
 } from "./types";
 import { segmentIntersection } from "./geometry";
+import { validateOrthogonalScene } from "./validator";
 
 const EPS = 0.25;
 
@@ -44,6 +46,45 @@ const MIN_STUB_SRC = NODE_CLEARANCE;
 const MIN_STUB_TGT = NODE_CLEARANCE;
 /** Minimum length for any interior segment after nudging. */
 const MIN_SEG_LEN = 8;
+/** Reference length scale for opposite-turn jitter decay (~1 port/stub pitch). */
+const OPPOSITE_TURN_REF_LEN = NODE_CLEARANCE;
+/** Distance at which an opposite-direction turn step smoothly tapers to zero penalty. */
+const OPPOSITE_TURN_TAPER_HORIZON = NODE_CLEARANCE * 6;
+/** Peak penalty as the intermediate run between two opposite-direction turns approaches 0px. */
+const OPPOSITE_TURN_MAX_PENALTY = 12_000;
+/** Smooth power-law decay exponent for opposite-turn jitter penalty. */
+const OPPOSITE_TURN_DECAY_EXP = 2.5;
+const OPPOSITE_TURN_HORIZON_RAW =
+  1 / Math.pow(1 + OPPOSITE_TURN_TAPER_HORIZON / OPPOSITE_TURN_REF_LEN, OPPOSITE_TURN_DECAY_EXP);
+
+/** Smoothstep easing from 0 at `edge0` to 1 at `edge1` (C¹ continuous, no cliff). */
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Continuous, monotonically decreasing penalty for a turn followed by an
+ * opposite-direction turn after `runLen` world units. Avoids any binary cliff:
+ *   0.5px -> ~10,980 | 5px -> ~5,540 | 13px -> ~2,240 | 14px -> ~2,045 |
+ *   15px -> ~1,865  | 20px -> ~1,225 | 28px -> ~680   | 42px -> ~285   | >=84px -> 0
+ */
+function oppositeTurnJitterCost(runLen: number): number {
+  if (runLen >= OPPOSITE_TURN_TAPER_HORIZON) return 0;
+  const t = Math.max(0, runLen) / OPPOSITE_TURN_REF_LEN;
+  const raw = 1 / Math.pow(1 + t, OPPOSITE_TURN_DECAY_EXP);
+  const norm = Math.max(0, (raw - OPPOSITE_TURN_HORIZON_RAW) / (1 - OPPOSITE_TURN_HORIZON_RAW));
+  return OPPOSITE_TURN_MAX_PENALTY * norm;
+}
+
+/** Smoothly tapered proximity cost for running parallel to a fixed wire at distance `d`. */
+function fixedWireProximityCost(d: number, peakPenalty: number): number {
+  const horizon = MAX_SPACIOUS_TRACK_GAP;
+  if (d >= horizon) return 0;
+  const u = 1 - Math.max(0, d) / horizon;
+  return peakPenalty * u * u;
+}
 
 /** Preferred center-to-center spacing between parallel tracks. */
 const PREFERRED_TRACK_GAP = 12;
@@ -225,6 +266,135 @@ function pathClearOfNodes(
   return true;
 }
 
+/**
+ * Hard invariant check: return true if an orthogonal polyline crosses, touches,
+ * overlaps, or folds back 180° onto itself. A line may NEVER cross itself.
+ */
+function pathHasSelfIntersection(path: AxisPath): boolean {
+  const m = path.length - 1;
+  if (m < 2) return false;
+  // Adjacent 180° hairpin fold-back check
+  for (let i = 0; i + 1 < m; i++) {
+    const dx1 = path[i + 1].x - path[i].x;
+    const dy1 = path[i + 1].y - path[i].y;
+    const dx2 = path[i + 2].x - path[i + 1].x;
+    const dy2 = path[i + 2].y - path[i + 1].y;
+    if (dx1 * dx2 + dy1 * dy2 < -EPS) return true;
+  }
+  if (m < 3) return false;
+  for (let i = 0; i < m; i++) {
+    const a1 = path[i];
+    const b1 = path[i + 1];
+    const h1 = Math.abs(a1.y - b1.y) <= Math.abs(a1.x - b1.x);
+    for (let j = i + 2; j < m; j++) {
+      const a2 = path[j];
+      const b2 = path[j + 1];
+      const h2 = Math.abs(a2.y - b2.y) <= Math.abs(a2.x - b2.x);
+      if (h1 !== h2) {
+        const hA = h1 ? a1 : a2;
+        const hB = h1 ? b1 : b2;
+        const vA = h1 ? a2 : a1;
+        const vB = h1 ? b2 : b1;
+        const vx = (vA.x + vB.x) * 0.5;
+        const hy = (hA.y + hB.y) * 0.5;
+        if (
+          vx >= Math.min(hA.x, hB.x) - EPS &&
+          vx <= Math.max(hA.x, hB.x) + EPS &&
+          hy >= Math.min(vA.y, vB.y) - EPS &&
+          hy <= Math.max(vA.y, vB.y) + EPS
+        ) {
+          return true;
+        }
+      } else if (h1) {
+        if (Math.abs((a1.y + b1.y) * 0.5 - (a2.y + b2.y) * 0.5) <= EPS) {
+          const lo1 = Math.min(a1.x, b1.x);
+          const hi1 = Math.max(a1.x, b1.x);
+          const lo2 = Math.min(a2.x, b2.x);
+          const hi2 = Math.max(a2.x, b2.x);
+          if (Math.min(hi1, hi2) >= Math.max(lo1, lo2) - EPS) return true;
+        }
+      } else {
+        if (Math.abs((a1.x + b1.x) * 0.5 - (a2.x + b2.x) * 0.5) <= EPS) {
+          const lo1 = Math.min(a1.y, b1.y);
+          const hi1 = Math.max(a1.y, b1.y);
+          const lo2 = Math.min(a2.y, b2.y);
+          const hi2 = Math.max(a2.y, b2.y);
+          if (Math.min(hi1, hi2) >= Math.max(lo1, lo2) - EPS) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Excise any closed self-intersecting loop from an orthogonal polyline by
+ * splicing directly across the intersection point (`seg i × seg j`).
+ */
+function removeSelfIntersections(path: AxisPath): AxisPath {
+  let cur = simplifyPath(path);
+  for (let guard = 0; guard < 16; guard++) {
+    const m = cur.length - 1;
+    let spliced = false;
+    for (let i = 0; i < m && !spliced; i++) {
+      const a1 = cur[i];
+      const b1 = cur[i + 1];
+      const h1 = Math.abs(a1.y - b1.y) <= Math.abs(a1.x - b1.x);
+      for (let j = m - 1; j >= i + 2; j--) {
+        const a2 = cur[j];
+        const b2 = cur[j + 1];
+        const h2 = Math.abs(a2.y - b2.y) <= Math.abs(a2.x - b2.x);
+        if (h1 !== h2) {
+          const hA = h1 ? a1 : a2;
+          const hB = h1 ? b1 : b2;
+          const vA = h1 ? a2 : a1;
+          const vB = h1 ? b2 : b1;
+          const vx = round((vA.x + vB.x) * 0.5);
+          const hy = round((hA.y + hB.y) * 0.5);
+          if (
+            vx >= Math.min(hA.x, hB.x) - EPS &&
+            vx <= Math.max(hA.x, hB.x) + EPS &&
+            hy >= Math.min(vA.y, vB.y) - EPS &&
+            hy <= Math.max(vA.y, vB.y) + EPS
+          ) {
+            cur = simplifyPath([...cur.slice(0, i + 1), { x: vx, y: hy }, ...cur.slice(j + 1)]);
+            spliced = true;
+            break;
+          }
+        } else if (h1) {
+          const y1 = (a1.y + b1.y) * 0.5;
+          const y2 = (a2.y + b2.y) * 0.5;
+          if (Math.abs(y1 - y2) <= EPS) {
+            const ovLo = Math.max(Math.min(a1.x, b1.x), Math.min(a2.x, b2.x));
+            const ovHi = Math.min(Math.max(a1.x, b1.x), Math.max(a2.x, b2.x));
+            if (ovHi >= ovLo - EPS) {
+              const mx = round((ovLo + ovHi) * 0.5);
+              cur = simplifyPath([...cur.slice(0, i + 1), { x: mx, y: round(y1) }, ...cur.slice(j + 1)]);
+              spliced = true;
+              break;
+            }
+          }
+        } else {
+          const x1 = (a1.x + b1.x) * 0.5;
+          const x2 = (a2.x + b2.x) * 0.5;
+          if (Math.abs(x1 - x2) <= EPS) {
+            const ovLo = Math.max(Math.min(a1.y, b1.y), Math.min(a2.y, b2.y));
+            const ovHi = Math.min(Math.max(a1.y, b1.y), Math.max(a2.y, b2.y));
+            if (ovHi >= ovLo - EPS) {
+              const my = round((ovLo + ovHi) * 0.5);
+              cur = simplifyPath([...cur.slice(0, i + 1), { x: round(x1), y: my }, ...cur.slice(j + 1)]);
+              spliced = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!spliced) break;
+  }
+  return cur;
+}
+
 function dedupSorted(values: number[], tol = 2.0): number[] {
   const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
   const out: number[] = [];
@@ -331,79 +501,108 @@ function stepInteractionPenalty(
   b: Point2D,
   state: Stage1State,
   rects: Rect[],
+  crossingPenalty = CROSSING_PENALTY,
 ): number {
   let penalty = 0;
+  const proxHorizon = PREFERRED_TRACK_GAP * 2;
   if (Math.abs(a.y - b.y) <= EPS) {
     const y = (a.y + b.y) * 0.5;
     const lo = Math.min(a.x, b.x);
     const hi = Math.max(a.x, b.x);
-    let parallelCount = 0;
+    const segLen = hi - lo;
+    let parallelWeight = 0;
     for (const hs of state.hSegs) {
       if (Math.min(hs.hi, hi) + ENDPOINT_PAD <= Math.max(hs.lo, lo) - ENDPOINT_PAD) continue;
       const d = Math.abs(hs.y - y);
-      if (hs.fixed && d < MIN_TRACK_GAP) {
-        penalty += FIXED_OVERLAP_PENALTY;
-      } else if (d < PREFERRED_TRACK_GAP) {
-        parallelCount++;
+      if (hs.fixed) {
+        penalty += fixedWireProximityCost(d, FIXED_OVERLAP_PENALTY);
+      }
+      if (d < proxHorizon) {
+        parallelWeight += 1 - d / proxHorizon;
       }
     }
-    if (parallelCount > 0) {
-      // Estimate available vertical height of this corridor to detect tight cracks
-      let topBound = -Infinity;
-      let botBound = Infinity;
-      for (const r of rects) {
-        if (r.right + MIN_NODE_CLEARANCE > lo && r.left - MIN_NODE_CLEARANCE < hi) {
-          if (r.bottom <= y + EPS && r.bottom > topBound) topBound = r.bottom;
-          if (r.top >= y - EPS && r.top < botBound) botBound = r.top;
+    let topBound = -Infinity;
+    let botBound = Infinity;
+    for (const r of rects) {
+      if (r.right + MIN_NODE_CLEARANCE > lo && r.left - MIN_NODE_CLEARANCE < hi) {
+        if (r.bottom <= y + EPS && r.bottom > topBound) topBound = r.bottom;
+        if (r.top >= y - EPS && r.top < botBound) botBound = r.top;
+      }
+    }
+    const isOuter = !Number.isFinite(topBound) || !Number.isFinite(botBound);
+    if (isOuter && segLen > EPS) {
+      penalty += smoothstep(0, 80, segLen) * (segLen * 0.55 + 140);
+    }
+    if (parallelWeight > 0) {
+      const avail = isOuter ? 260 : Math.max(0, botBound - topBound - 2 * MIN_NODE_CLEARANCE);
+      const needed = (parallelWeight + 1) * MIN_TRACK_GAP;
+      penalty += parallelWeight * segLen * CONGESTION_DENSITY;
+      const util = avail > 1 ? needed / avail : needed > 0 ? 2 : 0;
+      if (util > 0.65) {
+        const excess = (util - 0.65) / 0.5;
+        penalty += OVERFLOW_PENALTY * excess * excess;
+        if (util > 1.0) {
+          const over = util - 1.0;
+          penalty += BEND_PENALTY * 5 * (1 + over * 3);
         }
       }
-      const avail =
-        Number.isFinite(topBound) && Number.isFinite(botBound)
-          ? Math.max(0, botBound - topBound - 2 * MIN_NODE_CLEARANCE)
-          : 500;
-      const needed = (parallelCount + 1) * MIN_TRACK_GAP;
-      penalty += parallelCount * (hi - lo) * CONGESTION_DENSITY;
-      if (needed > avail) penalty += OVERFLOW_PENALTY;
     }
     for (const vs of state.vSegs) {
       if (vs.x > lo + EPS && vs.x < hi - EPS && y > vs.lo + EPS && y < vs.hi - EPS) {
-        penalty += CROSSING_PENALTY;
+        penalty += crossingPenalty;
+        if (vs.fixed && Math.min(y - vs.lo, vs.hi - y) < 14) {
+          penalty += crossingPenalty * 1.5;
+        }
       }
     }
   } else {
     const x = (a.x + b.x) * 0.5;
     const lo = Math.min(a.y, b.y);
     const hi = Math.max(a.y, b.y);
-    let parallelCount = 0;
+    const segLen = hi - lo;
+    let parallelWeight = 0;
     for (const vs of state.vSegs) {
       if (Math.min(vs.hi, hi) + ENDPOINT_PAD <= Math.max(vs.lo, lo) - ENDPOINT_PAD) continue;
       const d = Math.abs(vs.x - x);
-      if (vs.fixed && d < MIN_TRACK_GAP) {
-        penalty += FIXED_OVERLAP_PENALTY;
-      } else if (d < PREFERRED_TRACK_GAP) {
-        parallelCount++;
+      if (vs.fixed) {
+        penalty += fixedWireProximityCost(d, FIXED_OVERLAP_PENALTY);
+      }
+      if (d < proxHorizon) {
+        parallelWeight += 1 - d / proxHorizon;
       }
     }
-    if (parallelCount > 0) {
-      let leftBound = -Infinity;
-      let rightBound = Infinity;
-      for (const r of rects) {
-        if (r.bottom + MIN_NODE_CLEARANCE > lo && r.top - MIN_NODE_CLEARANCE < hi) {
-          if (r.right <= x + EPS && r.right > leftBound) leftBound = r.right;
-          if (r.left >= x - EPS && r.left < rightBound) rightBound = r.left;
+    let leftBound = -Infinity;
+    let rightBound = Infinity;
+    for (const r of rects) {
+      if (r.bottom + MIN_NODE_CLEARANCE > lo && r.top - MIN_NODE_CLEARANCE < hi) {
+        if (r.right <= x + EPS && r.right > leftBound) leftBound = r.right;
+        if (r.left >= x - EPS && r.left < rightBound) rightBound = r.left;
+      }
+    }
+    const isOuter = !Number.isFinite(leftBound) || !Number.isFinite(rightBound);
+    if (isOuter && segLen > EPS) {
+      penalty += smoothstep(0, 80, segLen) * (segLen * 0.55 + 140);
+    }
+    if (parallelWeight > 0) {
+      const avail = isOuter ? 260 : Math.max(0, rightBound - leftBound - 2 * MIN_NODE_CLEARANCE);
+      const needed = (parallelWeight + 1) * MIN_TRACK_GAP;
+      penalty += parallelWeight * segLen * CONGESTION_DENSITY;
+      const util = avail > 1 ? needed / avail : needed > 0 ? 2 : 0;
+      if (util > 0.65) {
+        const excess = (util - 0.65) / 0.5;
+        penalty += OVERFLOW_PENALTY * excess * excess;
+        if (util > 1.0) {
+          const over = util - 1.0;
+          penalty += BEND_PENALTY * 5 * (1 + over * 3);
         }
       }
-      const avail =
-        Number.isFinite(leftBound) && Number.isFinite(rightBound)
-          ? Math.max(0, rightBound - leftBound - 2 * MIN_NODE_CLEARANCE)
-          : 500;
-      const needed = (parallelCount + 1) * MIN_TRACK_GAP;
-      penalty += parallelCount * (hi - lo) * CONGESTION_DENSITY;
-      if (needed > avail) penalty += OVERFLOW_PENALTY;
     }
     for (const hs of state.hSegs) {
       if (hs.y > lo + EPS && hs.y < hi - EPS && x > hs.lo + EPS && x < hs.hi - EPS) {
-        penalty += CROSSING_PENALTY;
+        penalty += crossingPenalty;
+        if (hs.fixed && Math.min(x - hs.lo, hs.hi - x) < 14) {
+          penalty += crossingPenalty * 1.5;
+        }
       }
     }
   }
@@ -484,20 +683,26 @@ function safeStubLength(
     if (dx !== 0) {
       if (port.y > r.top - MIN_NODE_CLEARANCE && port.y < r.bottom + MIN_NODE_CLEARANCE) {
         const distToFace = dx > 0 ? r.left - port.x : port.x - r.right;
-        if (distToFace > 0 && distToFace < limit * 2 + 10) {
-          limit = Math.min(limit, Math.max(3, (distToFace - 10) * 0.45));
+        if (distToFace > 0 && distToFace < limit + MIN_NODE_CLEARANCE + 2) {
+          limit = Math.min(limit, Math.max(4, distToFace - MIN_NODE_CLEARANCE));
         }
       }
     } else {
       if (port.x > r.left - MIN_NODE_CLEARANCE && port.x < r.right + MIN_NODE_CLEARANCE) {
         const distToFace = dy > 0 ? r.top - port.y : port.y - r.bottom;
-        if (distToFace > 0 && distToFace < limit * 2 + 10) {
-          limit = Math.min(limit, Math.max(3, (distToFace - 10) * 0.45));
+        if (distToFace > 0 && distToFace < limit + MIN_NODE_CLEARANCE + 2) {
+          limit = Math.min(limit, Math.max(4, distToFace - MIN_NODE_CLEARANCE));
         }
       }
     }
   }
   return round(limit);
+}
+
+interface BlockedWires {
+  hSegs: Array<{ y: number; lo: number; hi: number }>;
+  vSegs: Array<{ x: number; lo: number; hi: number }>;
+  pad: number;
 }
 
 /** Directional A* on the augmented structural corridor grid for one edge. */
@@ -508,6 +713,8 @@ function routeWithAStar(
   baseYs: number[],
   stage1State: Stage1State,
   margin: number,
+  crossingPenalty = CROSSING_PENALTY,
+  blockedWires?: BlockedWires,
 ): AxisPath | null {
   const start = edge.sourcePort.point;
   const end = edge.targetPort.point;
@@ -546,11 +753,12 @@ function routeWithAStar(
   const eIx = findClosestIndex(xs, stubEnd.x);
   const eIy = findClosestIndex(ys, stubEnd.y);
 
-  // Precompute blocked grid edges for horizontal (ix -> ix+1 at iy) and vertical (iy -> iy+1 at ix)
+  // Precompute blocked grid edges for horizontal (ix -> ix+1 at iy) and vertical (iy -> iy+1 at ix).
+  // Bit 1 = blocked by node obstacle; Bit 2 = blocked by collinear existing wire (never unblocked at stubs).
   const hBlocked = new Uint8Array(H * Math.max(1, W - 1));
   const vBlocked = new Uint8Array(Math.max(1, H - 1) * W);
 
-  // For each rect, mark all intersecting grid segments blocked
+  // For each rect, mark all intersecting grid segments blocked (bit 1)
   for (const r of rects) {
     const l = r.left - margin;
     const ri = r.right + margin;
@@ -564,7 +772,7 @@ function routeWithAStar(
       const rowOff = iy * (W - 1);
       for (let ix = 0; ix < W - 1; ix++) {
         if (xs[ix + 1] > l + EPS && xs[ix] < ri - EPS) {
-          hBlocked[rowOff + ix] = 1;
+          hBlocked[rowOff + ix] |= 1;
         }
       }
     }
@@ -574,7 +782,33 @@ function routeWithAStar(
       if (x <= l + EPS || x >= ri - EPS) continue;
       for (let iy = 0; iy < H - 1; iy++) {
         if (ys[iy + 1] > t + EPS && ys[iy] < b - EPS) {
-          vBlocked[iy * W + ix] = 1;
+          vBlocked[iy * W + ix] |= 1;
+        }
+      }
+    }
+  }
+
+  // Optionally mark grid edges that run collinearly within `blockedWires.pad` of existing wires (bit 2)
+  if (blockedWires && blockedWires.pad > 0) {
+    const pad = blockedWires.pad;
+    for (const hs of blockedWires.hSegs) {
+      for (let iy = 0; iy < H; iy++) {
+        if (Math.abs(ys[iy] - hs.y) >= pad) continue;
+        const rowOff = iy * (W - 1);
+        for (let ix = 0; ix < W - 1; ix++) {
+          if (xs[ix + 1] > hs.lo + 0.5 && xs[ix] < hs.hi - 0.5) {
+            hBlocked[rowOff + ix] |= 2;
+          }
+        }
+      }
+    }
+    for (const vs of blockedWires.vSegs) {
+      for (let ix = 0; ix < W; ix++) {
+        if (Math.abs(xs[ix] - vs.x) >= pad) continue;
+        for (let iy = 0; iy < H - 1; iy++) {
+          if (ys[iy + 1] > vs.lo + 0.5 && ys[iy] < vs.hi - 0.5) {
+            vBlocked[iy * W + ix] |= 2;
+          }
         }
       }
     }
@@ -619,6 +853,31 @@ function routeWithAStar(
   gScore[startState] = 0;
   heap.push(heuristic(sIx, sIy, srcDir), startState);
 
+  // Rule: a turn followed by a turn of the opposite direction (e.g. Right -> Up -> Right)
+  // incurs a smoothly tapered penalty that peaks for tiny jitters and decays gradually to 0.
+  const oppositeTurnJitterPenalty = (curState: number, curDir: Dir, nextDir: Dir): number => {
+    if (nextDir === curDir) return 0;
+    let runLen = 0;
+    let s = curState;
+    let prevDir: Dir = curDir;
+    while (true) {
+      const ps = parentState[s];
+      if (ps < 0) {
+        return 0;
+      }
+      const cCell = s >> 2;
+      const pCell = ps >> 2;
+      runLen +=
+        Math.abs(xs[cCell % W] - xs[pCell % W]) +
+        Math.abs(ys[(cCell / W) | 0] - ys[(pCell / W) | 0]);
+      prevDir = (ps & 3) as Dir;
+      if (prevDir !== curDir) break;
+      if (runLen >= OPPOSITE_TURN_TAPER_HORIZON) return 0;
+      s = ps;
+    }
+    return prevDir === nextDir ? oppositeTurnJitterCost(runLen) : 0;
+  };
+
   let bestGoalState = -1;
   let bestGoalCost = Infinity;
 
@@ -638,7 +897,8 @@ function routeWithAStar(
     if (ix === eIx && iy === eIy) {
       // Pay final turn penalty if not already aligned with goalInDir (and forbid 180° reversal into target)
       if (d !== tgtOutDir) {
-        const finishCost = g + (d === goalInDir ? 0 : BEND_PENALTY);
+        const finishJitter = oppositeTurnJitterPenalty(state, d, goalInDir);
+        const finishCost = g + (d === goalInDir ? 0 : BEND_PENALTY) + finishJitter;
         if (finishCost < bestGoalCost) {
           bestGoalCost = finishCost;
           bestGoalState = state;
@@ -654,13 +914,25 @@ function routeWithAStar(
       const niy = iy + DIR_DY[nd];
       if (nix < 0 || nix >= W || niy < 0 || niy >= H) continue;
 
-      let blocked = false;
-      if (nd === 0) blocked = hBlocked[iy * (W - 1) + ix] === 1;
-      else if (nd === 1) blocked = hBlocked[iy * (W - 1) + nix] === 1;
-      else if (nd === 2) blocked = vBlocked[iy * W + ix] === 1;
-      else blocked = vBlocked[niy * W + ix] === 1;
+      // Hard invariant: a line may NEVER cross or revisit itself!
+      const targetCell = niy * W + nix;
+      let revisitsSelf = false;
+      for (let anc = state; anc >= 0; anc = parentState[anc]) {
+        if ((anc >> 2) === targetCell) {
+          revisitsSelf = true;
+          break;
+        }
+      }
+      if (revisitsSelf) continue;
 
-      if (blocked) {
+      let blockMask = 0;
+      if (nd === 0) blockMask = hBlocked[iy * (W - 1) + ix];
+      else if (nd === 1) blockMask = hBlocked[iy * (W - 1) + nix];
+      else if (nd === 2) blockMask = vBlocked[iy * W + ix];
+      else blockMask = vBlocked[niy * W + ix];
+
+      let blocked = blockMask !== 0;
+      if (blocked && (blockMask & 2) === 0) {
         // Allow stepping away from stubStart (or into stubEnd) if the only blocker was
         // the edge's own source/target node inflated beyond stubLen
         const touchingStart = ix === sIx && iy === sIy;
@@ -682,12 +954,13 @@ function routeWithAStar(
       if (blocked) continue;
 
       const stepDist = Math.abs(xs[nix] - xs[ix]) + Math.abs(ys[niy] - ys[iy]);
-      const turnCost = nd === d ? 0 : BEND_PENALTY;
+      const turnCost = nd === d ? 0 : BEND_PENALTY + oppositeTurnJitterPenalty(state, d, nd as Dir);
       const interCost = stepInteractionPenalty(
         { x: xs[ix], y: ys[iy] },
         { x: xs[nix], y: ys[niy] },
         stage1State,
         rects,
+        crossingPenalty,
       );
       const ng = g + stepDist + turnCost + interCost;
       const nState = encode(nix, niy, nd as Dir);
@@ -713,9 +986,10 @@ function routeWithAStar(
   }
   rev.reverse();
 
-  // Stitch exact port endpoints onto the stub endpoints
+  // Stitch exact port endpoints onto the stub endpoints and guarantee zero self-intersections
   const full: Point2D[] = [start, stubStart, ...rev, stubEnd, end];
-  return simplifyPath(full);
+  const simp = simplifyPath(full);
+  return pathHasSelfIntersection(simp) ? removeSelfIntersections(simp) : simp;
 }
 
 /** Try fast, ultra-clean 0-bend straight or 1-bend L-shape route. */
@@ -858,6 +1132,9 @@ interface PolySeg {
   dirLo: -1 | 1;
   /** Direction (-1 or +1) of attached perpendicular segment at `hi` end (movable only). */
   dirHi: -1 | 1;
+  /** Whether the attached perpendicular segment at `lo` / `hi` is a fixed port-attached segment. */
+  fixedLo: boolean;
+  fixedHi: boolean;
   minCoord: number;
   maxCoord: number;
   strokeWidth: number;
@@ -1015,6 +1292,7 @@ function alignOrthogonalPorts(
   nodes: PlacedNode[],
   edges: RoutedEdge[],
   rects: Rect[],
+  options: { preserveBundleOrder?: boolean } = {},
 ): { nodes: PlacedNode[]; edges: RoutedEdge[] } {
   // Deep-clone only port objects so the smooth LayoutResult is never mutated
   const clonedNodes: PlacedNode[] = nodes.map((n) => ({
@@ -1040,6 +1318,147 @@ function alignOrthogonalPorts(
 
   const edgeById = new Map<string, RoutedEdge>();
   for (const e of clonedEdges) edgeById.set(e.id, e);
+
+  // Stage -1: Rescue misplaced multi-edge (or backwards) bundles whose ports sit on
+  // non-facing or backwards sides (e.g. inherited from a diagonal RAC staircase or
+  // smooth crossing dummies after nodes are moved) so directly facing boxes connect
+  // straight across their shared gap instead of looping around the outer perimeter.
+  const skipSideReassign = Boolean(options.preserveBundleOrder);
+  const pairEdgesMap = new Map<string, RoutedEdge[]>();
+  for (const e of clonedEdges) {
+    if (skipSideReassign) break;
+    if (e.sourceId === e.targetId) continue;
+    const pk = e.sourceId < e.targetId ? `${e.sourceId}\0${e.targetId}` : `${e.targetId}\0${e.sourceId}`;
+    let arr = pairEdgesMap.get(pk);
+    if (!arr) {
+      arr = [];
+      pairEdgesMap.set(pk, arr);
+    }
+    arr.push(e);
+  }
+  const sideNormalsInit: Record<Side, Point2D> = {
+    N: { x: 0, y: -1 },
+    S: { x: 0, y: 1 },
+    E: { x: 1, y: 0 },
+    W: { x: -1, y: 0 },
+  };
+  const modifiedNodeSides = new Set<string>();
+  for (const [, bundle] of pairEdgesMap) {
+    if (bundle.length < 2) continue;
+    const rep = bundle[0];
+    const srcNode = nodeById.get(rep.sourceId);
+    const tgtNode = nodeById.get(rep.targetId);
+    if (!srcNode || !tgtNode) continue;
+
+    const dS = normalToDir(rep.sourcePort.outwardNormal);
+    const dT = normalToDir(rep.targetPort.outwardNormal);
+    const isOpp = dS === oppositeDir(dT);
+    const fDist =
+      (rep.targetPort.point.x - rep.sourcePort.point.x) * DIR_DX[dS] +
+      (rep.targetPort.point.y - rep.sourcePort.point.y) * DIR_DY[dS];
+
+    const gapX = Math.max(srcNode.x - (tgtNode.x + tgtNode.width), tgtNode.x - (srcNode.x + srcNode.width));
+    const gapY = Math.max(srcNode.y - (tgtNode.y + tgtNode.height), tgtNode.y - (srcNode.y + srcNode.height));
+    const ovX = Math.min(srcNode.x + srcNode.width, tgtNode.x + tgtNode.width) - Math.max(srcNode.x, tgtNode.x);
+    const ovY = Math.min(srcNode.y + srcNode.height, tgtNode.y + tgtNode.height) - Math.max(srcNode.y, tgtNode.y);
+
+    const directHoriz = gapX > 4 && ovY >= 16;
+    const directVert = gapY > 4 && ovX >= 16;
+    const isBackwards = isOpp && fDist <= 0;
+    const isWrongNonOpp = !isOpp && (directHoriz || directVert);
+    if (!isBackwards && !isWrongNonOpp) continue;
+
+    let newSrcSide: Side;
+    let newTgtSide: Side;
+    if (directHoriz && (!directVert || gapX <= gapY)) {
+      newSrcSide = tgtNode.cx >= srcNode.cx ? "E" : "W";
+      newTgtSide = tgtNode.cx >= srcNode.cx ? "W" : "E";
+    } else if (directVert) {
+      newSrcSide = tgtNode.cy >= srcNode.cy ? "S" : "N";
+      newTgtSide = tgtNode.cy >= srcNode.cy ? "N" : "S";
+    } else if (Math.abs(tgtNode.cx - srcNode.cx) >= Math.abs(tgtNode.cy - srcNode.cy)) {
+      newSrcSide = tgtNode.cx >= srcNode.cx ? "E" : "W";
+      newTgtSide = tgtNode.cx >= srcNode.cx ? "W" : "E";
+    } else {
+      newSrcSide = tgtNode.cy >= srcNode.cy ? "S" : "N";
+      newTgtSide = tgtNode.cy >= srcNode.cy ? "N" : "S";
+    }
+
+    for (const e of bundle) {
+      const sameDir = e.sourceId === rep.sourceId;
+      const sSide = sameDir ? newSrcSide : newTgtSide;
+      const tSide = sameDir ? newTgtSide : newSrcSide;
+      const eSrcNode = nodeById.get(e.sourceId)!;
+      const eTgtNode = nodeById.get(e.targetId)!;
+      if (e.sourcePort.side !== sSide) {
+        modifiedNodeSides.add(`${e.sourceId}\0${e.sourcePort.side}`);
+        modifiedNodeSides.add(`${e.sourceId}\0${sSide}`);
+        e.sourcePort.side = sSide;
+        e.sourcePort.outwardNormal = { ...sideNormalsInit[sSide] };
+        e.sourcePort.point =
+          sSide === "N"
+            ? { x: eSrcNode.cx, y: eSrcNode.y }
+            : sSide === "S"
+              ? { x: eSrcNode.cx, y: eSrcNode.y + eSrcNode.height }
+              : sSide === "W"
+                ? { x: eSrcNode.x, y: eSrcNode.cy }
+                : { x: eSrcNode.x + eSrcNode.width, y: eSrcNode.cy };
+      }
+      if (e.targetPort.side !== tSide) {
+        modifiedNodeSides.add(`${e.targetId}\0${e.targetPort.side}`);
+        modifiedNodeSides.add(`${e.targetId}\0${tSide}`);
+        e.targetPort.side = tSide;
+        e.targetPort.outwardNormal = { ...sideNormalsInit[tSide] };
+        e.targetPort.point =
+          tSide === "N"
+            ? { x: eTgtNode.cx, y: eTgtNode.y }
+            : tSide === "S"
+              ? { x: eTgtNode.cx, y: eTgtNode.y + eTgtNode.height }
+              : tSide === "W"
+                ? { x: eTgtNode.x, y: eTgtNode.cy }
+                : { x: eTgtNode.x + eTgtNode.width, y: eTgtNode.cy };
+      }
+    }
+  }
+
+  // Re-spread ports cleanly along any side whose port membership changed in Stage -1
+  for (const key of modifiedNodeSides) {
+    const [nodeId, sideStr] = key.split("\0");
+    const side = sideStr as Side;
+    const node = nodeById.get(nodeId);
+    if (!node) continue;
+    const isNS = side === "N" || side === "S";
+    const sidePorts = node.ports.filter((p) => p.side === side);
+    if (sidePorts.length === 0) continue;
+    sidePorts.sort((a, b) => {
+      const eA = edgeById.get(a.edgeId);
+      const eB = edgeById.get(b.edgeId);
+      const oppA = eA ? nodeById.get(a.end === "source" ? eA.targetId : eA.sourceId) : undefined;
+      const oppB = eB ? nodeById.get(b.end === "source" ? eB.targetId : eB.sourceId) : undefined;
+      const cA = oppA ? (isNS ? oppA.cx : oppA.cy) : 0;
+      const cB = oppB ? (isNS ? oppB.cx : oppB.cy) : 0;
+      return cA - cB || a.edgeId.localeCompare(b.edgeId);
+    });
+    const sideStart = isNS ? node.x : node.y;
+    const sideLen = isNS ? node.width : node.height;
+    const pad = Math.min(8, sideLen * 0.2);
+    const usable = Math.max(1, sideLen - pad * 2);
+    for (let i = 0; i < sidePorts.length; i++) {
+      const coord =
+        sidePorts.length === 1
+          ? sideStart + sideLen * 0.5
+          : sideStart + pad + (usable * i) / (sidePorts.length - 1);
+      if (isNS) {
+        sidePorts[i].point = { x: round(coord), y: side === "N" ? node.y : node.y + node.height };
+        sidePorts[i].normX = Math.max(0.005, Math.min(0.995, (coord - node.x) / Math.max(1, node.width)));
+        sidePorts[i].normY = side === "N" ? 0 : 1;
+      } else {
+        sidePorts[i].point = { x: side === "W" ? node.x : node.x + node.width, y: round(coord) };
+        sidePorts[i].normX = side === "W" ? 0 : 1;
+        sidePorts[i].normY = Math.max(0.005, Math.min(0.995, (coord - node.y) / Math.max(1, node.height)));
+      }
+    }
+  }
 
   // Stage 0.0: Optimize single-edge orthogonal port sides so pinched, backwards
   // (facingDist <= 0), broken-perpendicular, or clean-diagonal pairs attach onto
@@ -1106,6 +1525,7 @@ function alignOrthogonalPorts(
   };
 
   for (const e of clonedEdges) {
+    if (skipSideReassign) break;
     if (e.sourceId === e.targetId) continue;
     const pk = e.sourceId < e.targetId ? `${e.sourceId}\0${e.targetId}` : `${e.targetId}\0${e.sourceId}`;
     if ((pairCounts.get(pk) ?? 0) !== 1) continue;
@@ -1335,9 +1755,11 @@ function alignOrthogonalPorts(
     ports: PortAssignment[];
     origPos: number[];
     seps: number[];
+    hardSeps: number[];
     off: Float64Array;
     totalOff: number;
     slack: number;
+    hardSlack: number;
   }
 
   // First pass: Stage 0A bundle de-interleaving & crossing-free facing order per side
@@ -1356,7 +1778,12 @@ function alignOrthogonalPorts(
 
       const origSlots = sortedList.map((p) => (isNS ? p.point.x : p.point.y));
 
-      // Stage 0A: Contiguous bundle de-interleaving & crossing-free facing bundle order
+      if (skipSideReassign) {
+        rec[side] = sortedList;
+        continue;
+      }
+
+      // Stage 0A: Contiguous bundle de-interleaving & facing bundle order
       interface SideBundle {
         key: string;
         ports: PortAssignment[];
@@ -1426,6 +1853,100 @@ function alignOrthogonalPorts(
     orderedSidesByNode.set(node.id, rec);
   }
 
+  // Stage 0.1b: Concentric multi-edge bundle chirality alignment.
+  // For every multi-edge bundle (k >= 2 edges sharing the exact same node-face pair),
+  // align port order on the second face to match the first face's order (or its
+  // reverse) according to orthogonal turn chirality so sibling ribbons nest
+  // concentrically with 0 same-pair crossings instead of braiding in an X.
+  {
+    const pairFaceGroups = new Map<string, RoutedEdge[]>();
+    for (const e of clonedEdges) {
+      if (e.sourceId === e.targetId) continue;
+      const aFirst = e.sourceId < e.targetId;
+      const nA = aFirst ? e.sourceId : e.targetId;
+      const nB = aFirst ? e.targetId : e.sourceId;
+      const sA = aFirst ? e.sourcePort.side : e.targetPort.side;
+      const sB = aFirst ? e.targetPort.side : e.sourcePort.side;
+      const key = `${nA}\0${sA}\0${nB}\0${sB}`;
+      let arr = pairFaceGroups.get(key);
+      if (!arr) {
+        arr = [];
+        pairFaceGroups.set(key, arr);
+      }
+      arr.push(e);
+    }
+
+    for (const [key, bundle] of pairFaceGroups) {
+      if (bundle.length < 2) continue;
+      const [nA, sAStr, nB, sBStr] = key.split("\0");
+      const sA = sAStr as Side;
+      const sB = sBStr as Side;
+      const listA = orderedSidesByNode.get(nA)?.[sA];
+      const listB = orderedSidesByNode.get(nB)?.[sB];
+      const nodeB = nodeById.get(nB);
+      if (!listA || !listB || !nodeB) continue;
+
+      const bundleEdgeIds = new Set(bundle.map((e) => e.id));
+      // Order of bundle edgeIds along face A (increasing coord)
+      const orderOnA: string[] = [];
+      for (const p of listA) {
+        if (bundleEdgeIds.has(p.edgeId)) orderOnA.push(p.edgeId);
+      }
+      if (orderOnA.length < 2) continue;
+
+      // Determine whether concentric nesting requires SAME or REVERSED order on face B:
+      //  - Opposite sides (E<->W, N<->S): SAME order (parallel tracks)
+      //  - Same side (N<->N, S<->S, E<->E, W<->W): REVERSED order (nested rainbow)
+      //  - Perpendicular sides: REVERSED iff nX * nY < 0 (E<->N, W<->S, S<->W, N<->E)
+      const isOpp =
+        (sA === "E" && sB === "W") ||
+        (sA === "W" && sB === "E") ||
+        (sA === "N" && sB === "S") ||
+        (sA === "S" && sB === "N");
+      let reverseNeeded: boolean;
+      if (isOpp) {
+        reverseNeeded = false;
+      } else if (sA === sB) {
+        reverseNeeded = true;
+      } else {
+        const horizSide = sA === "E" || sA === "W" ? sA : sB;
+        const vertSide = sA === "N" || sA === "S" ? sA : sB;
+        const nX = horizSide === "E" ? 1 : -1;
+        const nY = vertSide === "N" ? -1 : 1;
+        reverseNeeded = nX * nY < 0;
+      }
+
+      const desiredOrderOnB = reverseNeeded ? [...orderOnA].reverse() : orderOnA;
+      // Locate the slots occupied by this bundle inside listB
+      const bSlotIndices: number[] = [];
+      const portByEdgeOnB = new Map<string, PortAssignment>();
+      for (let i = 0; i < listB.length; i++) {
+        if (bundleEdgeIds.has(listB[i].edgeId)) {
+          bSlotIndices.push(i);
+          portByEdgeOnB.set(listB[i].edgeId, listB[i]);
+        }
+      }
+      if (bSlotIndices.length !== desiredOrderOnB.length) continue;
+
+      const isNSB = sB === "N" || sB === "S";
+      const origSlotCoordsB = bSlotIndices.map((idx) =>
+        isNSB ? listB[idx].point.x : listB[idx].point.y,
+      );
+      let changed = false;
+      for (let k = 0; k < bSlotIndices.length; k++) {
+        const targetPort = portByEdgeOnB.get(desiredOrderOnB[k]);
+        if (!targetPort) continue;
+        if (listB[bSlotIndices[k]] !== targetPort) changed = true;
+        listB[bSlotIndices[k]] = targetPort;
+      }
+      if (changed) {
+        for (let k = 0; k < bSlotIndices.length; k++) {
+          updatePortCoord(nodeB, listB[bSlotIndices[k]], isNSB, origSlotCoordsB[k]);
+        }
+      }
+    }
+  }
+
   // Second pass: build SideGroups with sharp-corner bounds and cumulative offsets
   const groups: SideGroup[] = [];
   const groupByKey = new Map<string, SideGroup>();
@@ -1474,9 +1995,10 @@ function alignOrthogonalPorts(
       const hiBound = Math.max(sideStart + sideLen - padHi, origPos[origPos.length - 1]);
 
       const seps = new Array<number>(list.length).fill(0);
+      const hardSeps = new Array<number>(list.length).fill(0);
       const off = new Float64Array(list.length);
       let sumSeps = 0;
-      const minComfortSep = list.length >= 6 ? 13.0 : 12.0;
+      let sumHardSeps = 0;
       for (let i = 1; i < list.length; i++) {
         const pA = list[i - 1];
         const pB = list[i];
@@ -1484,17 +2006,23 @@ function alignOrthogonalPorts(
         const eB = edgeById.get(pB.edgeId);
         const wA = eA?.strokeWidth ?? 1.75;
         const wB = eB?.strokeWidth ?? 1.75;
-        const h2Min = Math.max(
-          minComfortSep,
-          3 * Math.max(wA, wB) + pA.paintedHalfWidth + pB.paintedHalfWidth + 0.6,
-        );
+        // Source-only pairs carry stroke width (no 8px arrowhead), so allowing 10.5px
+        // flex (still well above ~7.6px H2) lets facing multi-edge bundles snap to
+        // exact 0-bend straight lines instead of stopping 0.6-5px short with a micro-jog!
+        const isSourceOnlyPair = pA.end === "source" && pB.end === "source";
+        const minComfortSep = isSourceOnlyPair ? 10.5 : 12.0 + smoothstep(3, 8, list.length);
+        const exactH2 = 3 * Math.max(wA, wB) + pA.paintedHalfWidth + pB.paintedHalfWidth + 0.6;
+        const h2Min = Math.max(minComfortSep, exactH2);
         const existingGap = origPos[i] - origPos[i - 1];
         seps[i] = Math.min(existingGap, h2Min);
+        hardSeps[i] = Math.min(existingGap, exactH2);
         sumSeps += seps[i];
+        sumHardSeps += hardSeps[i];
         off[i] = sumSeps;
       }
 
       const slack = Math.max(0, hiBound - loBound - sumSeps);
+      const hardSlack = Math.max(0, hiBound - loBound - sumHardSeps);
       const grp: SideGroup = {
         node,
         side,
@@ -1504,9 +2032,11 @@ function alignOrthogonalPorts(
         ports: list,
         origPos,
         seps,
+        hardSeps,
         off,
         totalOff: sumSeps,
         slack,
+        hardSlack,
       };
       groups.push(grp);
       groupByKey.set(`${node.id}\0${side}`, grp);
@@ -1516,11 +2046,12 @@ function alignOrthogonalPorts(
     }
   }
 
-  // Process freer sides after tighter sides, over 6 sweeps so coupled chains
+  // Process freer sides after tighter sides, over 8 sweeps so coupled chains
   // converge onto exact 0-bend straight-line alignments without micro-jogs.
   groups.sort((a, b) => a.slack - b.slack || a.node.id.localeCompare(b.node.id));
 
-  for (let sweep = 0; sweep < 6; sweep++) {
+  for (let sweep = 0; sweep < 8; sweep++) {
+    const alignWeight = 80 + 360 * smoothstep(0, 7, sweep);
     for (const grp of groups) {
       if (grp.slack < 0.5) continue;
       const k = grp.ports.length;
@@ -1533,7 +2064,28 @@ function alignOrthogonalPorts(
       let anyAdjustment = false;
 
       const { off, totalOff } = grp;
-      const anchorWeight = grp.slack < 20 ? 6 : 1;
+      const anchorWeight = 1 + 5 / (1 + grp.slack / 12);
+
+      // Precompute contiguous bundle index spans [bFirst[i], bLast[i]] so Stage 0B
+      // never rips a multi-edge parallel bundle in half across an intermediate obstacle!
+      const bKeys = new Array<string>(k);
+      for (let i = 0; i < k; i++) {
+        const p = grp.ports[i];
+        const edge = edgeById.get(p.edgeId);
+        const opp = edge ? (p.end === "source" ? edge.targetPort : edge.sourcePort) : null;
+        bKeys[i] = opp ? `${opp.nodeId}\0${opp.side}` : `self:${p.edgeId}`;
+      }
+      const bFirst = new Int32Array(k);
+      const bLast = new Int32Array(k);
+      for (let i = 0; i < k; ) {
+        let j = i + 1;
+        while (j < k && bKeys[j] === bKeys[i]) j++;
+        for (let t = i; t < j; t++) {
+          bFirst[t] = i;
+          bLast[t] = j - 1;
+        }
+        i = j;
+      }
 
       for (let i = 0; i < k; i++) {
         const p = grp.ports[i];
@@ -1576,16 +2128,27 @@ function alignOrthogonalPorts(
             continue;
           }
 
-          const leftClear = rSideLo - NODE_CLEARANCE;
-          const rightClear = rSideHi + NODE_CLEARANCE;
-          const canFitLeft = leftClear >= grp.loBound + off[i];
-          const canFitRight = rightClear <= grp.hiBound - (totalOff - off[i]);
+          const bf = bFirst[i];
+          const bl = bLast[i];
+          let leftClear = rSideLo - NODE_CLEARANCE;
+          let rightClear = rSideHi + NODE_CLEARANCE;
+          let canFitLeft = leftClear >= grp.loBound + off[bl];
+          let canFitRight = rightClear <= grp.hiBound - (totalOff - off[bf]);
+          if (!canFitLeft && !canFitRight) {
+            // Fall back to tighter clearance when a tall multi-edge bundle needs
+            // just a few extra pixels to clear an intermediate obstacle cleanly.
+            leftClear = rSideLo - (MIN_NODE_CLEARANCE + 2);
+            rightClear = rSideHi + (MIN_NODE_CLEARANCE + 2);
+            canFitLeft = leftClear >= grp.loBound + off[bl];
+            canFitRight = rightClear <= grp.hiBound - (totalOff - off[bf]);
+          }
           const oppCenter = grp.isNS
             ? (nodeById.get(opp.nodeId)?.cx ?? oppCoord)
             : (nodeById.get(opp.nodeId)?.cy ?? oppCoord);
           const obsCenter = (rSideLo + rSideHi) * 0.5;
+          const bundleMidOrig = 0.5 * (grp.origPos[bf] + grp.origPos[bl]);
 
-          if (canFitLeft && (!canFitRight || oppCenter <= obsCenter || grp.origPos[i] <= obsCenter)) {
+          if (canFitLeft && (!canFitRight || oppCenter <= obsCenter || bundleMidOrig <= obsCenter)) {
             if (leftClear < hiCaps[i]) {
               hiCaps[i] = leftClear;
               shadowHiCaps[i] = leftClear;
@@ -1650,7 +2213,7 @@ function alignOrthogonalPorts(
         }
 
         targets[i] = desiredCoord;
-        weights[i] = 40;
+        weights[i] = alignWeight;
         anyAdjustment = true;
       }
 
@@ -1676,6 +2239,167 @@ function alignOrthogonalPorts(
         updatePortCoord(grp.node, grp.ports[i], grp.isNS, solved[i]);
       }
     }
+  }
+
+  // Stage 0C.5: Tapered facing snap — prioritize eliminating tight opposite-turn
+  // misalignments first and taper smoothly across wider offsets up to the horizon,
+  // converting unnecessary facing Z-bends into dead-straight 0-bend lines.
+  const coordOfGrpPort = (g: SideGroup, idx: number): number =>
+    g.isNS ? g.ports[idx].point.x : g.ports[idx].point.y;
+
+  const isFacingDirect = (edge: RoutedEdge): boolean => {
+    if (edge.sourceId === edge.targetId) return false;
+    const dS = normalToDir(edge.sourcePort.outwardNormal);
+    const dT = normalToDir(edge.targetPort.outwardNormal);
+    if (dS !== oppositeDir(dT)) return false;
+    const fDist =
+      (edge.targetPort.point.x - edge.sourcePort.point.x) * DIR_DX[dS] +
+      (edge.targetPort.point.y - edge.sourcePort.point.y) * DIR_DY[dS];
+    return fDist > MIN_STUB_SRC;
+  };
+
+  for (let snapPass = 0; snapPass < 4; snapPass++) {
+    let snappedAny = false;
+
+    // Step 1: Direct pairwise snap inside immediate H2-safe neighbor slack,
+    // ordered by highest oppositeTurnJitterCost(diff) first (tightest jitters first).
+    const pairCands: Array<{
+      edge: RoutedEdge;
+      gA: SideGroup;
+      gB: SideGroup;
+      iA: number;
+      iB: number;
+      cost: number;
+    }> = [];
+    for (const edge of clonedEdges) {
+      if (!isFacingDirect(edge)) continue;
+      const gA = groupByKey.get(`${edge.sourceId}\0${edge.sourcePort.side}`);
+      const gB = groupByKey.get(`${edge.targetId}\0${edge.targetPort.side}`);
+      if (!gA || !gB || gA.isNS !== gB.isNS) continue;
+      const iA = portIndexInGroup.get(`${edge.id}\0source`);
+      const iB = portIndexInGroup.get(`${edge.id}\0target`);
+      if (iA === undefined || iB === undefined) continue;
+      const diff = Math.abs(coordOfGrpPort(gA, iA) - coordOfGrpPort(gB, iB));
+      if (diff <= EPS || diff >= OPPOSITE_TURN_TAPER_HORIZON) continue;
+      pairCands.push({ edge, gA, gB, iA, iB, cost: oppositeTurnJitterCost(diff) });
+    }
+    pairCands.sort((a, b) => b.cost - a.cost || a.edge.id.localeCompare(b.edge.id));
+
+    for (const { edge, gA, gB, iA, iB } of pairCands) {
+      const cA = coordOfGrpPort(gA, iA);
+      const cB = coordOfGrpPort(gB, iB);
+      const diff = Math.abs(cA - cB);
+      if (diff <= EPS || diff >= OPPOSITE_TURN_TAPER_HORIZON) continue;
+
+      const freeLoA =
+        iA === 0 ? gA.loBound : coordOfGrpPort(gA, iA - 1) + gA.hardSeps[iA];
+      const freeHiA =
+        iA === gA.ports.length - 1 ? gA.hiBound : coordOfGrpPort(gA, iA + 1) - gA.hardSeps[iA + 1];
+      const freeLoB =
+        iB === 0 ? gB.loBound : coordOfGrpPort(gB, iB - 1) + gB.hardSeps[iB];
+      const freeHiB =
+        iB === gB.ports.length - 1 ? gB.hiBound : coordOfGrpPort(gB, iB + 1) - gB.hardSeps[iB + 1];
+
+      const lo = Math.max(freeLoA, freeLoB);
+      const hi = Math.min(freeHiA, freeHiB);
+      if (lo > hi + 1e-3) continue;
+
+      const mid = round(Math.max(lo, Math.min(hi, 0.5 * (cA + cB))));
+      const candCoords = [mid, round(Math.max(lo, Math.min(hi, cB))), round(Math.max(lo, Math.min(hi, cA)))];
+      for (const c of candCoords) {
+        const ptA: Point2D = gA.isNS ? { x: c, y: edge.sourcePort.point.y } : { x: edge.sourcePort.point.x, y: c };
+        const ptB: Point2D = gB.isNS ? { x: c, y: edge.targetPort.point.y } : { x: edge.targetPort.point.x, y: c };
+        if (segmentClearOfNodes(ptA, ptB, rects, MIN_NODE_CLEARANCE, edge.sourceId, edge.targetId)) {
+          updatePortCoord(gA.node, gA.ports[iA], gA.isNS, c);
+          updatePortCoord(gB.node, gB.ports[iB], gB.isNS, c);
+          snappedAny = true;
+          break;
+        }
+      }
+    }
+
+    // Step 2: Side-level H2-bounded PAV snap with smoothly tapered weights derived
+    // directly from `oppositeTurnJitterCost(diff)` (tighter jitters pull harder than
+    // wide offsets, with no arbitrary distance cliff).
+    for (const grp of groups) {
+      if (grp.hardSlack < 0.25) continue;
+      const k = grp.ports.length;
+      let costBefore = 0;
+      const targets = new Array<number>(k);
+      const weights = new Array<number>(k);
+      const alignedIndices: number[] = [];
+
+      for (let i = 0; i < k; i++) {
+        const p = grp.ports[i];
+        const curC = coordOfGrpPort(grp, i);
+        targets[i] = curC;
+        weights[i] = 1;
+
+        const edge = edgeById.get(p.edgeId);
+        if (!edge || !isFacingDirect(edge)) continue;
+        const opp = p.end === "source" ? edge.targetPort : edge.sourcePort;
+        const oppC = grp.isNS ? opp.point.x : opp.point.y;
+        const diff = Math.abs(curC - oppC);
+        if (diff >= OPPOSITE_TURN_TAPER_HORIZON) continue;
+
+        const ptA: Point2D = grp.isNS ? { x: oppC, y: p.point.y } : { x: p.point.x, y: oppC };
+        const ptB: Point2D = grp.isNS ? { x: oppC, y: opp.point.y } : { x: opp.point.x, y: oppC };
+        if (!segmentClearOfNodes(ptA, ptB, rects, MIN_NODE_CLEARANCE, edge.sourceId, edge.targetId)) {
+          continue;
+        }
+        targets[i] = oppC;
+        const jCost = diff <= EPS ? 0 : oppositeTurnJitterCost(diff);
+        // Tapered PAV weight: keep already-straight lines anchored strongly (800),
+        // pull tiny jitters hard (~500-650), taper smoothly down to ~15 near horizon.
+        weights[i] = diff <= EPS ? 800 : Math.max(12, Math.min(650, jCost * 0.08));
+        alignedIndices.push(i);
+        costBefore += jCost;
+      }
+
+      if (costBefore < 1) continue;
+      const solved = solveBoundedMonotonePAV(
+        targets,
+        weights,
+        grp.hardSeps,
+        new Array<number>(k).fill(grp.loBound),
+        new Array<number>(k).fill(grp.hiBound),
+      );
+      if (!solved) continue;
+
+      let costAfter = 0;
+      let brokeExistingStraight = false;
+      let clearOk = true;
+      for (const i of alignedIndices) {
+        const p = grp.ports[i];
+        const edge = edgeById.get(p.edgeId)!;
+        const opp = p.end === "source" ? edge.targetPort : edge.sourcePort;
+        const oppC = grp.isNS ? opp.point.x : opp.point.y;
+        const oldDiff = Math.abs(coordOfGrpPort(grp, i) - oppC);
+        const newDiff = Math.abs(solved[i] - oppC);
+        if (oldDiff <= EPS && newDiff > EPS) {
+          brokeExistingStraight = true;
+          break;
+        }
+        if (newDiff > EPS) {
+          costAfter += oppositeTurnJitterCost(newDiff);
+        } else {
+          const ptA: Point2D = grp.isNS ? { x: solved[i], y: p.point.y } : { x: p.point.x, y: solved[i] };
+          const ptB: Point2D = grp.isNS ? { x: solved[i], y: opp.point.y } : { x: opp.point.x, y: solved[i] };
+          if (!segmentClearOfNodes(ptA, ptB, rects, MIN_NODE_CLEARANCE, edge.sourceId, edge.targetId)) {
+            clearOk = false;
+            break;
+          }
+        }
+      }
+      if (!brokeExistingStraight && clearOk && costAfter < costBefore - 25) {
+        for (let i = 0; i < k; i++) {
+          updatePortCoord(grp.node, grp.ports[i], grp.isNS, solved[i]);
+        }
+        snappedAny = true;
+      }
+    }
+
+    if (!snappedAny) break;
   }
 
   // Stage 0D: Evenly redistribute interior ports of any contiguous 3+ edge 0-bend
@@ -1792,6 +2516,157 @@ function alignOrthogonalPorts(
     }
   }
 
+  // Stage 0E: Half-pitch anti-collision stagger for facing non-shared port stacks.
+  // When two directly facing opposite sides (e.g. E facing W across a shared gap)
+  // carry unrelated bundles whose port coordinates coincide within 4.5px, shift
+  // one side's non-shared ports by half a pitch (~7.1px) inside its free bounds
+  // so their horizontal/vertical port stubs can NEVER run collinearly on top of
+  // each other across the shared corridor!
+  const staggeredSides = new Set<string>();
+  const oppSideOf: Record<Side, Side> = { N: "S", S: "N", E: "W", W: "E" };
+  for (let gi = 0; gi < groups.length; gi++) {
+    const gA = groups[gi];
+    if (gA.ports.length === 0) continue;
+    const keyA = `${gA.node.id}\0${gA.side}`;
+    if (staggeredSides.has(keyA)) continue;
+
+    for (let gj = gi + 1; gj < groups.length; gj++) {
+      const gB = groups[gj];
+      if (gB.side !== oppSideOf[gA.side] || gB.node.id === gA.node.id) continue;
+      const keyB = `${gB.node.id}\0${gB.side}`;
+      if (staggeredSides.has(keyB)) continue;
+
+      // Verify gA and gB actually face each other across a corridor with overlapping span
+      const dirA = normalToDir(sideNormals[gA.side]);
+      const faceA = gA.side === "N" ? gA.node.y : gA.side === "S" ? gA.node.y + gA.node.height : gA.side === "W" ? gA.node.x : gA.node.x + gA.node.width;
+      const faceB = gB.side === "N" ? gB.node.y : gB.side === "S" ? gB.node.y + gB.node.height : gB.side === "W" ? gB.node.x : gB.node.x + gB.node.width;
+      const gapNorm = (faceB - faceA) * (gA.isNS ? DIR_DY[dirA] : DIR_DX[dirA]);
+      if (gapNorm < 20 || gapNorm > 1200) continue;
+
+      const spanOv =
+        Math.min(gA.hiBound, gB.hiBound) - Math.max(gA.loBound, gB.loBound);
+      if (spanOv < 16) continue;
+
+      // Find non-shared, non-0-bend-straight ports on gA and gB (never disturb
+      // edges directly connecting gA.node <-> gB.node OR edges already snapped
+      // onto exact 0-bend straight opposite-facing alignments!)
+      const nonSharedIdx = (grp: SideGroup, otherNodeId: string): number[] => {
+        const idxs: number[] = [];
+        for (let i = 0; i < grp.ports.length; i++) {
+          const p = grp.ports[i];
+          const e = edgeById.get(p.edgeId);
+          if (!e) continue;
+          const opp = p.end === "source" ? e.targetPort : e.sourcePort;
+          if (opp.nodeId === otherNodeId) continue;
+          const dirP = normalToDir(p.outwardNormal);
+          const dirOpp = normalToDir(opp.outwardNormal);
+          const cP = grp.isNS ? p.point.x : p.point.y;
+          const cO = grp.isNS ? opp.point.x : opp.point.y;
+          if (dirP === oppositeDir(dirOpp) && Math.abs(cP - cO) <= 0.5) continue;
+          idxs.push(i);
+        }
+        return idxs;
+      };
+      const nsA = nonSharedIdx(gA, gB.node.id);
+      const nsB = nonSharedIdx(gB, gA.node.id);
+      if (nsA.length === 0 || nsB.length === 0) continue;
+
+      const coordOf = (grp: SideGroup, i: number) =>
+        grp.isNS ? grp.ports[i].point.x : grp.ports[i].point.y;
+
+      const minFacingSep = (shiftB: number): number => {
+        let mSep = Infinity;
+        for (const ia of nsA) {
+          const cA = coordOf(gA, ia);
+          for (const ib of nsB) {
+            const sep = Math.abs(cA - (coordOf(gB, ib) + shiftB));
+            if (sep < mSep) mSep = sep;
+          }
+        }
+        return mSep;
+      };
+
+      const repulsionEnergy = (shiftB: number): number => {
+        let energy = 0;
+        for (const ia of nsA) {
+          const cA = coordOf(gA, ia);
+          for (const ib of nsB) {
+            const sep = Math.abs(cA - (coordOf(gB, ib) + shiftB));
+            if (sep < 16) {
+              energy += 1 / Math.pow(sep + 1.5, 2);
+            }
+          }
+        }
+        return energy;
+      };
+
+      const baseMinSep = minFacingSep(0);
+      if (baseMinSep >= 6.5) continue;
+      const baseEnergy = repulsionEnergy(0);
+
+      // Try shifting gB's non-shared ports (or gA's if gB lacks slack) to minimize
+      // continuous facing-port repulsion energy (naturally centering at mid-pitch).
+      const tryShiftGroup = (grp: SideGroup, ns: number[], signMult: number): boolean => {
+        let pitch = 14.0;
+        if (ns.length >= 2) {
+          let sumG = 0;
+          let cntG = 0;
+          for (let t = 1; t < ns.length; t++) {
+            const g = coordOf(grp, ns[t]) - coordOf(grp, ns[t - 1]);
+            if (g > 4 && g < 30) {
+              sumG += g;
+              cntG++;
+            }
+          }
+          if (cntG > 0) pitch = sumG / cntG;
+        }
+        const maxRange = Math.max(6.5, Math.min(9.0, pitch * 0.55));
+        const nsSet = new Set(ns);
+
+        // Compute max safe shift in + and - directions without colliding with fixed/shared ports or bounds
+        let maxPlus = Infinity;
+        let maxMinus = Infinity;
+        for (const idx of ns) {
+          const c = coordOf(grp, idx);
+          const loLim = idx === 0 ? grp.loBound : nsSet.has(idx - 1) ? -Infinity : coordOf(grp, idx - 1) + grp.seps[idx];
+          const hiLim = idx === grp.ports.length - 1 ? grp.hiBound : nsSet.has(idx + 1) ? Infinity : coordOf(grp, idx + 1) - grp.seps[idx + 1];
+          maxMinus = Math.min(maxMinus, c - loLim);
+          maxPlus = Math.min(maxPlus, hiLim - c);
+        }
+
+        const loShift = -Math.min(maxMinus, maxRange);
+        const hiShift = Math.min(maxPlus, maxRange);
+        if (hiShift - loShift < 3.0) return false;
+
+        let bestShift = 0;
+        let bestScore = baseEnergy;
+        const steps = 16;
+        for (let s = 0; s <= steps; s++) {
+          const cand = round(loShift + ((hiShift - loShift) * s) / steps);
+          if (Math.abs(cand) < 1.5) continue;
+          const e = repulsionEnergy(cand * signMult) + 0.0004 * cand * cand;
+          if (e < bestScore) {
+            bestScore = e;
+            bestShift = cand;
+          }
+        }
+        if (Math.abs(bestShift) >= 1.5 && bestScore < baseEnergy * 0.65) {
+          for (const idx of ns) {
+            updatePortCoord(grp.node, grp.ports[idx], grp.isNS, round(coordOf(grp, idx) + bestShift));
+          }
+          return true;
+        }
+        return false;
+      };
+
+      if (tryShiftGroup(gB, nsB, 1)) {
+        staggeredSides.add(keyB);
+      } else if (tryShiftGroup(gA, nsA, -1)) {
+        staggeredSides.add(keyA);
+      }
+    }
+  }
+
   return { nodes: clonedNodes, edges: clonedEdges };
 }
 
@@ -1851,12 +2726,17 @@ function promoteCollidingFixedSegments(
       }
     }
 
-    // Find genuinely colliding pairs of fixed segments on different edges
+    // Find genuinely colliding pairs of fixed segments on different edges.
+    // Track edges modified in this pass so inserting/shortening vertices on an edge
+    // never causes a later fixed-segment record for the same edge to index a stale segIdx!
+    const modifiedEdges = new Set<number>();
     for (let i = 0; i < fixed.length; i++) {
       const a = fixed[i];
+      if (modifiedEdges.has(a.edgeIdx)) continue;
       for (let j = i + 1; j < fixed.length; j++) {
         const b = fixed[j];
         if (a.edgeIdx === b.edgeIdx) continue;
+        if (modifiedEdges.has(a.edgeIdx) || modifiedEdges.has(b.edgeIdx)) continue;
         const req = fixedCollisionThreshold(a.w, b.w);
         if (Math.abs(a.coord - b.coord) >= req - EPS) continue;
         if (!paddedIntervalsOverlap(a.lo, a.hi, b.lo, b.hi, ENDPOINT_PAD)) continue;
@@ -1887,13 +2767,25 @@ function promoteCollidingFixedSegments(
               : Math.max(bendLong, other.hi + ENDPOINT_PAD + 2);
           if (Math.abs(newLong - portLong) < stubMin) return false;
 
-          // Verify shifted perpendicular segment clears all nodes
+          // Verify shifted perpendicular segment clears all nodes and preserves 90° orthogonality
           const pA = isH ? { x: newLong, y: pts[movSegIdx].y } : { x: pts[movSegIdx].x, y: newLong };
           const pB = isH ? { x: newLong, y: pts[movSegIdx + 1].y } : { x: pts[movSegIdx + 1].x, y: newLong };
           if (!segmentClearOfNodes(pA, pB, rects, MIN_NODE_CLEARANCE)) return false;
 
-          pts[movSegIdx] = pA;
-          pts[movSegIdx + 1] = pB;
+          const cand = pts.slice();
+          cand[movSegIdx] = pA;
+          cand[movSegIdx + 1] = pB;
+          const simp = simplifyPath(cand);
+          if (
+            !isAxisAligned(simp) ||
+            pathHasSelfIntersection(simp) ||
+            !pathClearOfNodes(simp, edge, rects, 0.5)
+          ) {
+            return false;
+          }
+
+          paths[rec.edgeIdx] = simp;
+          modifiedEdges.add(rec.edgeIdx);
           rec.lo = Math.min(portLong, newLong);
           rec.hi = Math.max(portLong, newLong);
           rec.len = rec.hi - rec.lo;
@@ -1905,81 +2797,119 @@ function promoteCollidingFixedSegments(
           continue;
         }
 
-        // Try B (clean dogleg): pick the longer segment and shift cleanly (>= MIN_SEG_LEN)
-        const target = a.len >= b.len ? a : b;
-        const key = `${target.edgeIdx}:${target.segIdx}`;
-        if (promoted.has(key)) continue;
+        // Try B (clean dogleg): try longer segment first, then shorter if blocked,
+        // testing both perpendicular shift directions and adaptive half-pitch gaps
+        // so colliding fixed segments are NEVER left on top of each other!
+        const candidates = a.len >= b.len ? [a, b] : [b, a];
+        for (const target of candidates) {
+          const key = `${target.edgeIdx}:${target.segIdx}`;
+          if (promoted.has(key) || modifiedEdges.has(target.edgeIdx)) continue;
 
-        const pts = paths[target.edgeIdx];
-        const edge = edges[target.edgeIdx];
-        const minNeed = target.isBoth
-          ? MIN_STUB_SRC + MIN_STUB_TGT + 8
-          : (target.isStart ? MIN_STUB_SRC : MIN_STUB_TGT) + 8;
-        if (target.len < minNeed) continue;
+          const pts = paths[target.edgeIdx];
+          const edge = edges[target.edgeIdx];
+          const minNeed = target.isBoth
+            ? MIN_STUB_SRC + MIN_STUB_TGT + 6
+            : (target.isStart ? MIN_STUB_SRC : MIN_STUB_TGT) + 6;
+          if (target.len < minNeed) continue;
 
-        const si = target.segIdx;
-        const p0 = pts[si];
-        const p1 = pts[si + 1];
+          const si = target.segIdx;
+          if (si < 0 || si + 1 >= pts.length) continue;
+          const p0 = pts[si];
+          const p1 = pts[si + 1];
 
-        // Choose a clear perpendicular offset outside nearby fixed segments,
-        // and avoid creating a microscopic kink (< MIN_SEG_LEN)
-        const findClearShift = (baseCoord: number, prefSign: number): number => {
-          const forbidden: Array<[number, number]> = [
-            [baseCoord - MIN_SEG_LEN, baseCoord + MIN_SEG_LEN],
-          ];
-          for (const f of fixed) {
-            if (f.edgeIdx === target.edgeIdx) continue;
-            if (!paddedIntervalsOverlap(target.lo, target.hi, f.lo, f.hi, ENDPOINT_PAD)) continue;
-            const g = requiredGap(target.w, f.w, false);
-            forbidden.push([f.coord - g, f.coord + g]);
+          const findShiftCandidates = (baseCoord: number, prefSign: number): number[] => {
+            const shifts: number[] = [];
+            const seen = new Set<number>();
+            const add = (sh: number) => {
+              const r = round(sh);
+              if (Math.abs(r) < 5.0 || seen.has(r)) return;
+              seen.add(r);
+              shifts.push(r);
+            };
+            for (const [gapFactor, minShift] of [
+              [1.0, MIN_SEG_LEN],
+              [0.72, 6.2],
+              [0.55, 5.2],
+            ] as const) {
+              const forbidden: Array<[number, number]> = [
+                [baseCoord - minShift, baseCoord + minShift],
+              ];
+              for (const f of fixed) {
+                if (f.edgeIdx === target.edgeIdx) continue;
+                if (!paddedIntervalsOverlap(target.lo, target.hi, f.lo, f.hi, ENDPOINT_PAD)) continue;
+                const g = requiredGap(target.w, f.w, false) * gapFactor;
+                forbidden.push([f.coord - g, f.coord + g]);
+              }
+              const free = subtractForbidden(baseCoord - 240, baseCoord + 240, forbidden);
+              for (const sgn of [prefSign, -prefSign]) {
+                const prefTarget = baseCoord + sgn * Math.max(minShift + 0.5, PREFERRED_TRACK_GAP * gapFactor);
+                const best = closestAllowed(free, prefTarget);
+                if (best !== null && Math.abs(best - baseCoord) <= 42) {
+                  add(best - baseCoord);
+                }
+              }
+            }
+            add(prefSign * 7.0);
+            add(-prefSign * 7.0);
+            return shifts;
+          };
+
+          const buildDogleg = (shift: number): AxisPath | null => {
+            if (target.isBoth) {
+              const dir = normalToDir(edge.sourcePort.outwardNormal);
+              const sLen = safeStubLength(p0, dir, MIN_STUB_SRC, edge.sourceId, rects);
+              const tLen = safeStubLength(p1, oppositeDir(dir), MIN_STUB_TGT, edge.targetId, rects);
+              if (sLen + tLen + 4 >= target.len) return null;
+              const m0 = { x: round(p0.x + DIR_DX[dir] * sLen), y: round(p0.y + DIR_DY[dir] * sLen) };
+              const m1 = { x: round(p1.x - DIR_DX[dir] * tLen), y: round(p1.y - DIR_DY[dir] * tLen) };
+              return orient === "H"
+                ? [p0, m0, { x: m0.x, y: round(m0.y + shift) }, { x: m1.x, y: round(m1.y + shift) }, m1, p1]
+                : [p0, m0, { x: round(m0.x + shift), y: m0.y }, { x: round(m1.x + shift), y: m1.y }, m1, p1];
+            } else if (target.isStart) {
+              const dir = normalToDir(edge.sourcePort.outwardNormal);
+              const sLen = safeStubLength(p0, dir, MIN_STUB_SRC, edge.sourceId, rects);
+              if (sLen + 4 >= target.len) return null;
+              const stub = { x: round(p0.x + DIR_DX[dir] * sLen), y: round(p0.y + DIR_DY[dir] * sLen) };
+              const shiftedStub = orient === "H" ? { x: stub.x, y: round(stub.y + shift) } : { x: round(stub.x + shift), y: stub.y };
+              const shiftedCorner = orient === "H" ? { x: p1.x, y: round(p1.y + shift) } : { x: round(p1.x + shift), y: p1.y };
+              return [p0, stub, shiftedStub, shiftedCorner, ...pts.slice(2)];
+            } else {
+              const dirOut = normalToDir(edge.targetPort.outwardNormal);
+              const tLen = safeStubLength(p1, dirOut, MIN_STUB_TGT, edge.targetId, rects);
+              if (tLen + 4 >= target.len) return null;
+              const stub = { x: round(p1.x + DIR_DX[dirOut] * tLen), y: round(p1.y + DIR_DY[dirOut] * tLen) };
+              const shiftedCorner = orient === "H" ? { x: p0.x, y: round(p0.y + shift) } : { x: round(p0.x + shift), y: p0.y };
+              const shiftedStub = orient === "H" ? { x: stub.x, y: round(stub.y + shift) } : { x: round(stub.x + shift), y: stub.y };
+              return [...pts.slice(0, si), shiftedCorner, shiftedStub, stub, p1];
+            }
+          };
+
+          let prefSign = 1;
+          if (target.isStart && pts[2]) {
+            prefSign = orient === "H" ? (pts[2].y >= p1.y ? 1 : -1) : (pts[2].x >= p1.x ? 1 : -1);
+          } else if (!target.isBoth && pts[si - 1]) {
+            prefSign = orient === "H" ? (pts[si - 1].y >= p0.y ? 1 : -1) : (pts[si - 1].x >= p0.x ? 1 : -1);
           }
-          const free = subtractForbidden(baseCoord - 240, baseCoord + 240, forbidden);
-          const prefTarget = baseCoord + prefSign * PREFERRED_TRACK_GAP;
-          const best = closestAllowed(free, prefTarget);
-          return best !== null ? round(best - baseCoord) : prefSign * PREFERRED_TRACK_GAP;
-        };
 
-        if (target.isBoth) {
-          const dir = normalToDir(edge.sourcePort.outwardNormal);
-          const sLen = safeStubLength(p0, dir, MIN_STUB_SRC, edge.sourceId, rects);
-          const tLen = safeStubLength(p1, oppositeDir(dir), MIN_STUB_TGT, edge.targetId, rects);
-          if (sLen + tLen + 4 >= target.len) continue;
-          const m0 = { x: round(p0.x + DIR_DX[dir] * sLen), y: round(p0.y + DIR_DY[dir] * sLen) };
-          const m1 = { x: round(p1.x - DIR_DX[dir] * tLen), y: round(p1.y - DIR_DY[dir] * tLen) };
-          const shift = findClearShift(target.coord, 1);
-          if (orient === "H") {
-            paths[target.edgeIdx] = [p0, m0, { x: m0.x, y: round(m0.y + shift) }, { x: m1.x, y: round(m1.y + shift) }, m1, p1];
-          } else {
-            paths[target.edgeIdx] = [p0, m0, { x: round(m0.x + shift), y: m0.y }, { x: round(m1.x + shift), y: m1.y }, m1, p1];
+          let accepted = false;
+          for (const sh of findShiftCandidates(target.coord, prefSign)) {
+            const candPath = buildDogleg(sh);
+            if (!candPath) continue;
+            const simp = simplifyPath(candPath);
+            if (
+              isAxisAligned(simp) &&
+              !pathHasSelfIntersection(simp) &&
+              pathClearOfNodes(simp, edge, rects, 0.5)
+            ) {
+              paths[target.edgeIdx] = simp;
+              promoted.add(key);
+              modifiedEdges.add(target.edgeIdx);
+              anyChanged = true;
+              accepted = true;
+              break;
+            }
           }
-          promoted.add(key);
-          anyChanged = true;
-        } else if (target.isStart) {
-          const dir = normalToDir(edge.sourcePort.outwardNormal);
-          const sLen = safeStubLength(p0, dir, MIN_STUB_SRC, edge.sourceId, rects);
-          if (sLen + 4 >= target.len) continue;
-          const stub = { x: round(p0.x + DIR_DX[dir] * sLen), y: round(p0.y + DIR_DY[dir] * sLen) };
-          const p2 = pts[2];
-          const perpSign = orient === "H" ? (p2.y >= p1.y ? 1 : -1) : (p2.x >= p1.x ? 1 : -1);
-          const shift = findClearShift(target.coord, perpSign);
-          const shiftedStub = orient === "H" ? { x: stub.x, y: round(stub.y + shift) } : { x: round(stub.x + shift), y: stub.y };
-          const shiftedCorner = orient === "H" ? { x: p1.x, y: round(p1.y + shift) } : { x: round(p1.x + shift), y: p1.y };
-          paths[target.edgeIdx] = [p0, stub, shiftedStub, shiftedCorner, ...pts.slice(2)];
-          promoted.add(key);
-          anyChanged = true;
-        } else {
-          const dirOut = normalToDir(edge.targetPort.outwardNormal);
-          const tLen = safeStubLength(p1, dirOut, MIN_STUB_TGT, edge.targetId, rects);
-          if (tLen + 4 >= target.len) continue;
-          const stub = { x: round(p1.x + DIR_DX[dirOut] * tLen), y: round(p1.y + DIR_DY[dirOut] * tLen) };
-          const pPrev = pts[si - 1];
-          const perpSign = orient === "H" ? (pPrev.y >= p0.y ? 1 : -1) : (pPrev.x >= p0.x ? 1 : -1);
-          const shift = findClearShift(target.coord, perpSign);
-          const shiftedCorner = orient === "H" ? { x: p0.x, y: round(p0.y + shift) } : { x: round(p0.x + shift), y: p0.y };
-          const shiftedStub = orient === "H" ? { x: stub.x, y: round(stub.y + shift) } : { x: round(stub.x + shift), y: stub.y };
-          paths[target.edgeIdx] = [...pts.slice(0, si), shiftedCorner, shiftedStub, stub, p1];
-          promoted.add(key);
-          anyChanged = true;
+          if (accepted) break;
         }
       }
     }
@@ -2018,13 +2948,12 @@ function computeFeasibleBand(
     }
   }
 
-  // Adaptive node clearance: use full NODE_CLEARANCE when corridor is spacious,
-  // shrink gracefully only in tight corridors between two close nodes.
+  // Adaptive node clearance: smoothly taper from full NODE_CLEARANCE in spacious
+  // corridors down to 2px in ultra-tight gaps with zero discontinuity.
   const rawGap = Number.isFinite(rawMin) && Number.isFinite(rawMax) ? rawMax - rawMin : Infinity;
+  const idealCorridorSpan = 2 * NODE_CLEARANCE + MIN_TRACK_GAP;
   const margin =
-    rawGap >= 2 * NODE_CLEARANCE + MIN_TRACK_GAP
-      ? NODE_CLEARANCE
-      : Math.max(2, Math.min(NODE_CLEARANCE, rawGap * 0.2));
+    2 + (NODE_CLEARANCE - 2) * smoothstep(MIN_TRACK_GAP, idealCorridorSpan, rawGap);
 
   let minC = Number.isFinite(rawMin) ? rawMin + margin : -Infinity;
   let maxC = Number.isFinite(rawMax) ? rawMax - margin : Infinity;
@@ -2048,6 +2977,28 @@ function computeFeasibleBand(
     minC = Math.max(minC, nextPerp + nextMinStep);
   } else {
     maxC = Math.min(maxC, nextPerp - nextMinStep);
+  }
+
+  // 2b. Prevent nudging `seg` from dragging either adjacent perpendicular leg
+  // (`pts[k-1]->pts[k]` or `pts[k+1]->pts[k+2]`) into an obstacle box!
+  const legEnds: Array<{ longCoord: number; skipId?: string }> = [
+    { longCoord: isH ? pts[k].x : pts[k].y, skipId: k === 1 ? edge.sourceId : undefined },
+    { longCoord: isH ? pts[k + 1].x : pts[k + 1].y, skipId: k === m - 2 ? edge.targetId : undefined },
+  ];
+  for (const leg of legEnds) {
+    for (const r of rects) {
+      if (r.id === leg.skipId) continue;
+      const rLo = isH ? r.left : r.top;
+      const rHi = isH ? r.right : r.bottom;
+      if (leg.longCoord <= rLo - MIN_NODE_CLEARANCE || leg.longCoord >= rHi + MIN_NODE_CLEARANCE) continue;
+      const rPerpLo = isH ? r.top : r.left;
+      const rPerpHi = isH ? r.bottom : r.right;
+      if (rPerpHi <= seg.coord + EPS) {
+        minC = Math.max(minC, rPerpHi + MIN_NODE_CLEARANCE);
+      } else if (rPerpLo >= seg.coord - EPS) {
+        maxC = Math.min(maxC, rPerpLo - MIN_NODE_CLEARANCE);
+      }
+    }
   }
 
   // 3. Bound open exterior sides so perimeter channels stay compact
@@ -2135,6 +3086,31 @@ function orderClusterWithVCG(cluster: PolySeg[]): {
       const w = a.bundleKey === b.bundleKey ? 10 : 1;
       let aBeforeB = 0;
       let bBeforeA = 0;
+
+      // Hard anti-overlap constraint: if a and b both terminate at fixed port-attached
+      // segments pointing in OPPOSITE directions at colliding perpendicular coordinates
+      // (e.g. facing E and W port stacks sharing the same Y), the -1-pointing segment
+      // MUST sit strictly before the +1-pointing segment so their fixed stubs stay
+      // disjoint and NEVER overlap collinearly!
+      const fixGap = fixedCollisionThreshold(a.strokeWidth, b.strokeWidth);
+      const aEnds: Array<[number, -1 | 1, boolean]> = [
+        [a.lo, a.dirLo, a.fixedLo],
+        [a.hi, a.dirHi, a.fixedHi],
+      ];
+      const bEnds: Array<[number, -1 | 1, boolean]> = [
+        [b.lo, b.dirLo, b.fixedLo],
+        [b.hi, b.dirHi, b.fixedHi],
+      ];
+      for (const [cA, dA, fA] of aEnds) {
+        if (!fA) continue;
+        for (const [cB, dB, fB] of bEnds) {
+          if (!fB || dA === dB) continue;
+          if (Math.abs(cA - cB) < fixGap) {
+            if (dA < 0) aBeforeB += 200;
+            else bBeforeA += 200;
+          }
+        }
+      }
 
       // Does a's endpoint fall inside b's padded span?
       if (a.lo > b.lo - ENDPOINT_PAD && a.lo < b.hi + ENDPOINT_PAD) {
@@ -2382,23 +3358,50 @@ function placeOrderedCluster(
     return placed.map(round);
   };
 
-  const availSpan = Math.max(4, commonMax - commonMin);
-  const tightStep = Math.max(3, availSpan / Math.max(1, numTracks - 1));
-  const stepCandidates = [
-    [prefStep, MIN_TRACK_GAP],
-    [10, MIN_TRACK_GAP],
-    [MIN_TRACK_GAP, MIN_TRACK_GAP],
-    [8.2, 8.0],
-    [7.5, 7.2],
-    [Math.min(7.2, tightStep), 7.0],
-    [Math.min(6, tightStep), 6],
-    [Math.max(2.5, tightStep * 0.8), 4],
-    [Math.max(1.5, tightStep * 0.5), 2.5],
-  ];
+  // Continuous binary search for the widest feasible uniform track spacing
+  // (avoids discrete bucket jumps like 9.0px -> 8.2px when 8.9px fits cleanly).
+  const fullPref = tryStep(prefStep, MIN_TRACK_GAP);
+  if (fullPref) return fullPref;
 
-  for (const [st, fg] of stepCandidates) {
-    const res = tryStep(st, fg);
-    if (res) return res;
+  const minStepWithFullFixed = 3.0;
+  let bestFullFixed = tryStep(minStepWithFullFixed, MIN_TRACK_GAP);
+  if (bestFullFixed) {
+    let lo = minStepWithFullFixed;
+    let hi = prefStep;
+    for (let iter = 0; iter < 8; iter++) {
+      const mid = (lo + hi) * 0.5;
+      const cand = tryStep(mid, MIN_TRACK_GAP);
+      if (cand) {
+        bestFullFixed = cand;
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    return bestFullFixed;
+  }
+
+  // Ultra-tight corridor: jointly taper track spacing and fixed-wire gap continuously
+  const tryJointAlpha = (alpha: number): number[] | null =>
+    tryStep(
+      Math.max(1.5, MIN_TRACK_GAP * alpha),
+      Math.max(2.5, MIN_TRACK_GAP * alpha),
+    );
+  let bestTight = tryJointAlpha(0.2);
+  if (bestTight) {
+    let lo = 0.2;
+    let hi = 1.0;
+    for (let iter = 0; iter < 8; iter++) {
+      const mid = (lo + hi) * 0.5;
+      const cand = tryJointAlpha(mid);
+      if (cand) {
+        bestTight = cand;
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    return bestTight;
   }
 
   // Last-resort even spread across each segment's own band (never identical coords)
@@ -2452,17 +3455,25 @@ function runOrientationNudgePass(
 
         let dirLo: -1 | 1 = -1;
         let dirHi: -1 | 1 = 1;
+        let fixedLo = false;
+        let fixedHi = false;
         if (!fixed) {
           const prevPerp = isH ? pts[si - 1].y : pts[si - 1].x;
           const nextPerp = isH ? pts[si + 2].y : pts[si + 2].x;
           const dirAtA: -1 | 1 = prevPerp < coord ? -1 : 1;
           const dirAtB: -1 | 1 = nextPerp < coord ? -1 : 1;
+          const fixAtA = si === 1;
+          const fixAtB = si === m - 2;
           if (aLong <= bLong) {
             dirLo = dirAtA;
             dirHi = dirAtB;
+            fixedLo = fixAtA;
+            fixedHi = fixAtB;
           } else {
             dirLo = dirAtB;
             dirHi = dirAtA;
+            fixedLo = fixAtB;
+            fixedHi = fixAtA;
           }
         }
 
@@ -2479,6 +3490,8 @@ function runOrientationNudgePass(
           hi,
           dirLo,
           dirHi,
+          fixedLo,
+          fixedHi,
           minCoord: coord,
           maxCoord: coord,
           strokeWidth: e.strokeWidth,
@@ -2497,13 +3510,13 @@ function runOrientationNudgePass(
 
     if (movableSegs.length === 0) break;
 
-    // Build neighborhood graph at MAX_SPACIOUS_TRACK_GAP + 2 so any expanding cluster
-    // immediately absorbs nearby tracks instead of ping-ponging across rounds, while
-    // only solving components that actually contain a conflict!
+    // Build neighborhood graph wide enough to bridge across a fixed-segment exclusion
+    // zone (~21px) so segments on opposite sides of a fixed wire solve together instead
+    // of jumping onto each other across rounds!
     const n = movableSegs.length;
     const adj: number[][] = Array.from({ length: n }, () => []);
     const hasViolation = new Uint8Array(n);
-    const mergeRadius = MAX_SPACIOUS_TRACK_GAP + 2;
+    const mergeRadius = Math.max(MAX_SPACIOUS_TRACK_GAP + 2, 2 * MIN_TRACK_GAP + 10);
 
     for (let i = 0; i < n; i++) {
       const a = movableSegs[i];
@@ -2523,17 +3536,41 @@ function runOrientationNudgePass(
         const sep = Math.abs(a.coord - b.coord);
         const minReq = requiredGap(a.strokeWidth, b.strokeWidth, false) - EPS;
         const prefReq = requiredGap(a.strokeWidth, b.strokeWidth, true) - EPS;
+        const bandsOverlap = Math.min(a.maxCoord, b.maxCoord) > Math.max(a.minCoord, b.minCoord);
 
         const sameCorridorBundle =
           roundIdx === 0 &&
           a.bundleKey === b.bundleKey &&
           sep < 48 &&
-          Math.min(a.maxCoord, b.maxCoord) > Math.max(a.minCoord, b.minCoord);
+          bandsOverlap;
 
-        if (sep < mergeRadius || sameCorridorBundle) {
+        // If opposite-pointing fixed stubs attached to `a` and `b` collide collinearly,
+        // merge `a` and `b` into the same VCG cluster so `orderClusterWithVCG` can order
+        // the -1 stub strictly before the +1 stub (eliminating fixed-stub overlaps!).
+        let fixedStubCollision = false;
+        if (bandsOverlap && (a.fixedLo || a.fixedHi) && (b.fixedLo || b.fixedHi)) {
+          const fixGap = fixedCollisionThreshold(a.strokeWidth, b.strokeWidth);
+          const checkPair = (cA: number, dA: -1 | 1, fA: boolean, cB: number, dB: -1 | 1, fB: boolean) => {
+            if (!fA || !fB || dA === dB) return false;
+            if (Math.abs(cA - cB) >= fixGap) return false;
+            // Currently overlapping iff the +1-pointing segment sits strictly before the -1-pointing segment
+            return dA > 0 ? a.coord <= b.coord + ENDPOINT_PAD : b.coord <= a.coord + ENDPOINT_PAD;
+          };
+          fixedStubCollision =
+            checkPair(a.lo, a.dirLo, a.fixedLo, b.lo, b.dirLo, b.fixedLo) ||
+            checkPair(a.lo, a.dirLo, a.fixedLo, b.hi, b.dirHi, b.fixedHi) ||
+            checkPair(a.hi, a.dirHi, a.fixedHi, b.lo, b.dirLo, b.fixedLo) ||
+            checkPair(a.hi, a.dirHi, a.fixedHi, b.hi, b.dirHi, b.fixedHi);
+        }
+
+        if (sep < mergeRadius || sameCorridorBundle || fixedStubCollision) {
           adj[i].push(j);
           adj[j].push(i);
-          if (sep < minReq || (roundIdx === 0 && (sep < prefReq || sameCorridorBundle))) {
+          if (
+            sep < minReq ||
+            fixedStubCollision ||
+            (roundIdx === 0 && (sep < prefReq || sameCorridorBundle))
+          ) {
             hasViolation[i] = 1;
             hasViolation[j] = 1;
           }
@@ -2543,6 +3580,7 @@ function runOrientationNudgePass(
 
     // Connected components — solve only components with an actual conflict
     const visited = new Uint8Array(n);
+    const roundSimplified = new Set<number>();
     let movedThisRound = false;
 
     for (let i = 0; i < n; i++) {
@@ -2564,18 +3602,27 @@ function runOrientationNudgePass(
       }
       if (!compNeedsSolve) continue;
 
+      const compSet = new Set(compIndices);
       const cluster = compIndices.map((idx) => movableSegs[idx]);
+      // Include non-cluster movable segments as avoidance barriers so a cluster that
+      // overflows past a fixed wire can never land on top of a neighboring cluster!
+      const barriers: PolySeg[] = [...fixedSegs];
+      for (let oi = 0; oi < n; oi++) {
+        if (!compSet.has(oi)) barriers.push(movableSegs[oi]);
+      }
       const { ordered, hasVcgEdge } = orderClusterWithVCG(cluster);
-      const newCoords = placeOrderedCluster(ordered, hasVcgEdge, fixedSegs);
+      const newCoords = placeOrderedCluster(ordered, hasVcgEdge, barriers);
 
+      const snapshots = new Map<number, AxisPath>();
       for (let ci = 0; ci < ordered.length; ci++) {
         const seg = ordered[ci];
-        const nc = newCoords[ci];
-        if (Math.abs(nc - seg.coord) > 0.05) {
-          movedThisRound = true;
-          anyMoved = true;
-        }
+        if (roundSimplified.has(seg.edgeIdx)) continue;
         const pts = paths[seg.edgeIdx];
+        if (!pts || seg.segIdx < 0 || seg.segIdx + 1 >= pts.length) continue;
+        if (!snapshots.has(seg.edgeIdx)) {
+          snapshots.set(seg.edgeIdx, pts.map((pt) => ({ ...pt })));
+        }
+        const nc = newCoords[ci];
         if (isH) {
           pts[seg.segIdx] = { x: pts[seg.segIdx].x, y: nc };
           pts[seg.segIdx + 1] = { x: pts[seg.segIdx + 1].x, y: nc };
@@ -2584,12 +3631,546 @@ function runOrientationNudgePass(
           pts[seg.segIdx + 1] = { x: nc, y: pts[seg.segIdx + 1].y };
         }
       }
+      // Guarantee every nudged edge remains strictly 90° axis-aligned, self-intersection-free, and node-clear
+      const revertedEdges = new Set<number>();
+      for (const [edgeIdx, snap] of snapshots) {
+        const simp = simplifyPath(paths[edgeIdx]);
+        const reqMargin = pathClearOfNodes(snap, edges[edgeIdx], rects, MIN_NODE_CLEARANCE)
+          ? MIN_NODE_CLEARANCE
+          : 0.5;
+        if (
+          isAxisAligned(simp) &&
+          !pathHasSelfIntersection(simp) &&
+          pathClearOfNodes(simp, edges[edgeIdx], rects, reqMargin)
+        ) {
+          paths[edgeIdx] = simp;
+          if (simp.length !== snap.length) roundSimplified.add(edgeIdx);
+          // Check if actually moved
+          if (
+            simp.length !== snap.length ||
+            simp.some((p, k) => Math.abs(p.x - snap[k].x) > 0.05 || Math.abs(p.y - snap[k].y) > 0.05)
+          ) {
+            movedThisRound = true;
+            anyMoved = true;
+          }
+        } else {
+          paths[edgeIdx] = snap;
+          revertedEdges.add(edgeIdx);
+        }
+      }
+      for (let ci = 0; ci < ordered.length; ci++) {
+        const seg = ordered[ci];
+        if (!revertedEdges.has(seg.edgeIdx) && !roundSimplified.has(seg.edgeIdx)) {
+          seg.coord = newCoords[ci];
+        }
+      }
     }
 
     if (!movedThisRound) break;
   }
 
   return anyMoved;
+}
+
+/**
+ * Collapse redundant 3-segment U-turns / backwards dogleg hooks (where a polyline
+ * reverses direction across 5 consecutive vertices `A -> B -> C -> D -> E`) into
+ * a single clean 90° corner whenever doing so is strictly node-clear, preserves
+ * port exit/entry directions and stub clearance, and introduces zero collinear
+ * overlaps with any other edge.
+ */
+function pruneRedundantHooks(
+  edges: RoutedEdge[],
+  paths: AxisPath[],
+  rects: Rect[],
+): boolean {
+  let anyChanged = false;
+
+  const hasOverlapWithOthers = (edgeIdx: number, cand: AxisPath): boolean => {
+    for (let si = 0; si < cand.length - 1; si++) {
+      const a = cand[si];
+      const b = cand[si + 1];
+      const isH = Math.abs(a.y - b.y) <= EPS;
+      const coord = isH ? (a.y + b.y) * 0.5 : (a.x + b.x) * 0.5;
+      const lo = isH ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
+      const hi = isH ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
+      if (hi - lo <= EPS) continue;
+
+      for (let oi = 0; oi < paths.length; oi++) {
+        if (oi === edgeIdx) continue;
+        const opts = paths[oi];
+        if (!opts || opts.length < 2) continue;
+        for (let osi = 0; osi < opts.length - 1; osi++) {
+          const oa = opts[osi];
+          const ob = opts[osi + 1];
+          const oIsH = Math.abs(oa.y - ob.y) <= EPS;
+          if (oIsH !== isH) continue;
+          const oCoord = isH ? (oa.y + ob.y) * 0.5 : (oa.x + ob.x) * 0.5;
+          if (Math.abs(coord - oCoord) >= 4.5) continue;
+          const oLo = isH ? Math.min(oa.x, ob.x) : Math.min(oa.y, ob.y);
+          const oHi = isH ? Math.max(oa.x, ob.x) : Math.max(oa.y, ob.y);
+          if (Math.min(hi, oHi) - Math.max(lo, oLo) > 1.0) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  const portDirOk = (edge: RoutedEdge, cand: AxisPath): boolean => {
+    if (cand.length < 2) return false;
+    const sDir = normalToDir(edge.sourcePort.outwardNormal);
+    const tOutDir = normalToDir(edge.targetPort.outwardNormal);
+    const dx0 = cand[1].x - cand[0].x;
+    const dy0 = cand[1].y - cand[0].y;
+    const sDot = dx0 * DIR_DX[sDir] + dy0 * DIR_DY[sDir];
+    const minS = cand.length > 2 ? Math.min(MIN_STUB_SRC, 10) : 2;
+    if (sDot < minS - EPS) return false;
+    const n = cand.length;
+    const dx1 = cand[n - 2].x - cand[n - 1].x;
+    const dy1 = cand[n - 2].y - cand[n - 1].y;
+    const tDot = dx1 * DIR_DX[tOutDir] + dy1 * DIR_DY[tOutDir];
+    const minT = cand.length > 2 ? Math.min(MIN_STUB_TGT, 14) : 2;
+    if (tDot < minT - EPS) return false;
+    return true;
+  };
+
+  for (let ei = 0; ei < edges.length; ei++) {
+    let improved = true;
+    while (improved) {
+      improved = false;
+      const pts = paths[ei];
+      if (!pts || pts.length < 5) break;
+      const edge = edges[ei];
+
+      for (let k = 0; k <= pts.length - 5; k++) {
+        const A = pts[k];
+        const B = pts[k + 1];
+        const C = pts[k + 2];
+        const D = pts[k + 3];
+        const E = pts[k + 4];
+        const abH = Math.abs(A.y - B.y) <= EPS;
+        const reversal = abH
+          ? (B.x - A.x) * (D.x - C.x) < -EPS || (C.y - B.y) * (E.y - D.y) < -EPS
+          : (B.y - A.y) * (D.y - C.y) < -EPS || (C.x - B.x) * (E.x - D.x) < -EPS;
+        if (!reversal) continue;
+
+        const corner = abH ? { x: D.x, y: A.y } : { x: A.x, y: D.y };
+        const cand = simplifyPath([...pts.slice(0, k + 1), corner, ...pts.slice(k + 4)]);
+        if (cand.length >= pts.length) continue;
+        if (!isAxisAligned(cand) || pathHasSelfIntersection(cand)) continue;
+        if (!portDirOk(edge, cand)) continue;
+        const reqClear = pathClearOfNodes(pts, edge, rects, MIN_NODE_CLEARANCE)
+          ? MIN_NODE_CLEARANCE
+          : 0.5;
+        if (!pathClearOfNodes(cand, edge, rects, reqClear)) continue;
+        if (hasOverlapWithOthers(ei, cand)) continue;
+
+        paths[ei] = cand;
+        anyChanged = true;
+        improved = true;
+        break;
+      }
+    }
+  }
+
+  return anyChanged;
+}
+
+/**
+ * Enforce the tapered anti-jitter rule: any turn followed by a turn of the
+ * opposite direction carries a smooth, monotonically decaying cost
+ * (`oppositeTurnJitterCost(jogLen)`). Tightest jitters are addressed first by
+ * collapsing the jog straight (shifting a movable leg or snapping port(s) within
+ * legal H2 bounds), or—when an obstacle genuinely blocks a straight line—widening
+ * the jog along the smooth marginal-gain vs. added-length trade-off.
+ */
+function eliminateOppositeTurnJitters(
+  nodes: PlacedNode[],
+  allEdges: RoutedEdge[],
+  edges: RoutedEdge[],
+  paths: AxisPath[],
+  rects: Rect[],
+): boolean {
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const edgeById = new Map(allEdges.map((e) => [e.id, e]));
+  let anyChanged = false;
+
+  // Weight on added wire length when widening a forced jog; balances the marginal
+  // derivative of `oppositeTurnJitterCost` naturally near ~2 track pitches (~26px).
+  const WIDEN_LEN_WEIGHT = 55;
+
+  const pathJitterCost = (pts: AxisPath): number => {
+    let cost = 0;
+    for (let k = 0; k + 3 < pts.length; k++) {
+      const A = pts[k];
+      const B = pts[k + 1];
+      const C = pts[k + 2];
+      const D = pts[k + 3];
+      const c1 = (B.x - A.x) * (C.y - B.y) - (B.y - A.y) * (C.x - B.x);
+      const c2 = (C.x - B.x) * (D.y - C.y) - (C.y - B.y) * (D.x - C.x);
+      if (c1 * c2 < -0.01) {
+        cost += oppositeTurnJitterCost(Math.hypot(C.x - B.x, C.y - B.y));
+      }
+    }
+    return cost;
+  };
+
+  const pathWireLength = (pts: AxisPath): number => {
+    let len = 0;
+    for (let i = 0; i + 1 < pts.length; i++) {
+      len += Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+    }
+    return len;
+  };
+
+  const pathScore = (pts: AxisPath, lenWeight: number): number =>
+    pathJitterCost(pts) + Math.max(0, pts.length - 2) * BEND_PENALTY + lenWeight * pathWireLength(pts);
+
+  const hasOverlapWithOthers = (edgeIdx: number, cand: AxisPath): boolean => {
+    for (let si = 0; si < cand.length - 1; si++) {
+      const a = cand[si];
+      const b = cand[si + 1];
+      const isH = Math.abs(a.y - b.y) <= EPS;
+      const coord = isH ? (a.y + b.y) * 0.5 : (a.x + b.x) * 0.5;
+      const lo = isH ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
+      const hi = isH ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
+      if (hi - lo <= EPS) continue;
+
+      for (let oi = 0; oi < paths.length; oi++) {
+        if (oi === edgeIdx) continue;
+        const opts = paths[oi];
+        if (!opts || opts.length < 2) continue;
+        for (let osi = 0; osi < opts.length - 1; osi++) {
+          const oa = opts[osi];
+          const ob = opts[osi + 1];
+          const oIsH = Math.abs(oa.y - ob.y) <= EPS;
+          if (oIsH !== isH) continue;
+          const oCoord = isH ? (oa.y + ob.y) * 0.5 : (oa.x + ob.x) * 0.5;
+          if (Math.abs(coord - oCoord) >= 4.5) continue;
+          const oLo = isH ? Math.min(oa.x, ob.x) : Math.min(oa.y, ob.y);
+          const oHi = isH ? Math.max(oa.x, ob.x) : Math.max(oa.y, ob.y);
+          if (Math.min(hi, oHi) - Math.max(lo, oLo) > 1.0) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  const portDirOk = (edge: RoutedEdge, cand: AxisPath): boolean => {
+    if (cand.length < 2) return false;
+    const sDir = normalToDir(edge.sourcePort.outwardNormal);
+    const tOutDir = normalToDir(edge.targetPort.outwardNormal);
+    const dx0 = cand[1].x - cand[0].x;
+    const dy0 = cand[1].y - cand[0].y;
+    const sDot = dx0 * DIR_DX[sDir] + dy0 * DIR_DY[sDir];
+    const minS = cand.length > 2 ? Math.min(MIN_STUB_SRC, 10) : 2;
+    if (sDot < minS - EPS) return false;
+    const n = cand.length;
+    const dx1 = cand[n - 2].x - cand[n - 1].x;
+    const dy1 = cand[n - 2].y - cand[n - 1].y;
+    const tDot = dx1 * DIR_DX[tOutDir] + dy1 * DIR_DY[tOutDir];
+    const minT = cand.length > 2 ? Math.min(MIN_STUB_TGT, 14) : 2;
+    if (tDot < minT - EPS) return false;
+    return true;
+  };
+
+  const portFreeBand = (node: PlacedNode, port: PortAssignment): [number, number] => {
+    const isNS = port.side === "N" || port.side === "S";
+    const sideStart = isNS ? node.x : node.y;
+    const sideLen = isNS ? node.width : node.height;
+    const sidePorts = node.ports
+      .filter((p) => p.side === port.side)
+      .sort((a, b) => (isNS ? a.point.x - b.point.x : a.point.y - b.point.y));
+    const idx = sidePorts.findIndex((p) => p.edgeId === port.edgeId && p.end === port.end);
+    const curC = isNS ? port.point.x : port.point.y;
+    if (idx < 0) return [curC, curC];
+
+    const swCur = edgeById.get(port.edgeId)?.strokeWidth ?? 1.75;
+    const pad = Math.min(8, Math.max(4.5, port.paintedHalfWidth + 2.5));
+    let lo = Math.min(sideStart + pad, curC);
+    let hi = Math.max(sideStart + sideLen - pad, curC);
+
+    if (idx > 0) {
+      const prev = sidePorts[idx - 1];
+      const swPrev = edgeById.get(prev.edgeId)?.strokeWidth ?? 1.75;
+      const req = 3 * Math.max(swPrev, swCur) + prev.paintedHalfWidth + port.paintedHalfWidth + 0.6;
+      const prevC = isNS ? prev.point.x : prev.point.y;
+      lo = Math.max(lo, prevC + Math.min(curC - prevC, req));
+    }
+    if (idx + 1 < sidePorts.length) {
+      const next = sidePorts[idx + 1];
+      const swNext = edgeById.get(next.edgeId)?.strokeWidth ?? 1.75;
+      const req = 3 * Math.max(swCur, swNext) + port.paintedHalfWidth + next.paintedHalfWidth + 0.6;
+      const nextC = isNS ? next.point.x : next.point.y;
+      hi = Math.min(hi, nextC - Math.min(nextC - curC, req));
+    }
+    if (lo > hi) return [curC, curC];
+    return [lo, hi];
+  };
+
+  const applyPortCoord = (node: PlacedNode, port: PortAssignment, coord: number): void => {
+    const isNS = port.side === "N" || port.side === "S";
+    const c = round(coord);
+    const apply = (p: PortAssignment) => {
+      if (isNS) {
+        p.point = { x: c, y: p.point.y };
+        p.normX = Math.max(0.005, Math.min(0.995, (c - node.x) / Math.max(1, node.width)));
+      } else {
+        p.point = { x: p.point.x, y: c };
+        p.normY = Math.max(0.005, Math.min(0.995, (c - node.y) / Math.max(1, node.height)));
+      }
+    };
+    apply(port);
+    const matching = node.ports.find((p) => p.edgeId === port.edgeId && p.end === port.end);
+    if (matching && matching !== port) apply(matching);
+  };
+
+  for (let pass = 0; pass < 3; pass++) {
+    let passChanged = false;
+    // Process edges with highest tapered jitter cost first so tightest jitters claim slack first
+    const edgeOrder = edges
+      .map((_, ei) => ({ ei, cost: paths[ei] ? pathJitterCost(paths[ei]) : 0 }))
+      .filter((r) => r.cost > 1)
+      .sort((a, b) => b.cost - a.cost || a.ei - b.ei);
+
+    for (const { ei } of edgeOrder) {
+      let improved = true;
+      while (improved) {
+        improved = false;
+        const pts = paths[ei];
+        if (!pts || pts.length < 4) break;
+        const edge = edges[ei];
+        const curJitterCost = pathJitterCost(pts);
+        if (curJitterCost <= 1) break;
+
+        // Collect all opposite-turn jogs on this path, highest jitter cost first
+        const jogs: Array<{ k: number; jogLen: number; cost: number }> = [];
+        for (let k = 0; k + 3 < pts.length; k++) {
+          const A = pts[k];
+          const B = pts[k + 1];
+          const C = pts[k + 2];
+          const D = pts[k + 3];
+          const c1 = (B.x - A.x) * (C.y - B.y) - (B.y - A.y) * (C.x - B.x);
+          const c2 = (C.x - B.x) * (D.y - C.y) - (C.y - B.y) * (D.x - C.x);
+          if (c1 * c2 >= -0.01) continue;
+          const jogLen = Math.hypot(C.x - B.x, C.y - B.y);
+          const cost = oppositeTurnJitterCost(jogLen);
+          if (cost > 1) jogs.push({ k, jogLen, cost });
+        }
+        jogs.sort((a, b) => b.cost - a.cost || a.k - b.k);
+
+        for (const { k, jogLen } of jogs) {
+          const A = pts[k];
+          const B = pts[k + 1];
+          const C = pts[k + 2];
+
+          const s0H = Math.abs(A.y - B.y) <= EPS;
+          const coord0 = s0H ? A.y : A.x;
+          const coord2 = s0H ? C.y : C.x;
+
+          const tryCommit = (
+            rawCand: AxisPath,
+            lenWeight: number,
+            srcShift?: number,
+            tgtShift?: number,
+          ): boolean => {
+            const cand = simplifyPath(rawCand);
+            if (!isAxisAligned(cand) || pathHasSelfIntersection(cand)) return false;
+            if (pathScore(cand, lenWeight) >= pathScore(pts, lenWeight) - 25) return false;
+            if (!portDirOk(edge, cand)) return false;
+        const reqClear = pathClearOfNodes(pts, edge, rects, MIN_NODE_CLEARANCE)
+          ? MIN_NODE_CLEARANCE
+          : 0.5;
+        if (!pathClearOfNodes(cand, edge, rects, reqClear)) return false;
+            if (hasOverlapWithOthers(ei, cand)) return false;
+
+            if (srcShift !== undefined) {
+              const sNode = nodeById.get(edge.sourceId);
+              if (sNode) applyPortCoord(sNode, edge.sourcePort, srcShift);
+            }
+            if (tgtShift !== undefined) {
+              const tNode = nodeById.get(edge.targetId);
+              if (tNode) applyPortCoord(tNode, edge.targetPort, tgtShift);
+            }
+            paths[ei] = cand;
+            anyChanged = true;
+            passChanged = true;
+            improved = true;
+            return true;
+          };
+
+          // 1. Interior segment collapse: align movable s2 onto s0, or movable s0 onto s2
+          if (k + 3 < pts.length - 1) {
+            const cand = pts.map((pt) => ({ ...pt }));
+            if (s0H) {
+              cand[k + 2].y = coord0;
+              cand[k + 3].y = coord0;
+            } else {
+              cand[k + 2].x = coord0;
+              cand[k + 3].x = coord0;
+            }
+            if (tryCommit(cand, 1)) break;
+          }
+          if (k > 0) {
+            const cand = pts.map((pt) => ({ ...pt }));
+            if (s0H) {
+              cand[k].y = coord2;
+              cand[k + 1].y = coord2;
+            } else {
+              cand[k].x = coord2;
+              cand[k + 1].x = coord2;
+            }
+            if (tryCommit(cand, 1)) break;
+          }
+
+          // 2. Port-attached collapse within legal H2 port bounds
+          const sNode = nodeById.get(edge.sourceId);
+          const tNode = nodeById.get(edge.targetId);
+
+          if (k === 0 && pts.length === 4 && sNode && tNode) {
+            const [loS, hiS] = portFreeBand(sNode, edge.sourcePort);
+            const [loT, hiT] = portFreeBand(tNode, edge.targetPort);
+            const lo = Math.max(loS, loT);
+            const hi = Math.min(hiS, hiT);
+            if (lo <= hi + 1e-3) {
+              const mid = round(Math.max(lo, Math.min(hi, 0.5 * (coord0 + coord2))));
+              const tries = [mid, round(Math.max(lo, Math.min(hi, coord2))), round(Math.max(lo, Math.min(hi, coord0)))];
+              let committed = false;
+              for (const c of tries) {
+                const p0 = s0H ? { x: pts[0].x, y: c } : { x: c, y: pts[0].y };
+                const p3 = s0H ? { x: pts[3].x, y: c } : { x: c, y: pts[3].y };
+                if (tryCommit([p0, p3], 1, c, c)) {
+                  committed = true;
+                  break;
+                }
+              }
+              if (committed) break;
+            }
+          }
+
+          if (k === 0 && pts.length >= 5 && sNode) {
+            const [loS, hiS] = portFreeBand(sNode, edge.sourcePort);
+            if (coord2 >= loS - 1e-3 && coord2 <= hiS + 1e-3) {
+              const c = round(Math.max(loS, Math.min(hiS, coord2)));
+              const cand = pts.map((pt) => ({ ...pt }));
+              if (s0H) {
+                cand[0].y = c;
+                cand[1].y = c;
+              } else {
+                cand[0].x = c;
+                cand[1].x = c;
+              }
+              if (tryCommit(cand, 1, c, undefined)) break;
+            }
+          }
+
+          if (k + 3 === pts.length - 1 && pts.length >= 5 && tNode) {
+            const [loT, hiT] = portFreeBand(tNode, edge.targetPort);
+            if (coord0 >= loT - 1e-3 && coord0 <= hiT + 1e-3) {
+              const c = round(Math.max(loT, Math.min(hiT, coord0)));
+              const cand = pts.map((pt) => ({ ...pt }));
+              if (s0H) {
+                cand[k + 2].y = c;
+                cand[k + 3].y = c;
+              } else {
+                cand[k + 2].x = c;
+                cand[k + 3].x = c;
+              }
+              if (tryCommit(cand, 1, undefined, c)) break;
+            }
+          }
+
+          // 3. If collapsing straight is blocked by an obstacle or parallel track,
+          // smoothly test candidate wider steps (evaluated against the tapered
+          // marginal jitter reduction vs. WIDEN_LEN_WEIGHT * added wire length).
+          const sign = coord2 >= coord0 ? 1 : -1;
+          const widenTargets = [
+            OPPOSITE_TURN_REF_LEN * 1.9,
+            OPPOSITE_TURN_REF_LEN * 1.45,
+            OPPOSITE_TURN_REF_LEN * 1.15,
+          ].filter((w) => w > jogLen + 2.5);
+
+          let widened = false;
+          for (const want of widenTargets) {
+            if (k + 3 < pts.length - 1) {
+              const targetC = round(coord0 + sign * want);
+              const cand = pts.map((pt) => ({ ...pt }));
+              if (s0H) {
+                cand[k + 2].y = targetC;
+                cand[k + 3].y = targetC;
+              } else {
+                cand[k + 2].x = targetC;
+                cand[k + 3].x = targetC;
+              }
+              if (tryCommit(cand, WIDEN_LEN_WEIGHT)) {
+                widened = true;
+                break;
+              }
+            }
+            if (k > 0) {
+              const targetC = round(coord2 - sign * want);
+              const cand = pts.map((pt) => ({ ...pt }));
+              if (s0H) {
+                cand[k].y = targetC;
+                cand[k + 1].y = targetC;
+              } else {
+                cand[k].x = targetC;
+                cand[k + 1].x = targetC;
+              }
+              if (tryCommit(cand, WIDEN_LEN_WEIGHT)) {
+                widened = true;
+                break;
+              }
+            }
+            if (k === 0 && pts.length === 4 && sNode && tNode) {
+              const [loS, hiS] = portFreeBand(sNode, edge.sourcePort);
+              const [loT, hiT] = portFreeBand(tNode, edge.targetPort);
+              const candS = round(coord2 - sign * want);
+              if (candS >= loS - 1e-3 && candS <= hiS + 1e-3) {
+                const c = round(Math.max(loS, Math.min(hiS, candS)));
+                const cand = pts.map((pt) => ({ ...pt }));
+                if (s0H) {
+                  cand[0].y = c;
+                  cand[1].y = c;
+                } else {
+                  cand[0].x = c;
+                  cand[1].x = c;
+                }
+                if (tryCommit(cand, WIDEN_LEN_WEIGHT, c, undefined)) {
+                  widened = true;
+                  break;
+                }
+              }
+              const candT = round(coord0 + sign * want);
+              if (candT >= loT - 1e-3 && candT <= hiT + 1e-3) {
+                const c = round(Math.max(loT, Math.min(hiT, candT)));
+                const cand = pts.map((pt) => ({ ...pt }));
+                if (s0H) {
+                  cand[2].y = c;
+                  cand[3].y = c;
+                } else {
+                  cand[2].x = c;
+                  cand[3].x = c;
+                }
+                if (tryCommit(cand, WIDEN_LEN_WEIGHT, undefined, c)) {
+                  widened = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (widened) break;
+        }
+      }
+    }
+    if (!passChanged) break;
+  }
+
+  return anyChanged;
 }
 
 /** Recompute world bounding box covering all nodes and orthogonal edges. */
@@ -2653,29 +4234,14 @@ export function orthogonalWaypoints(edge: RoutedEdge, nodes: PlacedNode[]): Poin
   return fallback.slice(1, -1);
 }
 
-/** Produce a copy of the layout with every non-self edge routed orthogonally without overlap. */
-export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
-  const hasNonSelf = result.edges.some((e) => e.sourceId !== e.targetId);
-  if (!hasNonSelf) return result;
-
-  const rects = result.nodes.map(rectOf);
-
-  // Stage 0: Align facing opposite-side ports cleanly so directly facing nodes
-  // connect with 0-bend straight lines instead of tiny unnecessary jogs.
-  const aligned = alignOrthogonalPorts(result.nodes, result.edges, rects);
-
-  const nonSelfIndices: number[] = [];
-  const nonSelfEdges: RoutedEdge[] = [];
-  for (let i = 0; i < aligned.edges.length; i++) {
-    const e = aligned.edges[i];
-    if (e.sourceId !== e.targetId) {
-      nonSelfIndices.push(i);
-      nonSelfEdges.push(e);
-    }
-  }
-  if (nonSelfEdges.length === 0) return result;
-
-  const { baseXs, baseYs } = buildStructuralGrid(rects);
+/** Run Stage 1 (1A direct + 1B coherent Z-bundles + 1B.5 U-shapes + 1C A*) on aligned non-self edges. */
+function runStage1Routing(
+  nonSelfEdges: RoutedEdge[],
+  rects: Rect[],
+  baseXs: number[],
+  baseYs: number[],
+  crossingPenalty = CROSSING_PENALTY,
+): AxisPath[] {
   const stage1State: Stage1State = { hSegs: [], vSegs: [] };
   const paths: AxisPath[] = new Array(nonSelfEdges.length);
 
@@ -2746,10 +4312,6 @@ export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
       }
       const candCoords = insertSortedUnique(gridLines, extraCoords, 4.0);
 
-      // Score each candidate corridor by:
-      //  1. Maximum number of bundle siblings that clear all nodes on it
-      //  2. Full node clearance margin
-      //  3. Minimal crossings & fixed-port conflicts + balanced wall clearance + proximity to bundleMid
       let bestCoord: number | null = null;
       let bestClearCount = 0;
       let bestScore = Infinity;
@@ -2788,19 +4350,13 @@ export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
             const hi = Math.max(a.x, b.x);
             for (const vs of stage1State.vSegs) {
               if (vs.x > lo + EPS && vs.x < hi - EPS && y > vs.lo + EPS && y < vs.hi - EPS) {
-                // Crossing another track is far worse than a detour: prefer
-                // an extra bend over drawing through an existing line.
                 cost += 400;
               }
             }
             if (isFixedSeg) {
               for (const hs of stage1State.hSegs) {
-                if (
-                  hs.fixed &&
-                  Math.abs(hs.y - y) < MIN_TRACK_GAP &&
-                  paddedIntervalsOverlap(lo, hi, hs.lo, hs.hi, ENDPOINT_PAD)
-                ) {
-                  cost += 600;
+                if (hs.fixed && paddedIntervalsOverlap(lo, hi, hs.lo, hs.hi, ENDPOINT_PAD)) {
+                  cost += fixedWireProximityCost(Math.abs(hs.y - y), 600);
                 }
               }
             }
@@ -2815,12 +4371,8 @@ export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
             }
             if (isFixedSeg) {
               for (const vs of stage1State.vSegs) {
-                if (
-                  vs.fixed &&
-                  Math.abs(vs.x - x) < MIN_TRACK_GAP &&
-                  paddedIntervalsOverlap(lo, hi, vs.lo, vs.hi, ENDPOINT_PAD)
-                ) {
-                  cost += 600;
+                if (vs.fixed && paddedIntervalsOverlap(lo, hi, vs.lo, vs.hi, ENDPOINT_PAD)) {
+                  cost += fixedWireProximityCost(Math.abs(vs.x - x), 600);
                 }
               }
             }
@@ -2829,37 +4381,44 @@ export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
         return cost;
       };
 
-      for (const margin of [NODE_CLEARANCE, MIN_NODE_CLEARANCE]) {
-        for (const c of candCoords) {
-          let clearCount = 0;
-          let firstClear = -1;
-          let interactionSum = 0;
-          for (const i of idxs) {
-            const cand = buildZCandidate(nonSelfEdges[i], c);
-            if (cand && pathClearOfNodes(cand, nonSelfEdges[i], rects, margin)) {
-              clearCount++;
-              if (firstClear < 0) firstClear = i;
-              interactionSum += candidateInteractionCost(cand);
-            }
-          }
-          if (clearCount === 0) continue;
-          const wallDist = corridorWallDistance(c, firstClear);
-          const neededHalf = idxs.length * PREFERRED_TRACK_GAP * 0.5 + NODE_CLEARANCE;
-          // Strongly penalize corridors that hug a node wall when spacious open corridors exist
-          const wallPenalty = wallDist < neededHalf ? (neededHalf - wallDist) * 4 : 0;
-          const candScore = Math.abs(c - bundleMid) + wallPenalty + interactionSum / clearCount;
-          if (
-            clearCount > bestClearCount ||
-            (clearCount === bestClearCount && margin > bestMargin) ||
-            (clearCount === bestClearCount && margin === bestMargin && candScore < bestScore)
-          ) {
-            bestClearCount = clearCount;
-            bestCoord = c;
-            bestScore = candScore;
-            bestMargin = margin;
+      for (const c of candCoords) {
+        let clearCount = 0;
+        let firstClear = -1;
+        let interactionSum = 0;
+        for (const i of idxs) {
+          const cand = buildZCandidate(nonSelfEdges[i], c);
+          if (cand && pathClearOfNodes(cand, nonSelfEdges[i], rects, MIN_NODE_CLEARANCE)) {
+            clearCount++;
+            if (firstClear < 0) firstClear = i;
+            interactionSum += candidateInteractionCost(cand);
           }
         }
-        if (bestClearCount === idxs.length) break;
+        if (clearCount === 0) continue;
+        const wallDist = corridorWallDistance(c, firstClear);
+        const neededHalf = idxs.length * PREFERRED_TRACK_GAP * 0.5 + NODE_CLEARANCE;
+        const wallPenalty = wallDist < neededHalf ? (neededHalf - wallDist) * 4 : 0;
+        // Smooth wall-proximity penalty between MIN_NODE_CLEARANCE and NODE_CLEARANCE
+        // instead of a lexicographic cliff between 13.9px and 14.0px!
+        const tightMarginPenalty =
+          wallDist < NODE_CLEARANCE
+            ? 180 *
+              Math.pow(
+                (NODE_CLEARANCE - Math.max(MIN_NODE_CLEARANCE, wallDist)) /
+                  Math.max(1, NODE_CLEARANCE - MIN_NODE_CLEARANCE),
+                2,
+              )
+            : 0;
+        const candScore =
+          Math.abs(c - bundleMid) + wallPenalty + tightMarginPenalty + interactionSum / clearCount;
+        if (
+          clearCount > bestClearCount ||
+          (clearCount === bestClearCount && candScore < bestScore)
+        ) {
+          bestClearCount = clearCount;
+          bestCoord = c;
+          bestScore = candScore;
+          bestMargin = MIN_NODE_CLEARANCE;
+        }
       }
 
       if (bestCoord !== null) {
@@ -2916,11 +4475,31 @@ export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
     stillRemaining.push(i);
   }
 
-  // Stage 1C: General obstacle-aware directional A* for all remaining edges
-  // Sort deterministically by Manhattan distance ascending (short local detours first)
+  // Stage 1C: General obstacle-aware directional A* for all remaining edges.
+  // Group siblings sharing the same (pair, srcSide, tgtSide) so multi-edge
+  // perpendicular bundles route consecutively from innermost to outermost.
+  const remBundleSize = new Map<string, number>();
+  const remBundleKey = (e: RoutedEdge) => {
+    const aFirst = e.sourceId < e.targetId;
+    const nA = aFirst ? e.sourceId : e.targetId;
+    const nB = aFirst ? e.targetId : e.sourceId;
+    const sA = aFirst ? e.sourcePort.side : e.targetPort.side;
+    const sB = aFirst ? e.targetPort.side : e.sourcePort.side;
+    return `${nA}\0${sA}\0${nB}\0${sB}`;
+  };
+  for (const idx of stillRemaining) {
+    const k = remBundleKey(nonSelfEdges[idx]);
+    remBundleSize.set(k, (remBundleSize.get(k) ?? 0) + 1);
+  }
   stillRemaining.sort((ia, ib) => {
     const ea = nonSelfEdges[ia];
     const eb = nonSelfEdges[ib];
+    const ka = remBundleKey(ea);
+    const kb = remBundleKey(eb);
+    const sa = remBundleSize.get(ka) ?? 1;
+    const sb = remBundleSize.get(kb) ?? 1;
+    if (sa !== sb) return sb - sa;
+    if (ka !== kb) return ka.localeCompare(kb);
     const da =
       Math.abs(ea.sourcePort.point.x - ea.targetPort.point.x) +
       Math.abs(ea.sourcePort.point.y - ea.targetPort.point.y);
@@ -2930,24 +4509,1216 @@ export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
     return da - db || ea.id.localeCompare(eb.id);
   });
 
+  const countPathCrossings = (cand: AxisPath): number => {
+    let x = 0;
+    for (let si = 1; si < cand.length; si++) {
+      const a = cand[si - 1];
+      const b = cand[si];
+      if (Math.abs(a.y - b.y) <= EPS) {
+        const y = (a.y + b.y) * 0.5;
+        const lo = Math.min(a.x, b.x);
+        const hi = Math.max(a.x, b.x);
+        for (const vs of stage1State.vSegs) {
+          if (vs.x > lo + EPS && vs.x < hi - EPS && y > vs.lo + EPS && y < vs.hi - EPS) x++;
+        }
+      } else if (Math.abs(a.x - b.x) <= EPS) {
+        const xv = (a.x + b.x) * 0.5;
+        const lo = Math.min(a.y, b.y);
+        const hi = Math.max(a.y, b.y);
+        for (const hs of stage1State.hSegs) {
+          if (hs.y > lo + EPS && hs.y < hi - EPS && xv > hs.lo + EPS && xv < hs.hi - EPS) x++;
+        }
+      }
+    }
+    return x;
+  };
+
+  // Project a sibling edge onto an already-routed representative spine path
+  // sharing the same (pair, srcSide, tgtSide) bundle so all siblings share one
+  // coherent corridor topology and fan out cleanly in Stage 2 without braiding.
+  const projectSiblingOntoSpine = (
+    sib: RoutedEdge,
+    rep: RoutedEdge,
+    repPath: AxisPath,
+  ): AxisPath | null => {
+    const spine = sib.sourceId === rep.sourceId ? repPath : [...repPath].reverse();
+    if (spine.length < 3) return null;
+    const S = sib.sourcePort.point;
+    const T = sib.targetPort.point;
+    const m = spine.length - 1;
+    let cand: Point2D[];
+    if (m === 2) {
+      const firstH = Math.abs(spine[0].y - spine[1].y) <= EPS;
+      cand = firstH ? [S, { x: T.x, y: S.y }, T] : [S, { x: S.x, y: T.y }, T];
+    } else {
+      const firstH = Math.abs(spine[0].y - spine[1].y) <= EPS;
+      const lastH = Math.abs(spine[m - 1].y - spine[m].y) <= EPS;
+      const p1 = firstH ? { x: spine[1].x, y: S.y } : { x: S.x, y: spine[1].y };
+      const pm1 = lastH ? { x: spine[m - 1].x, y: T.y } : { x: T.x, y: spine[m - 1].y };
+      cand = [S, p1, ...spine.slice(2, m - 1), pm1, T];
+    }
+    const simp = simplifyPath(cand);
+    if (simp.length < 2 || !isAxisAligned(simp) || pathHasSelfIntersection(simp)) return null;
+    // Verify exit and entry directions match outward normals (no backwards stabbing!)
+    const sDir = normalToDir(sib.sourcePort.outwardNormal);
+    const tOutDir = normalToDir(sib.targetPort.outwardNormal);
+    const sDot = (simp[1].x - simp[0].x) * DIR_DX[sDir] + (simp[1].y - simp[0].y) * DIR_DY[sDir];
+    const n = simp.length;
+    const tDot =
+      (simp[n - 2].x - simp[n - 1].x) * DIR_DX[tOutDir] +
+      (simp[n - 2].y - simp[n - 1].y) * DIR_DY[tOutDir];
+    if (sDot < 4 || tDot < 4) return null;
+    if (!pathClearOfNodes(simp, sib, rects, MIN_NODE_CLEARANCE)) return null;
+    // Ensure every shared interior segment has enough corridor room for the bundle
+    // to fan out in Stage 2 without compressing below parallel spacing / collinearity.
+    const bCount = remBundleSize.get(remBundleKey(sib)) ?? 1;
+    const minCorridorW = Math.max(MIN_TRACK_GAP, (bCount - 1) * MIN_TRACK_GAP + 4);
+    for (let si = 1; si < simp.length - 2; si++) {
+      const a = simp[si];
+      const b = simp[si + 1];
+      const segH = Math.abs(a.y - b.y) <= EPS;
+      if (segH) {
+        const y = (a.y + b.y) * 0.5;
+        const lo = Math.min(a.x, b.x);
+        const hi = Math.max(a.x, b.x);
+        let topWall = -Infinity;
+        let botWall = Infinity;
+        for (const r of rects) {
+          if (r.right + MIN_NODE_CLEARANCE > lo && r.left - MIN_NODE_CLEARANCE < hi) {
+            if (r.bottom <= y + EPS && r.bottom > topWall) topWall = r.bottom;
+            if (r.top >= y - EPS && r.top < botWall) botWall = r.top;
+          }
+        }
+        if (Number.isFinite(topWall) && Number.isFinite(botWall)) {
+          const avail = botWall - topWall - 2 * MIN_NODE_CLEARANCE;
+          if (avail < minCorridorW) return null;
+        }
+      } else {
+        const x = (a.x + b.x) * 0.5;
+        const lo = Math.min(a.y, b.y);
+        const hi = Math.max(a.y, b.y);
+        let leftWall = -Infinity;
+        let rightWall = Infinity;
+        for (const r of rects) {
+          if (r.bottom + MIN_NODE_CLEARANCE > lo && r.top - MIN_NODE_CLEARANCE < hi) {
+            if (r.right <= x + EPS && r.right > leftWall) leftWall = r.right;
+            if (r.left >= x - EPS && r.left < rightWall) rightWall = r.left;
+          }
+        }
+        if (Number.isFinite(leftWall) && Number.isFinite(rightWall)) {
+          const avail = rightWall - leftWall - 2 * MIN_NODE_CLEARANCE;
+          if (avail < minCorridorW) return null;
+        }
+      }
+    }
+    return simp;
+  };
+
+  // Remember the first successfully routed representative path per bundle key
+  const bundleSpine = new Map<string, { edge: RoutedEdge; path: AxisPath }>();
+  for (let i = 0; i < nonSelfEdges.length; i++) {
+    if (paths[i]) {
+      const k = remBundleKey(nonSelfEdges[i]);
+      if (!bundleSpine.has(k)) {
+        bundleSpine.set(k, { edge: nonSelfEdges[i], path: paths[i] });
+      }
+    }
+  }
+
   for (const i of stillRemaining) {
     const e = nonSelfEdges[i];
+    const bKey = remBundleKey(e);
+    const existingSpine = bundleSpine.get(bKey);
+    if (existingSpine) {
+      const projected = projectSiblingOntoSpine(e, existingSpine.edge, existingSpine.path);
+      if (projected) {
+        paths[i] = projected;
+        recordStage1Path(e.id, projected, stage1State);
+        continue;
+      }
+    }
     let routed: AxisPath | null = null;
     for (const m of [NODE_CLEARANCE, MIN_NODE_CLEARANCE, 2, 0]) {
-      routed = routeWithAStar(e, rects, baseXs, baseYs, stage1State, m);
-      if (routed && isAxisAligned(routed)) break;
+      const cand = routeWithAStar(e, rects, baseXs, baseYs, stage1State, m, crossingPenalty);
+      if (cand && isAxisAligned(cand) && pathClearOfNodes(cand, e, rects, 0.25)) {
+        if (!routed) {
+          routed = cand;
+          // If the full-clearance route suffers heavy crossings (>= 3), also test
+          // MIN_NODE_CLEARANCE (6px) in case a slightly tighter corridor eliminates them!
+          if (m === NODE_CLEARANCE && countPathCrossings(cand) >= 3) {
+            continue;
+          }
+          break;
+        } else {
+          const oldX = countPathCrossings(routed);
+          const newX = countPathCrossings(cand);
+          if (newX + 2 <= oldX) {
+            routed = cand;
+          }
+          break;
+        }
+      }
     }
-    if (!routed || !isAxisAligned(routed)) {
+    if (!routed) {
       const start = e.sourcePort.point;
       const end = e.targetPort.point;
-      routed = simplifyPath(
+      const c1 = simplifyPath(
         isHorizDir(normalToDir(e.sourcePort.outwardNormal))
           ? [start, { x: end.x, y: start.y }, end]
           : [start, { x: start.x, y: end.y }, end],
       );
+      const c2 = simplifyPath(
+        isHorizDir(normalToDir(e.sourcePort.outwardNormal))
+          ? [start, { x: start.x, y: end.y }, end]
+          : [start, { x: end.x, y: start.y }, end],
+      );
+      if (pathClearOfNodes(c1, e, rects, 0.25)) routed = c1;
+      else if (pathClearOfNodes(c2, e, rects, 0.25)) routed = c2;
+      else routed = c1;
     }
     paths[i] = routed;
     recordStage1Path(e.id, routed, stage1State);
+    if (!bundleSpine.has(bKey)) {
+      bundleSpine.set(bKey, { edge: e, path: routed });
+    }
+  }
+
+  return paths;
+}
+
+/** Count exact orthogonal H-vs-V crossings and total bends for a Stage-1 path set. */
+function measureStage1Quality(paths: AxisPath[]): { crossings: number; bends: number } {
+  const hSegs: Array<{ ei: number; y: number; lo: number; hi: number }> = [];
+  const vSegs: Array<{ ei: number; x: number; lo: number; hi: number }> = [];
+  let bends = 0;
+  for (let ei = 0; ei < paths.length; ei++) {
+    const pts = paths[ei];
+    if (!pts || pts.length < 2) continue;
+    bends += Math.max(0, pts.length - 2);
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      if (Math.abs(a.y - b.y) <= EPS) {
+        hSegs.push({ ei, y: (a.y + b.y) * 0.5, lo: Math.min(a.x, b.x), hi: Math.max(a.x, b.x) });
+      } else if (Math.abs(a.x - b.x) <= EPS) {
+        vSegs.push({ ei, x: (a.x + b.x) * 0.5, lo: Math.min(a.y, b.y), hi: Math.max(a.y, b.y) });
+      }
+    }
+  }
+  let crossings = 0;
+  for (const h of hSegs) {
+    for (const v of vSegs) {
+      if (h.ei === v.ei) continue;
+      if (v.x > h.lo + 1 && v.x < h.hi - 1 && h.y > v.lo + 1 && h.y < v.hi - 1) {
+        crossings++;
+      }
+    }
+  }
+  return { crossings, bends };
+}
+
+/**
+ * Stage 1.5: Exact post-routing port-order refinement.
+ * Using each wire's actual obstacle-routed stub length (`actualDistOut`) and
+ * first/last perpendicular turn coordinate (`approachAlong`), reorder port
+ * bundles along any node face where swapping strictly eliminates local
+ * orthogonal stub-vs-bar crossings (e.g. placing lower-corridor wires on inner
+ * slots and higher-corridor wires on outer slots so nested L/Z turns never cross).
+ */
+function refinePortOrderFromRoutedPaths(
+  alignedNodes: PlacedNode[],
+  alignedEdges: RoutedEdge[],
+  nonSelfEdges: RoutedEdge[],
+  paths: AxisPath[],
+): boolean {
+  const pathByEdgeId = new Map<string, AxisPath>();
+  for (let i = 0; i < nonSelfEdges.length; i++) {
+    pathByEdgeId.set(nonSelfEdges[i].id, paths[i]);
+  }
+  const edgeById = new Map<string, RoutedEdge>();
+  for (const e of alignedEdges) edgeById.set(e.id, e);
+
+  let anyReordered = false;
+
+  for (const node of alignedNodes) {
+    for (const side of ["N", "S", "E", "W"] as Side[]) {
+      const isNS = side === "N" || side === "S";
+      const sortedList = node.ports
+        .filter((p) => p.side === side)
+        .sort((a, b) => (isNS ? a.point.x - b.point.x : a.point.y - b.point.y));
+      if (sortedList.length < 2) continue;
+
+      const origSlots = sortedList.map((p) => (isNS ? p.point.x : p.point.y));
+
+      interface RoutedSideBundle {
+        key: string;
+        ports: PortAssignment[];
+        meanApproach: number;
+        meanStubLen: number;
+      }
+
+      const bundleMap = new Map<
+        string,
+        { ports: PortAssignment[]; appSum: number; stubSum: number; firstIdx: number }
+      >();
+
+      for (let i = 0; i < sortedList.length; i++) {
+        const p = sortedList[i];
+        const edge = edgeById.get(p.edgeId);
+        const opp = edge ? (p.end === "source" ? edge.targetPort : edge.sourcePort) : null;
+        const bKey = opp ? `${opp.nodeId}\0${opp.side}` : `self:${p.edgeId}`;
+        const pts = pathByEdgeId.get(p.edgeId);
+
+        let approach = origSlots[i];
+        let stubLen = 0;
+        if (pts && pts.length >= 2) {
+          const isSrc = p.end === "source";
+          const p0 = isSrc ? pts[0] : pts[pts.length - 1];
+          const p1 = isSrc ? pts[1] : pts[pts.length - 2];
+          stubLen = isNS ? Math.abs(p1.y - p0.y) : Math.abs(p1.x - p0.x);
+          if (pts.length >= 3) {
+            const p2 = isSrc ? pts[2] : pts[pts.length - 3];
+            approach = isNS ? p2.x : p2.y;
+          } else {
+            approach = isNS ? p1.x : p1.y;
+          }
+        }
+
+        let rec = bundleMap.get(bKey);
+        if (!rec) {
+          rec = { ports: [], appSum: 0, stubSum: 0, firstIdx: i };
+          bundleMap.set(bKey, rec);
+        }
+        rec.ports.push(p);
+        rec.appSum += approach;
+        rec.stubSum += stubLen;
+      }
+
+      const bundles: RoutedSideBundle[] = [...bundleMap.entries()]
+        .sort((a, b) => a[1].firstIdx - b[1].firstIdx)
+        .map(([key, r]) => ({
+          key,
+          ports: r.ports,
+          meanApproach: r.appSum / r.ports.length,
+          meanStubLen: r.stubSum / r.ports.length,
+        }));
+      if (bundles.length < 2) continue;
+
+      const pairCross = (
+        u: RoutedSideBundle,
+        s1: number,
+        v: RoutedSideBundle,
+        s2: number,
+      ): number => {
+        const uX = u.meanApproach;
+        const vX = v.meanApproach;
+        const uD = u.meanStubLen;
+        const vD = v.meanStubLen;
+        if (uX > s2 + 1 && vX < s1 - 1) return 2;
+        let c = 0;
+        if (uX > s2 + 1 && uD < vD - 1) c++;
+        if (vX < s1 - 1 && vD < uD - 1) c++;
+        if (Math.abs(uD - vD) <= 4 && uX > vX + 1) c++;
+        return c;
+      };
+
+      const evalOrder = (order: RoutedSideBundle[]): { cross: number; wireLen: number } => {
+        const slotMeans = new Float64Array(order.length);
+        let pos = 0;
+        for (let i = 0; i < order.length; i++) {
+          const len = order[i].ports.length;
+          let sum = 0;
+          for (let t = 0; t < len; t++) sum += origSlots[pos + t];
+          slotMeans[i] = sum / Math.max(1, len);
+          pos += len;
+        }
+        let cross = 0;
+        let wireLen = 0;
+        for (let i = 0; i < order.length; i++) {
+          wireLen += Math.abs(order[i].meanApproach - slotMeans[i]) * order[i].ports.length;
+          for (let j = i + 1; j < order.length; j++) {
+            const pc = pairCross(order[i], slotMeans[i], order[j], slotMeans[j]);
+            if (pc > 0) cross += pc * order[i].ports.length * order[j].ports.length;
+          }
+        }
+        return { cross, wireLen };
+      };
+
+      const initialEval = evalOrder(bundles);
+      if (initialEval.cross === 0) continue;
+
+      let curEval = initialEval;
+      let improved = true;
+      let guard = 0;
+      while (improved && guard++ < 40) {
+        improved = false;
+        let bestEval = curEval;
+        let bestMove: { kind: "swap" | "move"; i: number; j: number } | null = null;
+        const m = bundles.length;
+        for (let i = 0; i < m; i++) {
+          for (let j = i + 1; j < m; j++) {
+            const tmp = bundles[i];
+            bundles[i] = bundles[j];
+            bundles[j] = tmp;
+            const ev = evalOrder(bundles);
+            bundles[j] = bundles[i];
+            bundles[i] = tmp;
+            if (
+              ev.cross < bestEval.cross ||
+              (ev.cross === bestEval.cross && ev.wireLen < bestEval.wireLen - 0.5)
+            ) {
+              bestEval = ev;
+              bestMove = { kind: "swap", i, j };
+            }
+          }
+        }
+        if (m <= 12) {
+          for (let i = 0; i < m; i++) {
+            for (let j = 0; j < m; j++) {
+              if (i === j || j === i + 1) continue;
+              const cand = [...bundles];
+              const [item] = cand.splice(i, 1);
+              cand.splice(j > i ? j - 1 : j, 0, item);
+              const ev = evalOrder(cand);
+              if (
+                ev.cross < bestEval.cross ||
+                (ev.cross === bestEval.cross && ev.wireLen < bestEval.wireLen - 0.5)
+              ) {
+                bestEval = ev;
+                bestMove = { kind: "move", i, j };
+              }
+            }
+          }
+        }
+        if (bestMove) {
+          if (bestMove.kind === "swap") {
+            const tmp = bundles[bestMove.i];
+            bundles[bestMove.i] = bundles[bestMove.j];
+            bundles[bestMove.j] = tmp;
+          } else {
+            const [item] = bundles.splice(bestMove.i, 1);
+            bundles.splice(bestMove.j > bestMove.i ? bestMove.j - 1 : bestMove.j, 0, item);
+          }
+          curEval = bestEval;
+          improved = true;
+        }
+      }
+
+      if (curEval.cross < initialEval.cross) {
+        const reordered = bundles.flatMap((b) => b.ports);
+        for (let i = 0; i < reordered.length; i++) {
+          const p = reordered[i];
+          const coord = origSlots[i];
+          if (isNS) {
+            p.point.x = coord;
+            p.normX = Math.max(0.005, Math.min(0.995, (coord - node.x) / Math.max(1, node.width)));
+          } else {
+            p.point.y = coord;
+            p.normY = Math.max(0.005, Math.min(0.995, (coord - node.y) / Math.max(1, node.height)));
+          }
+        }
+        anyReordered = true;
+      }
+    }
+  }
+
+  return anyReordered;
+}
+
+export interface OrthogonalRoutingOptions {
+  showEdgeLabels?: boolean;
+  measureTextWidth?: (text: string, fontSize: number) => number;
+}
+
+/**
+ * Orthogonal-native edge label placement.
+ *
+ * Places labels along the longest unobstructed horizontal (preferred) or
+ * vertical straight segment of each orthogonal polyline, staggering candidate
+ * positions along parallel buses so labels never overlap nodes, bends,
+ * arrowheads, or each other. Computes exact maxGraph `relativePos` in [-1, 1]
+ * so maxGraph renders every pill at the validated coordinate instead of the
+ * blind geometric midpoint.
+ */
+function placeOrthogonalEdgeLabels(
+  edges: RoutedEdge[],
+  paths: AxisPath[],
+  rects: Rect[],
+  measureTextWidth?: (text: string, fontSize: number) => number,
+): Array<EdgeLabelPlacement | null> {
+  const placedRects: Rect2D[] = [];
+  const results: Array<EdgeLabelPlacement | null> = new Array(edges.length).fill(null);
+
+  interface PolySeg {
+    edgeIdx: number;
+    orient: "H" | "V";
+    a: Point2D;
+    b: Point2D;
+    len: number;
+    s0: number;
+    s1: number;
+  }
+
+  const allSegs: PolySeg[] = [];
+  const segsByEdge: PolySeg[][] = [];
+  const totalLenByEdge: number[] = [];
+
+  for (let ei = 0; ei < edges.length; ei++) {
+    const pts = paths[ei];
+    const segs: PolySeg[] = [];
+    let acc = 0;
+    if (pts && pts.length >= 2) {
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const len = Math.hypot(b.x - a.x, b.y - a.y);
+        if (len < 0.5) continue;
+        const orient: "H" | "V" = Math.abs(b.y - a.y) <= Math.abs(b.x - a.x) ? "H" : "V";
+        const seg: PolySeg = { edgeIdx: ei, orient, a, b, len, s0: acc, s1: acc + len };
+        segs.push(seg);
+        allSegs.push(seg);
+        acc += len;
+      }
+    }
+    segsByEdge.push(segs);
+    totalLenByEdge.push(acc);
+  }
+
+  const rectHitsRect = (a: Rect2D, b: Rect2D, pad: number): boolean =>
+    !(
+      a.x + a.width + pad <= b.x ||
+      b.x + b.width + pad <= a.x ||
+      a.y + a.height + pad <= b.y ||
+      b.y + b.height + pad <= a.y
+    );
+
+  const rectHitsAnyNode = (cand: Rect2D): boolean => {
+    for (const r of rects) {
+      if (
+        !(
+          cand.x + cand.width + 4 <= r.left ||
+          r.right + 4 <= cand.x ||
+          cand.y + cand.height + 4 <= r.top ||
+          r.bottom + 4 <= cand.y
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const rectHitsAnyLabel = (cand: Rect2D): boolean => {
+    for (const pr of placedRects) {
+      if (rectHitsRect(cand, pr, 3)) return true;
+    }
+    return false;
+  };
+
+  const countOtherWireOverlaps = (cand: Rect2D, ownEdgeIdx: number): { parallel: number; cross: number } => {
+    let parallel = 0;
+    let cross = 0;
+    const cl = cand.x - 1;
+    const cr = cand.x + cand.width + 1;
+    const ct = cand.y - 1;
+    const cb = cand.y + cand.height + 1;
+    for (const s of allSegs) {
+      if (s.edgeIdx === ownEdgeIdx) continue;
+      if (s.orient === "H") {
+        const y = (s.a.y + s.b.y) * 0.5;
+        const lo = Math.min(s.a.x, s.b.x);
+        const hi = Math.max(s.a.x, s.b.x);
+        if (y >= ct && y <= cb && hi >= cl && lo <= cr) {
+          parallel++;
+        }
+      } else {
+        const x = (s.a.x + s.b.x) * 0.5;
+        const lo = Math.min(s.a.y, s.b.y);
+        const hi = Math.max(s.a.y, s.b.y);
+        if (x >= cl && x <= cr && hi >= ct && lo <= cb) {
+          cross++;
+        }
+      }
+    }
+    return { parallel, cross };
+  };
+
+  // Process shorter edges first so constrained edges get first pick of clear spans
+  const order = edges.map((_, i) => i).sort((a, b) => totalLenByEdge[a] - totalLenByEdge[b]);
+  const fracSchedules = [
+    [0.5, 0.34, 0.66, 0.24, 0.76, 0.16, 0.84],
+    [0.36, 0.64, 0.5, 0.22, 0.78, 0.14, 0.86],
+    [0.64, 0.36, 0.5, 0.78, 0.22, 0.86, 0.14],
+  ];
+
+  for (let rank = 0; rank < order.length; rank++) {
+    const ei = order[rank];
+    const e = edges[ei];
+    const text = (e.label ?? e.labelPlacement?.text ?? "").trim();
+    if (!text) continue;
+    const totalLen = totalLenByEdge[ei];
+    const segs = segsByEdge[ei];
+    if (totalLen < 20 || segs.length === 0) continue;
+
+    const textW = measureTextWidth ? measureTextWidth(text, 9.5) : text.length * 5.7;
+    const lw = Math.ceil(textW + 10);
+    const lh = 16;
+    const fracs = fracSchedules[ei % fracSchedules.length];
+
+    // Sort candidate segments: horizontal first (longest first), then vertical (longest first)
+    const rankedSegs = [...segs].sort((a, b) => {
+      if (a.orient !== b.orient) return a.orient === "H" ? -1 : 1;
+      return b.len - a.len;
+    });
+
+    let best: { placement: EdgeLabelPlacement; penalty: number } | null = null;
+
+    for (const seg of rankedSegs) {
+      const halfSpan = seg.orient === "H" ? lw * 0.5 : lh * 0.5;
+      const endMargin = 10 + halfSpan;
+      if (seg.len < endMargin * 2 - 4) continue;
+
+      for (const f of fracs) {
+        const distAlong = endMargin + (seg.len - endMargin * 2) * f;
+        const t = Math.max(0.05, Math.min(0.95, distAlong / seg.len));
+        const cx = seg.a.x + (seg.b.x - seg.a.x) * t;
+        const cy = seg.a.y + (seg.b.y - seg.a.y) * t;
+        const cand: Rect2D = { x: cx - lw * 0.5, y: cy - lh * 0.5, width: lw, height: lh };
+
+        if (rectHitsAnyNode(cand)) continue;
+        if (rectHitsAnyLabel(cand)) continue;
+
+        const wireHits = countOtherWireOverlaps(cand, ei);
+        // Reject ambiguous pills that cover multiple parallel wires in dense vertical/horizontal ribbons
+        if (seg.orient === "V" && wireHits.cross >= 1) continue;
+        if (seg.orient === "H" && wireHits.parallel >= 1) continue;
+
+        const arc = seg.s0 + seg.len * t;
+        const relativePos = Math.max(-0.95, Math.min(0.95, (arc / totalLen) * 2 - 1));
+        const penalty =
+          (seg.orient === "V" ? 25 : 0) +
+          wireHits.cross * 40 +
+          wireHits.parallel * 40 +
+          Math.abs(f - 0.5) * 12;
+
+        if (!best || penalty < best.penalty) {
+          best = {
+            placement: {
+              text,
+              x: round(cand.x),
+              y: round(cand.y),
+              width: lw,
+              height: lh,
+              relativePos: round(relativePos),
+              offsetX: 0,
+              offsetY: 0,
+            },
+            penalty,
+          };
+          if (penalty === 0) break;
+        }
+      }
+      if (best && best.penalty === 0) break;
+    }
+
+    if (best) {
+      results[ei] = best.placement;
+      placedRects.push({
+        x: best.placement.x,
+        y: best.placement.y,
+        width: best.placement.width,
+        height: best.placement.height,
+      });
+    }
+  }
+
+  return results;
+}
+
+const COLLINEAR_REPAIR_GAP = 2.2;
+const COLLINEAR_BLOCK_HALF = 4.5;
+
+interface CollinearOverlapHit {
+  i: number;
+  j: number;
+  orient: Orient;
+  coord: number;
+  gap: number;
+  overlap: number;
+}
+
+/** Collect all pairs of distinct edges whose collinear segments overlap with gap < `gapThreshold`. */
+function collectCollinearOverlaps(
+  paths: AxisPath[],
+  gapThreshold = COLLINEAR_REPAIR_GAP,
+): CollinearOverlapHit[] {
+  const hits: CollinearOverlapHit[] = [];
+  interface SegInfo {
+    orient: Orient;
+    c: number;
+    lo: number;
+    hi: number;
+  }
+  const perEdge: SegInfo[][] = paths.map((p) => {
+    const segs: SegInfo[] = [];
+    if (!p || p.length < 2) return segs;
+    for (let k = 0; k < p.length - 1; k++) {
+      const a = p[k];
+      const b = p[k + 1];
+      if (Math.abs(a.y - b.y) <= EPS) {
+        const lo = Math.min(a.x, b.x);
+        const hi = Math.max(a.x, b.x);
+        if (hi - lo > 0.5) segs.push({ orient: "H", c: (a.y + b.y) * 0.5, lo, hi });
+      } else if (Math.abs(a.x - b.x) <= EPS) {
+        const lo = Math.min(a.y, b.y);
+        const hi = Math.max(a.y, b.y);
+        if (hi - lo > 0.5) segs.push({ orient: "V", c: (a.x + b.x) * 0.5, lo, hi });
+      }
+    }
+    return segs;
+  });
+
+  for (let i = 0; i < perEdge.length; i++) {
+    const s1List = perEdge[i];
+    if (s1List.length === 0) continue;
+    for (let j = i + 1; j < perEdge.length; j++) {
+      const s2List = perEdge[j];
+      if (s2List.length === 0) continue;
+      for (const s1 of s1List) {
+        for (const s2 of s2List) {
+          if (s1.orient !== s2.orient) continue;
+          const overlap = Math.min(s1.hi, s2.hi) - Math.max(s1.lo, s2.lo);
+          if (overlap <= 1.0) continue;
+          const gap = Math.abs(s1.c - s2.c);
+          if (gap < gapThreshold) {
+            hits.push({
+              i,
+              j,
+              orient: s1.orient,
+              coord: (s1.c + s2.c) * 0.5,
+              gap,
+              overlap,
+            });
+          }
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+/** Count collinear overlaps between `candPath` (for `edgeIdx`) and all other paths. */
+function countCollinearOverlapsForEdge(
+  paths: AxisPath[],
+  edgeIdx: number,
+  candPath: AxisPath,
+  gapThreshold = COLLINEAR_REPAIR_GAP,
+): number {
+  let count = 0;
+  for (let a = 0; a < candPath.length - 1; a++) {
+    const p1 = candPath[a];
+    const p2 = candPath[a + 1];
+    const isH1 = Math.abs(p1.y - p2.y) <= EPS;
+    const isV1 = Math.abs(p1.x - p2.x) <= EPS;
+    if (!isH1 && !isV1) continue;
+    const c1 = isH1 ? (p1.y + p2.y) * 0.5 : (p1.x + p2.x) * 0.5;
+    const lo1 = isH1 ? Math.min(p1.x, p2.x) : Math.min(p1.y, p2.y);
+    const hi1 = isH1 ? Math.max(p1.x, p2.x) : Math.max(p1.y, p2.y);
+    if (hi1 - lo1 <= 0.5) continue;
+
+    for (let k = 0; k < paths.length; k++) {
+      if (k === edgeIdx) continue;
+      const other = paths[k];
+      if (!other || other.length < 2) continue;
+      for (let b = 0; b < other.length - 1; b++) {
+        const q1 = other[b];
+        const q2 = other[b + 1];
+        const isH2 = Math.abs(q1.y - q2.y) <= EPS;
+        const isV2 = Math.abs(q1.x - q2.x) <= EPS;
+        if (isH1 !== isH2 || isV1 !== isV2) continue;
+        const c2 = isH2 ? (q1.y + q2.y) * 0.5 : (q1.x + q2.x) * 0.5;
+        if (Math.abs(c1 - c2) >= gapThreshold) continue;
+        const lo2 = isH2 ? Math.min(q1.x, q2.x) : Math.min(q1.y, q2.y);
+        const hi2 = isH2 ? Math.max(q1.x, q2.x) : Math.max(q1.y, q2.y);
+        if (Math.min(hi1, hi2) - Math.max(lo1, lo2) > 1.0) {
+          count++;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+/** Count perpendicular crossings (same-pair and total) for `candPath` against all other paths. */
+function countEdgeCrossingsAgainstAll(
+  edges: RoutedEdge[],
+  paths: AxisPath[],
+  edgeIdx: number,
+  candPath: AxisPath,
+): { samePair: number; total: number } {
+  const e1 = edges[edgeIdx];
+  let samePair = 0;
+  let total = 0;
+  for (let k = 0; k < paths.length; k++) {
+    if (k === edgeIdx) continue;
+    const other = paths[k];
+    if (!other || other.length < 2) continue;
+    const e2 = edges[k];
+    const isSame =
+      (e1.sourceId === e2.sourceId && e1.targetId === e2.targetId) ||
+      (e1.sourceId === e2.targetId && e1.targetId === e2.sourceId);
+    for (let a = 0; a < candPath.length - 1; a++) {
+      const p1 = candPath[a];
+      const p2 = candPath[a + 1];
+      const s1H = Math.abs(p1.y - p2.y) <= EPS;
+      for (let b = 0; b < other.length - 1; b++) {
+        const q1 = other[b];
+        const q2 = other[b + 1];
+        const s2H = Math.abs(q1.y - q2.y) <= EPS;
+        if (s1H === s2H) continue;
+        const hA = s1H ? p1 : q1;
+        const hB = s1H ? p2 : q2;
+        const vA = s1H ? q1 : p1;
+        const vB = s1H ? q2 : p2;
+        const hy = (hA.y + hB.y) * 0.5;
+        const vx = (vA.x + vB.x) * 0.5;
+        if (
+          vx > Math.min(hA.x, hB.x) + EPS &&
+          vx < Math.max(hA.x, hB.x) - EPS &&
+          hy > Math.min(vA.y, vB.y) + EPS &&
+          hy < Math.max(vA.y, vB.y) - EPS
+        ) {
+          total++;
+          if (isSame) samePair++;
+        }
+      }
+    }
+  }
+  return { samePair, total };
+}
+
+/**
+ * Stage 2D: Hard collinear-overlap repair pass.
+ *
+ * When a staggered-node pinch traps multiple edges inside a corridor narrower than
+ * Stage 2 can separate (causing collinear segments < 2.2px apart), reroute one
+ * conflicting edge per pair using wire-blocked A* so it steps around the pinch
+ * into an open corridor, strictly eliminating collinear overlaps without
+ * regressing orthogonality, node clearance, or self-intersections.
+ */
+function repairCollinearOverlaps(
+  nonSelfEdges: RoutedEdge[],
+  paths: AxisPath[],
+  rects: Rect[],
+  baseXs: number[],
+  baseYs: number[],
+  crossingPenalty: number,
+): boolean {
+  let repairedAny = false;
+
+  // Precompute tight-clearance rails around node faces once for repair detours
+  const tightXs: number[] = [];
+  const tightYs: number[] = [];
+  for (const r of rects) {
+    tightXs.push(r.left - MIN_NODE_CLEARANCE, r.right + MIN_NODE_CLEARANCE);
+    tightYs.push(r.top - MIN_NODE_CLEARANCE, r.bottom + MIN_NODE_CLEARANCE);
+  }
+  const repairBaseXs = insertSortedUnique(baseXs, tightXs, 1.0);
+  const repairBaseYs = insertSortedUnique(baseYs, tightYs, 1.0);
+
+  const tryRerouteEdge = (
+    edgeIdx: number,
+    hitCoordsH: number[],
+    hitCoordsV: number[],
+  ): {
+    path: AxisPath;
+    overlaps: number;
+    samePairCrossings: number;
+    totalCrossings: number;
+    geoCost: number;
+  } | null => {
+    const edge = nonSelfEdges[edgeIdx];
+    const oldOverlaps = countCollinearOverlapsForEdge(paths, edgeIdx, paths[edgeIdx]);
+    if (oldOverlaps === 0) return null;
+
+    // Build wire obstacles & soft congestion state from all OTHER edges
+    const state: Stage1State = { hSegs: [], vSegs: [] };
+    const bwH: Array<{ y: number; lo: number; hi: number }> = [];
+    const bwV: Array<{ x: number; lo: number; hi: number }> = [];
+    for (let k = 0; k < paths.length; k++) {
+      if (k === edgeIdx) continue;
+      const p = paths[k];
+      if (!p || p.length < 2) continue;
+      const oid = nonSelfEdges[k].id;
+      for (let s = 0; s < p.length - 1; s++) {
+        const a = p[s];
+        const b = p[s + 1];
+        const fixed = s === 0 || s === p.length - 2;
+        if (Math.abs(a.y - b.y) <= EPS) {
+          const y = (a.y + b.y) * 0.5;
+          const lo = Math.min(a.x, b.x);
+          const hi = Math.max(a.x, b.x);
+          if (hi - lo > 0.5) {
+            state.hSegs.push({ y, lo, hi, edgeId: oid, fixed });
+            bwH.push({ y, lo, hi });
+          }
+        } else if (Math.abs(a.x - b.x) <= EPS) {
+          const x = (a.x + b.x) * 0.5;
+          const lo = Math.min(a.y, b.y);
+          const hi = Math.max(a.y, b.y);
+          if (hi - lo > 0.5) {
+            state.vSegs.push({ x, lo, hi, edgeId: oid, fixed });
+            bwV.push({ x, lo, hi });
+          }
+        }
+      }
+    }
+
+    const extraXs: number[] = [];
+    const extraYs: number[] = [];
+    for (const c of hitCoordsV) {
+      extraXs.push(c - 24, c - 14, c - 8, c + 8, c + 14, c + 24);
+    }
+    for (const c of hitCoordsH) {
+      extraYs.push(c - 24, c - 14, c - 8, c + 8, c + 14, c + 24);
+    }
+    const localXs = extraXs.length > 0 ? insertSortedUnique(repairBaseXs, extraXs, 0.5) : repairBaseXs;
+    const localYs = extraYs.length > 0 ? insertSortedUnique(repairBaseYs, extraYs, 0.5) : repairBaseYs;
+
+    const attempts: Array<{ margin: number; pad: number; minClear: number }> = [
+      { margin: NODE_CLEARANCE, pad: COLLINEAR_BLOCK_HALF, minClear: MIN_NODE_CLEARANCE - 0.5 },
+      { margin: MIN_NODE_CLEARANCE, pad: COLLINEAR_BLOCK_HALF, minClear: MIN_NODE_CLEARANCE - 0.5 },
+      { margin: MIN_NODE_CLEARANCE, pad: 2.6, minClear: MIN_NODE_CLEARANCE - 0.5 },
+    ];
+
+    let best: {
+      path: AxisPath;
+      overlaps: number;
+      samePairCrossings: number;
+      totalCrossings: number;
+      geoCost: number;
+    } | null = null;
+
+    for (const att of attempts) {
+      const raw = routeWithAStar(
+        edge,
+        rects,
+        localXs,
+        localYs,
+        state,
+        att.margin,
+        crossingPenalty,
+        { hSegs: bwH, vSegs: bwV, pad: att.pad },
+      );
+      if (!raw) continue;
+      const cand = simplifyPath(raw);
+      if (!isAxisAligned(cand) || pathHasSelfIntersection(cand)) continue;
+      if (!pathClearOfNodes(cand, edge, rects, att.minClear)) continue;
+      const overlaps = countCollinearOverlapsForEdge(paths, edgeIdx, cand);
+      if (overlaps >= oldOverlaps) continue;
+      const { samePair, total } = countEdgeCrossingsAgainstAll(nonSelfEdges, paths, edgeIdx, cand);
+      let len = 0;
+      for (let s = 0; s < cand.length - 1; s++) {
+        len += Math.abs(cand[s + 1].x - cand[s].x) + Math.abs(cand[s + 1].y - cand[s].y);
+      }
+      const bends = Math.max(0, cand.length - 2);
+      const geoCost = bends * 60 + len * 0.2;
+      const isBetter =
+        !best ||
+        overlaps < best.overlaps ||
+        (overlaps === best.overlaps &&
+          (samePair < best.samePairCrossings ||
+            (samePair === best.samePairCrossings &&
+              (total < best.totalCrossings ||
+                (total === best.totalCrossings && geoCost < best.geoCost)))));
+      if (isBetter) {
+        best = { path: cand, overlaps, samePairCrossings: samePair, totalCrossings: total, geoCost };
+      }
+      if (best && best.overlaps === 0 && best.samePairCrossings === 0) break;
+    }
+
+    return best;
+  };
+
+  for (let pass = 0; pass < 4; pass++) {
+    const hits = collectCollinearOverlaps(paths, COLLINEAR_REPAIR_GAP);
+    if (hits.length === 0) break;
+
+    // Group hits by unordered pair (i, j) and sort by worst overlap span descending
+    const pairMap = new Map<string, { i: number; j: number; maxOverlap: number; hCoords: number[]; vCoords: number[] }>();
+    for (const h of hits) {
+      const key = `${h.i}\0${h.j}`;
+      let entry = pairMap.get(key);
+      if (!entry) {
+        entry = { i: h.i, j: h.j, maxOverlap: h.overlap, hCoords: [], vCoords: [] };
+        pairMap.set(key, entry);
+      } else if (h.overlap > entry.maxOverlap) {
+        entry.maxOverlap = h.overlap;
+      }
+      if (h.orient === "H") entry.hCoords.push(h.coord);
+      else entry.vCoords.push(h.coord);
+    }
+
+    const pairs = Array.from(pairMap.values()).sort((a, b) => b.maxOverlap - a.maxOverlap);
+    let passChanged = false;
+
+    for (const pair of pairs) {
+      // Skip if an earlier reroute in this pass already separated this pair
+      if (countCollinearOverlapsForEdge(paths, pair.i, paths[pair.i]) === 0) continue;
+      if (countCollinearOverlapsForEdge(paths, pair.j, paths[pair.j]) === 0) continue;
+
+      const candI = tryRerouteEdge(pair.i, pair.hCoords, pair.vCoords);
+      const candJ = tryRerouteEdge(pair.j, pair.hCoords, pair.vCoords);
+
+      let chosenIdx = -1;
+      let chosenPath: AxisPath | null = null;
+      if (candI && candJ) {
+        const pickI =
+          candI.overlaps < candJ.overlaps ||
+          (candI.overlaps === candJ.overlaps &&
+            (candI.samePairCrossings < candJ.samePairCrossings ||
+              (candI.samePairCrossings === candJ.samePairCrossings &&
+                (candI.totalCrossings < candJ.totalCrossings ||
+                  (candI.totalCrossings === candJ.totalCrossings && candI.geoCost <= candJ.geoCost)))));
+        chosenIdx = pickI ? pair.i : pair.j;
+        chosenPath = pickI ? candI.path : candJ.path;
+      } else if (candI) {
+        chosenIdx = pair.i;
+        chosenPath = candI.path;
+      } else if (candJ) {
+        chosenIdx = pair.j;
+        chosenPath = candJ.path;
+      }
+
+      if (chosenIdx >= 0 && chosenPath) {
+        paths[chosenIdx] = chosenPath;
+        passChanged = true;
+        repairedAny = true;
+      }
+    }
+
+    if (!passChanged) break;
+
+    // Gently settle shared open corridors with a guarded nudge pass; revert if it reintroduces overlaps
+    const beforeNudge = paths.map((p) => p.map((pt) => ({ ...pt })));
+    const beforeCount = collectCollinearOverlaps(paths, COLLINEAR_REPAIR_GAP).length;
+    const settleIdeal = new Map<string, number>();
+    runOrientationNudgePass(nonSelfEdges, paths, rects, "H", settleIdeal);
+    runOrientationNudgePass(nonSelfEdges, paths, rects, "V", settleIdeal);
+    const afterCount = collectCollinearOverlaps(paths, COLLINEAR_REPAIR_GAP).length;
+    if (afterCount > beforeCount) {
+      for (let k = 0; k < beforeNudge.length; k++) {
+        paths[k] = beforeNudge[k];
+      }
+    }
+  }
+
+  return repairedAny;
+}
+
+/** Produce a copy of the layout with every non-self edge routed orthogonally without overlap. */
+export function applyOrthogonalRouting(
+  result: LayoutResult,
+  options: OrthogonalRoutingOptions = {},
+): LayoutResult {
+  const hasNonSelf = result.edges.some((e) => e.sourceId !== e.targetId);
+  if (!hasNonSelf) return result;
+
+  const rects = result.nodes.map(rectOf);
+
+  // Stage 0: Align facing opposite-side ports cleanly so directly facing nodes
+  // connect with 0-bend straight lines instead of tiny unnecessary jogs.
+  let aligned = alignOrthogonalPorts(result.nodes, result.edges, rects);
+
+  const collectNonSelf = (edges: RoutedEdge[]) => {
+    const idxs: number[] = [];
+    const list: RoutedEdge[] = [];
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i];
+      if (e.sourceId !== e.targetId) {
+        idxs.push(i);
+        list.push(e);
+      }
+    }
+    return { idxs, list };
+  };
+
+  let { idxs: nonSelfIndices, list: nonSelfEdges } = collectNonSelf(aligned.edges);
+  if (nonSelfEdges.length === 0) return result;
+
+  const stage1CrossPenalty = CROSSING_PENALTY;
+
+  const { baseXs, baseYs } = buildStructuralGrid(rects);
+  let paths = runStage1Routing(nonSelfEdges, rects, baseXs, baseYs, stage1CrossPenalty);
+
+  // Stage 1.5: Exact post-Stage-1 crossing-minimizing port-order refinement.
+  // Only commits a re-routed pass when global orthogonal crossings strictly decrease
+  // (or stay equal with fewer bends), guaranteeing monotonic improvement.
+  for (let refinePass = 0; refinePass < 2; refinePass++) {
+    const beforeQuality = measureStage1Quality(paths);
+    if (beforeQuality.crossings === 0) break;
+
+    const candAligned = alignOrthogonalPorts(aligned.nodes, aligned.edges, rects, {
+      preserveBundleOrder: true,
+    });
+    const candNonSelf = collectNonSelf(candAligned.edges);
+    const didReorder = refinePortOrderFromRoutedPaths(
+      candAligned.nodes,
+      candAligned.edges,
+      candNonSelf.list,
+      paths,
+    );
+    if (!didReorder) break;
+
+    // Re-run Stage 0B/0C/0D straight-line alignment on the improved port order
+    const reAligned = alignOrthogonalPorts(candAligned.nodes, candAligned.edges, rects, {
+      preserveBundleOrder: true,
+    });
+    const reNonSelf = collectNonSelf(reAligned.edges);
+    const rePaths = runStage1Routing(reNonSelf.list, rects, baseXs, baseYs, stage1CrossPenalty);
+    const afterQuality = measureStage1Quality(rePaths);
+
+    if (
+      afterQuality.crossings < beforeQuality.crossings ||
+      (afterQuality.crossings === beforeQuality.crossings && afterQuality.bends < beforeQuality.bends)
+    ) {
+      aligned = reAligned;
+      nonSelfIndices = reNonSelf.idxs;
+      nonSelfEdges = reNonSelf.list;
+      paths = rePaths;
+    } else {
+      break;
+    }
+  }
+
+  // Stage 1.6: Same-pair bundle untangle pass.
+  // If any multi-edge bundle routed around an obstacle in a way that flipped its
+  // concentric chirality (causing sibling wires between the exact same nodes to
+  // cross each other), reverse its port slot ordering on the second face and
+  // re-route when same-pair crossings strictly decrease.
+  {
+    const countSamePairCrossings = (
+      edgeList: RoutedEdge[],
+      pathList: AxisPath[],
+    ): { total: number; offendingBundles: Set<string> } => {
+      let total = 0;
+      const offendingBundles = new Set<string>();
+      for (let i = 0; i < edgeList.length; i++) {
+        const e1 = edgeList[i];
+        const p1 = pathList[i];
+        if (!p1 || p1.length < 2) continue;
+        for (let j = i + 1; j < edgeList.length; j++) {
+          const e2 = edgeList[j];
+          const samePair =
+            (e1.sourceId === e2.sourceId && e1.targetId === e2.targetId) ||
+            (e1.sourceId === e2.targetId && e1.targetId === e2.sourceId);
+          if (!samePair) continue;
+          const p2 = pathList[j];
+          if (!p2 || p2.length < 2) continue;
+          let hit = false;
+          for (let a = 1; a < p1.length && !hit; a++) {
+            const s1H = Math.abs(p1[a - 1].y - p1[a].y) <= EPS;
+            for (let b = 1; b < p2.length && !hit; b++) {
+              const s2H = Math.abs(p2[b - 1].y - p2[b].y) <= EPS;
+              if (s1H === s2H) continue;
+              const hA = s1H ? p1[a - 1] : p2[b - 1];
+              const hB = s1H ? p1[a] : p2[b];
+              const vA = s1H ? p2[b - 1] : p1[a - 1];
+              const vB = s1H ? p2[b] : p1[a];
+              const hy = (hA.y + hB.y) * 0.5;
+              const vx = (vA.x + vB.x) * 0.5;
+              if (
+                vx > Math.min(hA.x, hB.x) + EPS &&
+                vx < Math.max(hA.x, hB.x) - EPS &&
+                hy > Math.min(vA.y, vB.y) + EPS &&
+                hy < Math.max(vA.y, vB.y) - EPS
+              ) {
+                total++;
+                hit = true;
+              }
+            }
+          }
+          if (hit) {
+            const aFirst = e1.sourceId < e1.targetId;
+            const nA = aFirst ? e1.sourceId : e1.targetId;
+            const nB = aFirst ? e1.targetId : e1.sourceId;
+            const sA = aFirst ? e1.sourcePort.side : e1.targetPort.side;
+            const sB = aFirst ? e1.targetPort.side : e1.sourcePort.side;
+            offendingBundles.add(`${nA}\0${sA}\0${nB}\0${sB}`);
+          }
+        }
+      }
+      return { total, offendingBundles };
+    };
+
+    const initialSP = countSamePairCrossings(nonSelfEdges, paths);
+    if (initialSP.total > 0 && initialSP.offendingBundles.size > 0) {
+      const clonedNodes: PlacedNode[] = aligned.nodes.map((n) => ({
+        ...n,
+        ports: n.ports.map((p) => ({ ...p, point: { ...p.point } })),
+      }));
+      const nodeMap = new Map(clonedNodes.map((n) => [n.id, n]));
+      const portMap = new Map<string, PortAssignment>();
+      for (const n of clonedNodes) {
+        for (const p of n.ports) portMap.set(`${p.edgeId}\0${p.end}`, p);
+      }
+      const clonedEdges: RoutedEdge[] = aligned.edges.map((e) => ({
+        ...e,
+        sourcePort: portMap.get(`${e.id}\0source`) ?? { ...e.sourcePort, point: { ...e.sourcePort.point } },
+        targetPort: portMap.get(`${e.id}\0target`) ?? { ...e.targetPort, point: { ...e.targetPort.point } },
+      }));
+
+      let flippedAny = false;
+      for (const bKey of initialSP.offendingBundles) {
+        const [nA, sA, nB, sB] = bKey.split("\0") as [string, Side, string, Side];
+        const nodeB = nodeMap.get(nB);
+        if (!nodeB) continue;
+        const bundleEdgeIds = new Set<string>();
+        for (const e of clonedEdges) {
+          if (e.sourceId === e.targetId) continue;
+          const aFirst = e.sourceId < e.targetId;
+          const eNA = aFirst ? e.sourceId : e.targetId;
+          const eNB = aFirst ? e.targetId : e.sourceId;
+          const eSA = aFirst ? e.sourcePort.side : e.targetPort.side;
+          const eSB = aFirst ? e.targetPort.side : e.sourcePort.side;
+          if (eNA === nA && eNB === nB && eSA === sA && eSB === sB) {
+            bundleEdgeIds.add(e.id);
+          }
+        }
+        if (bundleEdgeIds.size < 2) continue;
+        const isNS = sB === "N" || sB === "S";
+        const bPorts = nodeB.ports
+          .filter((p) => p.side === sB && bundleEdgeIds.has(p.edgeId))
+          .sort((a, b) => (isNS ? a.point.x - b.point.x : a.point.y - b.point.y));
+        if (bPorts.length < 2) continue;
+        const origCoords = bPorts.map((p) => (isNS ? p.point.x : p.point.y));
+        for (let k = 0; k < bPorts.length; k++) {
+          const coord = origCoords[bPorts.length - 1 - k];
+          if (isNS) {
+            bPorts[k].point.x = coord;
+            bPorts[k].normX = Math.max(0.005, Math.min(0.995, (coord - nodeB.x) / Math.max(1, nodeB.width)));
+          } else {
+            bPorts[k].point.y = coord;
+            bPorts[k].normY = Math.max(0.005, Math.min(0.995, (coord - nodeB.y) / Math.max(1, nodeB.height)));
+          }
+        }
+        flippedAny = true;
+      }
+
+      if (flippedAny) {
+        const candNonSelf = collectNonSelf(clonedEdges);
+        const candPaths = runStage1Routing(candNonSelf.list, rects, baseXs, baseYs, stage1CrossPenalty);
+        const afterSP = countSamePairCrossings(candNonSelf.list, candPaths);
+        const beforeQ = measureStage1Quality(paths);
+        const afterQ = measureStage1Quality(candPaths);
+        if (afterSP.total < initialSP.total && afterQ.crossings <= beforeQ.crossings + 4) {
+          aligned = { nodes: clonedNodes, edges: clonedEdges };
+          nonSelfIndices = candNonSelf.idxs;
+          nonSelfEdges = candNonSelf.list;
+          paths = candPaths;
+        }
+      }
+    }
   }
 
   // Stage 2A: First globally nudge horizontal and vertical channels with VCG
@@ -2960,33 +5731,111 @@ export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
   }
 
   // Stage 2B: Only if two port-attached (fixed) segments STILL genuinely collide
-  // after nudging, shorten or promote the longer one and re-nudge!
-  if (promoteCollidingFixedSegments(nonSelfEdges, paths, rects)) {
+  // after nudging, shorten or promote one and re-nudge (up to 3 passes).
+  for (let promoPass = 0; promoPass < 3; promoPass++) {
+    if (!promoteCollidingFixedSegments(nonSelfEdges, paths, rects)) break;
     idealMap.clear();
     for (let outer = 0; outer < 3; outer++) {
       const movedH = runOrientationNudgePass(nonSelfEdges, paths, rects, "H", idealMap);
       const movedV = runOrientationNudgePass(nonSelfEdges, paths, rects, "V", idealMap);
       if (!movedH && !movedV) break;
     }
+    pruneRedundantHooks(nonSelfEdges, paths, rects);
   }
 
-  // Final simplification & assembly
+  // Stage 2C: Prune any redundant U-turn / backwards-dogleg hooks and eliminate
+  // tiny opposite-direction turn jitters, then settle once if anything changed.
+  const pruned2C = pruneRedundantHooks(nonSelfEdges, paths, rects);
+  const deJittered2C = eliminateOppositeTurnJitters(
+    aligned.nodes,
+    aligned.edges,
+    nonSelfEdges,
+    paths,
+    rects,
+  );
+  if (pruned2C || deJittered2C) {
+    idealMap.clear();
+    for (let outer = 0; outer < 2; outer++) {
+      const movedH = runOrientationNudgePass(nonSelfEdges, paths, rects, "H", idealMap);
+      const movedV = runOrientationNudgePass(nonSelfEdges, paths, rects, "V", idealMap);
+      if (!movedH && !movedV) break;
+    }
+    pruneRedundantHooks(nonSelfEdges, paths, rects);
+    eliminateOppositeTurnJitters(aligned.nodes, aligned.edges, nonSelfEdges, paths, rects);
+  }
+
+  // Stage 2D: Hard collinear-overlap repair pass — reroute any edge trapped in a
+  // staggered-node pinch where Stage 2 could not separate overlapping collinear tracks.
+  repairCollinearOverlaps(nonSelfEdges, paths, rects, baseXs, baseYs, stage1CrossPenalty);
+
+  // Final simplification, strict 90° orthogonality + zero self-intersection guard & assembly
+  const finalPaths: AxisPath[] = new Array(nonSelfIndices.length);
   const outEdges = aligned.edges.slice();
   for (let i = 0; i < nonSelfIndices.length; i++) {
     const origIdx = nonSelfIndices[i];
     const e = aligned.edges[origIdx];
-    const finalPath = simplifyPath(paths[i]);
+    let finalPath = simplifyPath(paths[i]);
+    if (pathHasSelfIntersection(finalPath)) {
+      const excised = removeSelfIntersections(finalPath);
+      if (isAxisAligned(excised) && !pathHasSelfIntersection(excised) && pathClearOfNodes(excised, e, rects, 0.5)) {
+        finalPath = excised;
+      }
+    }
+    if (!isAxisAligned(finalPath) || pathHasSelfIntersection(finalPath)) {
+      const fallback =
+        tryDirect01Bend(e, rects, MIN_NODE_CLEARANCE) ??
+        routeWithAStar(e, rects, baseXs, baseYs, { hSegs: [], vSegs: [] }, MIN_NODE_CLEARANCE) ??
+        routeWithAStar(e, rects, baseXs, baseYs, { hSegs: [], vSegs: [] }, 0);
+      if (fallback && isAxisAligned(fallback) && !pathHasSelfIntersection(fallback)) {
+        finalPath = simplifyPath(fallback);
+      } else {
+        const start = e.sourcePort.point;
+        const end = e.targetPort.point;
+        finalPath = simplifyPath(
+          isHorizDir(normalToDir(e.sourcePort.outwardNormal))
+            ? [start, { x: end.x, y: start.y }, end]
+            : [start, { x: start.x, y: end.y }, end],
+        );
+      }
+    }
+    finalPaths[i] = finalPath;
     outEdges[origIdx] = {
       ...e,
       routeKind: "polyline" as const,
       waypoints: finalPath.slice(1, -1),
+      labelPlacement: null,
     };
   }
 
+  if (options.showEdgeLabels) {
+    const placedLabels = placeOrthogonalEdgeLabels(
+      nonSelfEdges,
+      finalPaths,
+      rects,
+      options.measureTextWidth,
+    );
+    for (let i = 0; i < nonSelfIndices.length; i++) {
+      const origIdx = nonSelfIndices[i];
+      outEdges[origIdx] = {
+        ...outEdges[origIdx],
+        labelPlacement: placedLabels[i],
+      };
+    }
+  }
+
+  const { validation, orthogonalMetrics } = validateOrthogonalScene(
+    result.analysis,
+    aligned.nodes,
+    outEdges,
+  );
+
   return {
     ...result,
+    routingMode: "orthogonal",
     nodes: aligned.nodes,
     edges: outEdges,
+    validation,
+    orthogonalMetrics,
     bounds: computeOrthogonalBounds(aligned.nodes, outEdges),
   };
 }

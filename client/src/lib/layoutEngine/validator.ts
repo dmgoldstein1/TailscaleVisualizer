@@ -42,6 +42,7 @@ import type {
   EleganceMetrics,
   GraphAnalysis,
   LayoutInputGraph,
+  OrthogonalMetrics,
   PlacedNode,
   Point2D,
   Rect2D,
@@ -1097,4 +1098,575 @@ export function validateScene(
     analyticZoomMinDpr2,
     elegance,
   };
+}
+
+/**
+ * Orthogonal-aware scene validator.
+ *
+ * Computes accurate crossings, clearances, bend/detour metrics, stub checks,
+ * parallel spacing, label collisions, and honest H1-H5 status directly on the
+ * post-orthogonal polylines (instead of inheriting stale smooth-mode metrics).
+ */
+export function validateOrthogonalScene(
+  analysis: GraphAnalysis,
+  nodes: PlacedNode[],
+  edges: RoutedEdge[],
+): { validation: ValidationReport; orthogonalMetrics: OrthogonalMetrics } {
+  const EPS = 0.25;
+  const MIN_NODE_CLEAR = 6.0;
+  const MIN_STUB_TARGET = 10.0;
+  const MIN_EDGE_GAP_REQ = 5.25; // 3 * 1.75px stroke
+
+  const violations: ValidationViolation[] = [];
+  const crossings: CrossingRecord[] = [];
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+
+  interface OrthoSeg {
+    edgeIdx: number;
+    edge: RoutedEdge;
+    segIdx: number;
+    segCount: number;
+    a: Point2D;
+    b: Point2D;
+    dx: number;
+    dy: number;
+    len: number;
+    orient: "H" | "V" | "D";
+  }
+
+  const nonSelfEdges = edges.filter((e) => e.sourceId !== e.targetId);
+  const edgePts: Point2D[][] = [];
+  const edgeSegs: OrthoSeg[][] = [];
+
+  let nonOrthoSegs = 0;
+  let selfIntersections = 0;
+  let hairpins = 0;
+  let collinearOverlaps = 0;
+  let nodePenetrations = 0;
+  let microSegsUnder8px = 0;
+  let clippedTargetStubs = 0;
+  let totalBends = 0;
+  let maxBends = 0;
+  let totalEdgeLength = 0;
+  let sumDetour = 0;
+  let detourCount = 0;
+  let maxDetour = 1;
+
+  for (let ei = 0; ei < nonSelfEdges.length; ei++) {
+    const e = nonSelfEdges[ei];
+    const pts: Point2D[] = [e.sourcePort.point, ...e.waypoints, e.targetPort.point];
+    // Deduplicate near-identical consecutive points
+    const clean: Point2D[] = [];
+    for (const p of pts) {
+      const prev = clean[clean.length - 1];
+      if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y) > 0.05) {
+        clean.push(p);
+      }
+    }
+    edgePts.push(clean);
+
+    const segs: OrthoSeg[] = [];
+    let lenSum = 0;
+    for (let i = 0; i < clean.length - 1; i++) {
+      const a = clean[i];
+      const b = clean[i + 1];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      const isH = Math.abs(dy) <= 0.5 && Math.abs(dx) > 0.5;
+      const isV = Math.abs(dx) <= 0.5 && Math.abs(dy) > 0.5;
+      const orient: "H" | "V" | "D" = isH ? "H" : isV ? "V" : "D";
+      if (orient === "D" && len > 0.5) {
+        nonOrthoSegs++;
+        violations.push({
+          rule: "H1",
+          code: "NON_ORTHOGONAL_SEGMENT",
+          message: `Edge ${e.id} segment ${i} is non-orthogonal (dx=${dx.toFixed(1)}, dy=${dy.toFixed(1)})`,
+          objectIds: [e.id],
+          location: { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 },
+        });
+      }
+      if (len < 8.0) {
+        microSegsUnder8px++;
+      }
+      lenSum += len;
+      segs.push({ edgeIdx: ei, edge: e, segIdx: i, segCount: clean.length - 1, a, b, dx, dy, len, orient });
+    }
+    edgeSegs.push(segs);
+
+    const bends = Math.max(0, segs.length - 1);
+    totalBends += bends;
+    if (bends > maxBends) maxBends = bends;
+    totalEdgeLength += lenSum;
+
+    // Target stub check (only if multi-segment so a bend could clip the arrowhead)
+    if (e.directed && segs.length >= 2) {
+      const lastSeg = segs[segs.length - 1];
+      if (lastSeg.len < MIN_STUB_TARGET) {
+        // Check if source and target nodes are physically closer than MIN_STUB_TARGET
+        const sn = nodeMap.get(e.sourceId);
+        const tn = nodeMap.get(e.targetId);
+        const nodeGap = sn && tn ? rectToRectDist(nodeRect(sn), nodeRect(tn)) : Infinity;
+        if (nodeGap >= MIN_STUB_TARGET + 4) {
+          clippedTargetStubs++;
+          violations.push({
+            rule: "H2",
+            code: "CLIPPED_TARGET_STUB",
+            message: `Edge ${e.id} final target stub ${lastSeg.len.toFixed(1)}px < ${MIN_STUB_TARGET}px`,
+            objectIds: [e.id],
+            location: lastSeg.b,
+            observed: lastSeg.len,
+            required: MIN_STUB_TARGET,
+          });
+        }
+      }
+    }
+
+    // Hairpin & self-intersection checks
+    for (let i = 0; i + 1 < segs.length; i++) {
+      if (
+        segs[i].orient === segs[i + 1].orient &&
+        segs[i].dx * segs[i + 1].dx + segs[i].dy * segs[i + 1].dy < -0.5
+      ) {
+        hairpins++;
+        violations.push({
+          rule: "H1",
+          code: "SELF_INTERSECTION",
+          message: `Edge ${e.id} folds back 180° at bend ${i + 1}`,
+          objectIds: [e.id],
+          location: segs[i].b,
+        });
+      }
+    }
+    for (let i = 0; i < segs.length; i++) {
+      for (let j = i + 2; j < segs.length; j++) {
+        const s1 = segs[i];
+        const s2 = segs[j];
+        if (s1.orient !== s2.orient && s1.orient !== "D" && s2.orient !== "D") {
+          const h = s1.orient === "H" ? s1 : s2;
+          const v = s1.orient === "V" ? s1 : s2;
+          const hy = (h.a.y + h.b.y) * 0.5;
+          const vx = (v.a.x + v.b.x) * 0.5;
+          if (
+            vx >= Math.min(h.a.x, h.b.x) - EPS &&
+            vx <= Math.max(h.a.x, h.b.x) + EPS &&
+            hy >= Math.min(v.a.y, v.b.y) - EPS &&
+            hy <= Math.max(v.a.y, v.b.y) + EPS
+          ) {
+            selfIntersections++;
+            violations.push({
+              rule: "H1",
+              code: "SELF_INTERSECTION",
+              message: `Edge ${e.id} self-intersects`,
+              objectIds: [e.id],
+              location: { x: vx, y: hy },
+            });
+          }
+        }
+      }
+    }
+
+    if (clean.length >= 2) {
+      const p0 = clean[0];
+      const p1 = clean[clean.length - 1];
+      const manhattan = Math.abs(p1.x - p0.x) + Math.abs(p1.y - p0.y);
+      if (manhattan > 1) {
+        const ratio = lenSum / manhattan;
+        sumDetour += ratio;
+        detourCount++;
+        if (ratio > maxDetour) maxDetour = ratio;
+      }
+    }
+  }
+
+  // Pairwise crossings, collinear overlaps, and parallel spacing
+  let totalCrossings = 0;
+  let adjacentNodeCrossings = 0;
+  let samePairCrossings = 0;
+  let crossingsWithin14pxOfPort = 0;
+  let minEdgeGapWorld = Infinity;
+  let tightParallelPairsUnder7px = 0;
+
+  for (let i = 0; i < nonSelfEdges.length; i++) {
+    const e1 = nonSelfEdges[i];
+    const pts1 = edgePts[i];
+    const segs1 = edgeSegs[i];
+    for (let j = i + 1; j < nonSelfEdges.length; j++) {
+      const e2 = nonSelfEdges[j];
+      const pts2 = edgePts[j];
+      const segs2 = edgeSegs[j];
+      const sharesNode =
+        e1.sourceId === e2.sourceId ||
+        e1.sourceId === e2.targetId ||
+        e1.targetId === e2.sourceId ||
+        e1.targetId === e2.targetId;
+      const samePair =
+        (e1.sourceId === e2.sourceId && e1.targetId === e2.targetId) ||
+        (e1.sourceId === e2.targetId && e1.targetId === e2.sourceId);
+
+      for (const s1 of segs1) {
+        for (const s2 of segs2) {
+          if (s1.orient === "D" || s2.orient === "D") continue;
+          if (s1.orient !== s2.orient) {
+            const h = s1.orient === "H" ? s1 : s2;
+            const v = s1.orient === "V" ? s1 : s2;
+            const hy = (h.a.y + h.b.y) * 0.5;
+            const vx = (v.a.x + v.b.x) * 0.5;
+            const hMin = Math.min(h.a.x, h.b.x);
+            const hMax = Math.max(h.a.x, h.b.x);
+            const vMin = Math.min(v.a.y, v.b.y);
+            const vMax = Math.max(v.a.y, v.b.y);
+            if (vx > hMin + EPS && vx < hMax - EPS && hy > vMin + EPS && hy < vMax - EPS) {
+              totalCrossings++;
+              if (sharesNode) adjacentNodeCrossings++;
+              if (samePair) samePairCrossings++;
+              const d1 = Math.min(
+                Math.hypot(vx - pts1[0].x, hy - pts1[0].y),
+                Math.hypot(vx - pts1[pts1.length - 1].x, hy - pts1[pts1.length - 1].y),
+              );
+              const d2 = Math.min(
+                Math.hypot(vx - pts2[0].x, hy - pts2[0].y),
+                Math.hypot(vx - pts2[pts2.length - 1].x, hy - pts2[pts2.length - 1].y),
+              );
+              if (Math.min(d1, d2) < 14) crossingsWithin14pxOfPort++;
+
+              const compId = analysis.edgeToComponent.get(e1.id) ?? "comp-0";
+              const blockId = analysis.edgeToBlock.get(e1.id) ?? null;
+              crossings.push({
+                id: `ox-${crossings.length}`,
+                edgeIds: [e1.id, e2.id],
+                componentId: compId,
+                blockId,
+                point: { x: vx, y: hy },
+                angleDeg: 90,
+                discRadius: crossingDiscRadius(e1.strokeWidth, e2.strokeWidth, 90),
+                avoidabilityTests: {
+                  sameNonPlanarBlock: blockId !== null && blockId === analysis.edgeToBlock.get(e2.id),
+                  nonAdjacent: !sharesNode,
+                  single: true,
+                  localReroute: "skipped",
+                  bestKnown: "pass",
+                },
+                avoidable: samePair,
+                avoidableReasons: samePair ? ["Same-pair parallel edges cross"] : [],
+              });
+              if (samePair) {
+                violations.push({
+                  rule: "H1-X",
+                  code: "SAME_PAIR_CROSSING",
+                  message: `Parallel edges ${e1.id} and ${e2.id} between the same nodes cross`,
+                  objectIds: [e1.id, e2.id],
+                  location: { x: vx, y: hy },
+                });
+              }
+            }
+          } else {
+            const isH = s1.orient === "H";
+            const c1 = isH ? (s1.a.y + s1.b.y) * 0.5 : (s1.a.x + s1.b.x) * 0.5;
+            const c2 = isH ? (s2.a.y + s2.b.y) * 0.5 : (s2.a.x + s2.b.x) * 0.5;
+            const a1 = isH ? Math.min(s1.a.x, s1.b.x) : Math.min(s1.a.y, s1.b.y);
+            const b1 = isH ? Math.max(s1.a.x, s1.b.x) : Math.max(s1.a.y, s1.b.y);
+            const a2 = isH ? Math.min(s2.a.x, s2.b.x) : Math.min(s2.a.y, s2.b.y);
+            const b2 = isH ? Math.max(s2.a.x, s2.b.x) : Math.max(s2.a.y, s2.b.y);
+            const overlap = Math.min(b1, b2) - Math.max(a1, a2);
+            if (overlap > 1.0) {
+              const gap = Math.abs(c1 - c2);
+              if (gap < minEdgeGapWorld) minEdgeGapWorld = gap;
+              if (gap < 1.5) {
+                collinearOverlaps++;
+                violations.push({
+                  rule: "H1",
+                  code: "COLLINEAR_EDGE_OVERLAP",
+                  message: `Edges ${e1.id} and ${e2.id} overlap collinearly (gap=${gap.toFixed(2)}px, span=${overlap.toFixed(1)}px)`,
+                  objectIds: [e1.id, e2.id],
+                  observed: gap,
+                  required: MIN_EDGE_GAP_REQ,
+                });
+              } else if (gap < 7.0) {
+                tightParallelPairsUnder7px++;
+                if (gap < MIN_EDGE_GAP_REQ) {
+                  violations.push({
+                    rule: "H2",
+                    code: "EDGE_EDGE_CLEARANCE",
+                    message: `Parallel edges ${e1.id} and ${e2.id} gap ${gap.toFixed(2)}px < ${MIN_EDGE_GAP_REQ}px`,
+                    objectIds: [e1.id, e2.id],
+                    observed: gap,
+                    required: MIN_EDGE_GAP_REQ,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Edge-to-node clearance & penetration
+  let minEdgeNodeGapWorld = Infinity;
+  for (let ei = 0; ei < nonSelfEdges.length; ei++) {
+    const e = nonSelfEdges[ei];
+    const segs = edgeSegs[ei];
+    for (const s of segs) {
+      const isStart = s.segIdx === 0;
+      const isEnd = s.segIdx === s.segCount - 1;
+      for (const n of nodes) {
+        const isOwn = (isStart && n.id === e.sourceId) || (isEnd && n.id === e.targetId);
+        const l = n.x;
+        const r = n.x + n.width;
+        const t = n.y;
+        const b = n.y + n.height;
+        if (isOwn) {
+          if (s.orient === "H") {
+            const y = (s.a.y + s.b.y) * 0.5;
+            const lo = Math.min(s.a.x, s.b.x);
+            const hi = Math.max(s.a.x, s.b.x);
+            if (y > t + 1 && y < b - 1 && hi > l + 2 && lo < r - 2) {
+              nodePenetrations++;
+              violations.push({
+                rule: "H1",
+                code: "EDGE_NODE_OVERLAP",
+                message: `Edge ${e.id} penetrates own endpoint node ${n.id}`,
+                objectIds: [e.id, n.id],
+              });
+            }
+          } else if (s.orient === "V") {
+            const x = (s.a.x + s.b.x) * 0.5;
+            const lo = Math.min(s.a.y, s.b.y);
+            const hi = Math.max(s.a.y, s.b.y);
+            if (x > l + 1 && x < r - 1 && hi > t + 2 && lo < b - 2) {
+              nodePenetrations++;
+              violations.push({
+                rule: "H1",
+                code: "EDGE_NODE_OVERLAP",
+                message: `Edge ${e.id} penetrates own endpoint node ${n.id}`,
+                objectIds: [e.id, n.id],
+              });
+            }
+          }
+          continue;
+        }
+        const d = segmentToRectDist(s.a, s.b, nodeRect(n));
+        if (d < minEdgeNodeGapWorld) minEdgeNodeGapWorld = d;
+        if (d <= 0.5) {
+          nodePenetrations++;
+          violations.push({
+            rule: "H1",
+            code: "EDGE_NODE_OVERLAP",
+            message: `Edge ${e.id} traverses unrelated node ${n.id}`,
+            objectIds: [e.id, n.id],
+            location: { x: (s.a.x + s.b.x) * 0.5, y: (s.a.y + s.b.y) * 0.5 },
+            observed: d,
+            required: MIN_NODE_CLEAR,
+          });
+        } else if (d < MIN_NODE_CLEAR) {
+          violations.push({
+            rule: "H3",
+            code: "EDGE_NODE_CLEARANCE",
+            message: `Edge ${e.id} clears node ${n.id} by ${d.toFixed(2)}px < ${MIN_NODE_CLEAR}px`,
+            objectIds: [e.id, n.id],
+            location: { x: (s.a.x + s.b.x) * 0.5, y: (s.a.y + s.b.y) * 0.5 },
+            observed: d,
+            required: MIN_NODE_CLEAR,
+          });
+        }
+      }
+    }
+  }
+
+  // Node-to-node clearance
+  let minNodeNodeGapWorld = Infinity;
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const d = rectToRectDist(nodeRect(nodes[i]), nodeRect(nodes[j]));
+      if (d < minNodeNodeGapWorld) minNodeNodeGapWorld = d;
+    }
+  }
+
+  // Port-to-port minimum separation per node face
+  const facePorts = new Map<string, number[]>();
+  const addPort = (nodeId: string, pt: Point2D, side: string) => {
+    const key = `${nodeId}:${side}`;
+    let arr = facePorts.get(key);
+    if (!arr) {
+      arr = [];
+      facePorts.set(key, arr);
+    }
+    arr.push(side === "N" || side === "S" ? pt.x : pt.y);
+  };
+  for (const e of nonSelfEdges) {
+    addPort(e.sourceId, e.sourcePort.point, e.sourcePort.side);
+    addPort(e.targetId, e.targetPort.point, e.targetPort.side);
+  }
+  let minPortSepWorld = Infinity;
+  for (const coords of facePorts.values()) {
+    coords.sort((a, b) => a - b);
+    for (let i = 1; i < coords.length; i++) {
+      const gap = coords[i] - coords[i - 1];
+      if (gap < minPortSepWorld) minPortSepWorld = gap;
+    }
+  }
+
+  // Label collision checks (when labelPlacement is present)
+  let labelNodeOverlaps = 0;
+  let labelLabelOverlaps = 0;
+  const labelRects: Array<{ edgeId: string; rect: Rect2D }> = [];
+  for (const e of nonSelfEdges) {
+    if (!e.labelPlacement) continue;
+    const lr: Rect2D = {
+      x: e.labelPlacement.x,
+      y: e.labelPlacement.y,
+      width: e.labelPlacement.width,
+      height: e.labelPlacement.height,
+    };
+    for (const n of nodes) {
+      if (rectToRectDist(lr, nodeRect(n)) <= 0.5) {
+        labelNodeOverlaps++;
+        violations.push({
+          rule: "H3",
+          code: "LABEL_NODE_OVERLAP",
+          message: `Label on edge ${e.id} overlaps node ${n.id}`,
+          objectIds: [e.id, n.id],
+          location: { x: lr.x + lr.width * 0.5, y: lr.y + lr.height * 0.5 },
+        });
+      }
+    }
+    for (const prev of labelRects) {
+      if (rectToRectDist(lr, prev.rect) <= 0.5) {
+        labelLabelOverlaps++;
+        violations.push({
+          rule: "H3",
+          code: "LABEL_LABEL_OVERLAP",
+          message: `Labels on edges ${e.id} and ${prev.edgeId} overlap`,
+          objectIds: [e.id, prev.edgeId],
+          location: { x: lr.x + lr.width * 0.5, y: lr.y + lr.height * 0.5 },
+        });
+      }
+    }
+    labelRects.push({ edgeId: e.id, rect: lr });
+  }
+
+  // Component statuses
+  const componentStatuses: ComponentStatus[] = analysis.components.map((comp) => {
+    const compCrossings = crossings.filter((c) => c.componentId === comp.id);
+    const compEdgeSet = new Set(comp.edgeIds);
+    const compNodeSet = new Set(comp.nodeIds);
+    const compHardViols = violations.filter((v) =>
+      v.objectIds.some((id) => compEdgeSet.has(id) || compNodeSet.has(id)),
+    );
+    let status: ComponentStatusKind;
+    if (compHardViols.length > 0) {
+      status = "NO_FEASIBLE_LAYOUT_FOUND";
+    } else if (compCrossings.length > 0) {
+      status = "VALID_WITH_CROSSINGS";
+    } else {
+      status = "VALID";
+    }
+    return {
+      id: comp.id,
+      status,
+      planar: comp.isPlanar,
+      crossings: compCrossings.length,
+      lowerBound: comp.crossingLowerBound,
+      certifiedMinimal: compCrossings.length === comp.crossingLowerBound,
+      kuratowskiWitness: comp.blocks.flatMap((b) => b.kuratowskiWitness),
+      nodeCount: comp.nodeIds.length,
+      edgeCount: comp.edgeIds.length,
+    };
+  });
+
+  let diagramStatus: ComponentStatusKind = "VALID";
+  if (violations.length > 0 || componentStatuses.some((c) => c.status === "NO_FEASIBLE_LAYOUT_FOUND")) {
+    diagramStatus = "NO_FEASIBLE_LAYOUT_FOUND";
+  } else if (crossings.length > 0) {
+    diagramStatus = "VALID_WITH_CROSSINGS";
+  }
+
+  // Bounds & elegance
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const n of nodes) {
+    minX = Math.min(minX, n.x);
+    minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + n.width);
+    maxY = Math.max(maxY, n.y + n.height);
+  }
+  const bw = Number.isFinite(minX) ? Math.max(1, maxX - minX) : 1;
+  const bh = Number.isFinite(minY) ? Math.max(1, maxY - minY) : 1;
+
+  const anchored = nodes.filter((n) => n.persistedAnchor !== null);
+  const meanAnchorDisplacement =
+    anchored.length > 0
+      ? anchored.reduce((s, n) => s + n.anchorDisplacement, 0) / anchored.length
+      : 0;
+  const maxAnchorDisplacement =
+    anchored.length > 0
+      ? Math.max(...anchored.map((n) => n.anchorDisplacement))
+      : 0;
+
+  const meanDetourRatio = detourCount > 0 ? sumDetour / detourCount : 1;
+  const minClear = Math.min(minEdgeGapWorld, minEdgeNodeGapWorld, minNodeNodeGapWorld);
+  const analyticZoomMinDpr1 = Number.isFinite(minClear) && minClear > 0 ? Math.min(5, 2.5 / minClear) : 1;
+  const analyticZoomMinDpr2 = Number.isFinite(minClear) && minClear > 0 ? Math.min(5, 1.5 / minClear) : 1;
+
+  const elegance: EleganceMetrics = {
+    crossingCount: crossings.length,
+    minCrossingAngleDeg: crossings.length > 0 ? 90 : null,
+    meanCrossingAngleDeg: crossings.length > 0 ? 90 : null,
+    totalTurningRad: totalBends * (Math.PI / 2),
+    unnecessaryTurningCount: 0,
+    maxDetourRatio: maxDetour,
+    meanDetourRatio,
+    minAngularResolutionRatio: 1,
+    crowdingFraction:
+      nonSelfEdges.length > 0 ? Math.min(1, tightParallelPairsUnder7px / Math.max(1, nonSelfEdges.length)) : 0,
+    boundingArea: bw * bh,
+    aspectRatio: bh > 0 ? bw / bh : 1,
+    totalEdgeLength,
+    meanAnchorDisplacement,
+    maxAnchorDisplacement,
+  };
+
+  const validation: ValidationReport = {
+    valid: violations.length === 0,
+    diagramStatus,
+    components: componentStatuses,
+    crossings,
+    violations,
+    minEdgeGapWorld: Number.isFinite(minEdgeGapWorld) ? minEdgeGapWorld : Infinity,
+    minEdgeNodeGapWorld: Number.isFinite(minEdgeNodeGapWorld) ? minEdgeNodeGapWorld : Infinity,
+    minNodeNodeGapWorld: Number.isFinite(minNodeNodeGapWorld) ? minNodeNodeGapWorld : Infinity,
+    minPortSepWorld: Number.isFinite(minPortSepWorld) ? minPortSepWorld : Infinity,
+    analyticZoomMinDpr1,
+    analyticZoomMinDpr2,
+    elegance,
+  };
+
+  const orthogonalMetrics: OrthogonalMetrics = {
+    nonOrthoSegs,
+    selfIntersections,
+    hairpins,
+    collinearOverlaps,
+    nodePenetrations,
+    microSegsUnder8px,
+    clippedTargetStubs,
+    totalCrossings,
+    adjacentNodeCrossings,
+    samePairCrossings,
+    crossingsWithin14pxOfPort,
+    totalBends,
+    maxBends,
+    meanDetourRatio,
+    maxDetourRatio: maxDetour,
+    minParallelGapWorld: Number.isFinite(minEdgeGapWorld) ? minEdgeGapWorld : Infinity,
+    tightParallelPairsUnder7px,
+    minEdgeNodeGapWorld: Number.isFinite(minEdgeNodeGapWorld) ? minEdgeNodeGapWorld : Infinity,
+    minPortSepWorld: Number.isFinite(minPortSepWorld) ? minPortSepWorld : Infinity,
+    labelNodeOverlaps,
+    labelLabelOverlaps,
+  };
+
+  return { validation, orthogonalMetrics };
 }

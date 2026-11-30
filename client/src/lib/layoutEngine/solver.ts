@@ -120,6 +120,8 @@ export interface SolveOptions {
   scaleFactor?: number;
   /** Run local reroute test in validator (can skip on huge dense graphs for speed). */
   runLocalRerouteCheck?: boolean;
+  /** Active edge routing mode; orthogonal mode uses compact non-planar placement and 90° port pitch. */
+  routingMode?: "smooth" | "orthogonal";
 }
 
 /** Base text-driven box dimensions for a node (never truncates label!). */
@@ -154,6 +156,167 @@ interface BlockLayout {
   isDenseRing: boolean;
 }
 
+/**
+ * Compact 0-crossing embedding for 2-pole series-parallel planar blocks
+ * (e.g. K_{2,m} + pole chord + path chains between the two poles).
+ * Standard Tutte barycentric embedding collapses all interior chains onto a
+ * degenerate midpoint when the graph has a 2-vertex cut {poleA, poleB}, forcing
+ * uniform scaling up to 3500-4600px. Placing the two poles above and below an
+ * ordered horizontal equator (with a clean central corridor if the poles are
+ * directly connected) keeps the drawing 0-crossing and ~4-10x more compact!
+ */
+function tryLayoutTwoPolePlanarBlock(
+  block: BiconnectedBlock,
+  nodeBaseSizes: Map<string, { w: number; h: number }>,
+  scale: number,
+): Map<string, Point2D> | null {
+  const n = block.nodeIds.length;
+  if (n < 5) return null;
+
+  const adj = new Map<string, Map<string, number>>();
+  for (const id of block.nodeIds) adj.set(id, new Map());
+  for (const se of block.simpleEdges) {
+    adj.get(se.u)!.set(se.v, se.weight);
+    adj.get(se.v)!.set(se.u, se.weight);
+  }
+
+  const sortedByDeg = [...block.nodeIds].sort(
+    (a, b) =>
+      (adj.get(b)!.size - adj.get(a)!.size) ||
+      a.localeCompare(b),
+  );
+  const poleA = sortedByDeg[0];
+  const poleB = sortedByDeg[1];
+  const degA = adj.get(poleA)!.size;
+  const degB = adj.get(poleB)!.size;
+  if (degA < 3 || degB < 3) return null;
+  if (degA < Math.ceil((n - 1) * 0.75) || degB < Math.ceil((n - 1) * 0.75)) return null;
+
+  const poleSet = new Set([poleA, poleB]);
+  const midIds = block.nodeIds.filter((id) => !poleSet.has(id));
+  if (midIds.length < 3) return null;
+
+  // Partition midIds into connected components after removing {poleA, poleB}.
+  // Require >= 3 components where each component is a simple path (size 1..3),
+  // guaranteeing strict 0-crossing planar placement along a horizontal equator!
+  const visited = new Set<string>();
+  const pathChains: string[][] = [];
+  for (const start of midIds.sort()) {
+    if (visited.has(start)) continue;
+    const comp: string[] = [];
+    const q = [start];
+    visited.add(start);
+    while (q.length > 0) {
+      const u = q.shift()!;
+      comp.push(u);
+      for (const nb of adj.get(u)!.keys()) {
+        if (!poleSet.has(nb) && !visited.has(nb)) {
+          visited.add(nb);
+          q.push(nb);
+        }
+      }
+    }
+    if (comp.length > 3) return null;
+
+    // Verify `comp` is a simple path and order it end-to-end
+    const compSet = new Set(comp);
+    let internalEdgeDoubled = 0;
+    const degInComp = new Map<string, number>();
+    for (const u of comp) {
+      let d = 0;
+      for (const nb of adj.get(u)!.keys()) {
+        if (compSet.has(nb)) d++;
+      }
+      if (d > 2) return null;
+      degInComp.set(u, d);
+      internalEdgeDoubled += d;
+    }
+    if (internalEdgeDoubled / 2 !== comp.length - 1) return null;
+
+    // Walk path from lexicographically smallest endpoint
+    const endpoints = comp.filter((u) => (degInComp.get(u) ?? 0) <= 1).sort();
+    if (endpoints.length === 0) return null;
+    const orderedPath: string[] = [];
+    let cur: string | undefined = endpoints[0];
+    let prev: string | undefined = undefined;
+    while (cur) {
+      orderedPath.push(cur);
+      const next: string | undefined = [...adj.get(cur)!.keys()]
+        .filter((nb) => compSet.has(nb) && nb !== prev)
+        .sort()[0];
+      prev = cur;
+      cur = next;
+    }
+    pathChains.push(orderedPath);
+  }
+
+  if (pathChains.length < 3) return null;
+
+  // Sort chains deterministically: heavier/longer chains near the center-right or
+  // balanced across left/right halves around the central poleA<->poleB corridor.
+  pathChains.sort((a, b) => a.length - b.length || a[0].localeCompare(b[0]));
+
+  const poleDirectWeight = adj.get(poleA)!.get(poleB) ?? 0;
+  const leftNodes: string[] = [];
+  const rightNodes: string[] = [];
+  for (const chain of pathChains) {
+    if (leftNodes.length <= rightNodes.length) {
+      leftNodes.push(...chain);
+    } else {
+      rightNodes.push(...chain);
+    }
+  }
+
+  const gapX = Math.round(34 * scale);
+  const centerGapX =
+    poleDirectWeight > 0
+      ? Math.round(Math.max(64, poleDirectWeight * 22 + 44) * scale)
+      : gapX;
+
+  const widthOf = (id: string) => nodeBaseSizes.get(id)?.w ?? 140;
+  const heightOf = (id: string) => nodeBaseSizes.get(id)?.h ?? 50;
+
+  const leftW =
+    leftNodes.reduce((s, id) => s + widthOf(id), 0) +
+    Math.max(0, leftNodes.length - 1) * gapX;
+
+  const centers = new Map<string, Point2D>();
+  // Place left half ending at -centerGapX/2 and right half starting at +centerGapX/2
+  // so x=0 is the exact center corridor for poleA <-> poleB!
+  let curX = -centerGapX * 0.5 - leftW;
+  for (const id of leftNodes) {
+    const w = widthOf(id);
+    centers.set(id, { x: curX + w * 0.5, y: 0 });
+    curX += w + gapX;
+  }
+  curX = centerGapX * 0.5;
+  for (const id of rightNodes) {
+    const w = widthOf(id);
+    centers.set(id, { x: curX + w * 0.5, y: 0 });
+    curX += w + gapX;
+  }
+
+  let maxMidH = 50;
+  let maxPoleBundleW = 1;
+  for (const id of midIds) {
+    maxMidH = Math.max(maxMidH, heightOf(id));
+    maxPoleBundleW = Math.max(
+      maxPoleBundleW,
+      adj.get(poleA)!.get(id) ?? 0,
+      adj.get(poleB)!.get(id) ?? 0,
+    );
+  }
+  const poleRowGap = Math.round(
+    Math.max(108, 84 + maxPoleBundleW * 16 + Math.max(0, midIds.length - 4) * 14) * scale,
+  );
+  const yPoleA = -(maxMidH * 0.5 + poleRowGap + heightOf(poleA) * 0.5);
+  const yPoleB = maxMidH * 0.5 + poleRowGap + heightOf(poleB) * 0.5;
+
+  centers.set(poleA, { x: 0, y: yPoleA });
+  centers.set(poleB, { x: 0, y: yPoleB });
+  return centers;
+}
+
 function layoutBlock(
   block: BiconnectedBlock,
   nodeBaseSizes: Map<string, { w: number; h: number }>,
@@ -173,8 +336,17 @@ function layoutBlock(
   // port stacks, but avoid the old 70px+ air that tripled bounding area.
   const baseUnit = Math.max(avgW * 1.08, avgH * 1.9, 132) * scale;
 
-  // Case 1: Planar biconnected block -> Tutte barycentric embedding (0 crossings!)
+  // Case 1: Planar biconnected block -> 2-pole series-parallel fast path or Tutte embedding (0 crossings!)
   if (block.isPlanar && block.embedding) {
+    const twoPole = tryLayoutTwoPolePlanarBlock(block, nodeBaseSizes, scale);
+    if (twoPole) {
+      return {
+        centers: twoPole,
+        crossingChains: new Map(),
+        radius: computeRadius(twoPole),
+        isDenseRing: false,
+      };
+    }
     const outerRadius = Math.max(baseUnit * 0.68, baseUnit * (n / 5.2)) * (1 + Math.max(0, maxWeight - 2) * 0.08);
     const raw = tutteEmbedPlanar(
       block.nodeIds,
@@ -1385,7 +1557,7 @@ function allocateSizingAndPorts(
   centers: Map<string, Point2D>,
   crossingChains: Map<string, CrossingPointSpec[]>,
   measurer: TextMeasurer,
-  options: { skipDecollide?: boolean } = {},
+  options: { skipDecollide?: boolean; orthogonalPortPitch?: boolean; routingMode?: "smooth" | "orthogonal" } = {},
 ): {
   placedNodes: PlacedNode[];
   bundles: EdgeBundleInfo[];
@@ -1460,12 +1632,100 @@ function allocateSizingAndPorts(
     portsByNodeSide.set(n.id, { N: [], S: [], E: [], W: [] });
   }
 
+  const outDegByNode = new Map<string, number>();
+  const inDegByNode = new Map<string, number>();
+  if (options.orthogonalPortPitch) {
+    for (const e of input.edges) {
+      if (e.sourceId === e.targetId) continue;
+      outDegByNode.set(e.sourceId, (outDegByNode.get(e.sourceId) ?? 0) + 1);
+      inDegByNode.set(e.targetId, (inDegByNode.get(e.targetId) ?? 0) + 1);
+    }
+  }
+
+  function smoothstep(edge0: number, edge1: number, x: number): number {
+    if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
+    const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  }
+
+  /** Continuous [0, 1] severity of a same-row sibling box blocking a horizontal exit. */
+  function horizontalBlockerSeverity(
+    fromId: string,
+    toId: string,
+    fromPos: Point2D,
+    aimPos: Point2D,
+  ): number {
+    const sf = boxSize.get(fromId);
+    if (!sf) return 0;
+    const minX = Math.min(fromPos.x, aimPos.x);
+    const maxX = Math.max(fromPos.x, aimPos.x);
+    let maxSev = 0;
+    for (const [obsId, obsPos] of centers) {
+      if (obsId === fromId || obsId === toId) continue;
+      const intoX = Math.min(obsPos.x - minX, maxX - obsPos.x);
+      if (intoX <= 0) continue;
+      const so = boxSize.get(obsId);
+      if (!so) continue;
+      const halfSum = (sf.h + so.h) * 0.5;
+      const dyObs = Math.abs(obsPos.y - fromPos.y);
+      const ySev = 1 - smoothstep(halfSum, halfSum + 24, dyObs);
+      const xSev = smoothstep(4, 24, intoX);
+      const sev = xSev * ySev;
+      if (sev > maxSev) maxSev = sev;
+    }
+    return maxSev;
+  }
+
   function assignSide(
     fromPos: Point2D,
     aimPos: Point2D,
+    isTargetSinkSide?: boolean,
+    fromId?: string,
+    toId?: string,
   ): Side {
     const dx = aimPos.x - fromPos.x;
     const dy = aimPos.y - fromPos.y;
+    if ((options.orthogonalPortPitch || options.routingMode === "orthogonal") && fromId && toId) {
+      const sf = boxSize.get(fromId);
+      const st = boxSize.get(toId);
+      if (sf && st) {
+        const gapY = Math.abs(dy) - (sf.h + st.h) * 0.5;
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
+        const denom = absDx + absDy + 1e-6;
+        const horizScore = absDx / denom;
+        let vertScore = absDy / denom;
+
+        // Smooth cross-tier separation factor (tapers across 14px..56px instead of a 40px cliff)
+        const tierFactor = smoothstep(14, 56, gapY);
+        if (tierFactor > 0) {
+          const outDeg = outDegByNode.get(fromId) ?? 0;
+
+          // 1. On compact non-planar orthogonal layouts, sink/leaf-row targets sitting
+          //    cleanly below/above their sender taper smoothly toward their open N/S face.
+          if (options.orthogonalPortPitch && isTargetSinkSide) {
+            const sinkFactor = 1 - smoothstep(1, 3.5, outDeg);
+            vertScore += 0.72 * tierFactor * sinkFactor;
+          }
+
+          // 2. When a horizontal exit/entry toward another tier is obstructed by a
+          //    same-row sibling box, taper preference toward the open N/S face smoothly
+          //    with blocker severity and node out-degree (no hard cliff at outDeg=8 or gapY=40).
+          const blockerSev = horizontalBlockerSeverity(fromId, toId, fromPos, aimPos);
+          if (blockerSev > 0) {
+            if (!options.orthogonalPortPitch && isTargetSinkSide) {
+              vertScore += 0.65 * tierFactor * blockerSev;
+            } else if (options.orthogonalPortPitch && !isTargetSinkSide) {
+              const modDegFactor = 1 - smoothstep(6, 12, outDeg);
+              vertScore += 0.65 * tierFactor * modDegFactor * blockerSev;
+            }
+          }
+        }
+
+        if (vertScore > horizScore) return dy >= 0 ? "S" : "N";
+        return dx >= 0 ? "E" : "W";
+      }
+    }
     // Use true Euclidean angle (not aspect-skewed) so every edge exits its face
     // at >= 45° — never at a grazing angle that collapses parallel clear gaps!
     if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? "E" : "W";
@@ -1507,8 +1767,8 @@ function allocateSizingAndPorts(
         ? b.crossingPts[b.crossingPts.length - 1].point
         : ps;
 
-    const sideS = assignSide(ps, aimFromS);
-    const sideT = assignSide(pt, aimFromT);
+    const sideS = assignSide(ps, aimFromS, false, e.sourceId, e.targetId);
+    const sideT = assignSide(pt, aimFromT, b.crossingPts.length === 0, e.targetId, e.sourceId);
 
     const rayS = normalize(aimFromS.x - ps.x, aimFromS.y - ps.y);
     const rayT = normalize(aimFromT.x - pt.x, aimFromT.y - pt.y);
@@ -1545,6 +1805,135 @@ function allocateSizingAndPorts(
       oppPaintedHalfWidth: srcHalfW,
       strokeWidth: sw,
     });
+  }
+
+  // Orthogonal multi-face port spilling (non-planar hubs only): when a
+  // high-degree hub accumulates excessive ports on one face (> 16), spill only
+  // small (<= 3 edge) distant/non-facing extreme bundles onto an empty/lightly-used
+  // adjacent face so hubs don't inflate into giant billboards while NEVER breaking
+  // planar embeddings or large parallel facing buses.
+  if (options.orthogonalPortPitch) {
+    const MAX_PORTS_PER_FACE = 16;
+    const MAX_SPILL_BUNDLE_SIZE = 3;
+    const bundleLookup = new Map(bundles.map((b) => [b.edge.id, b]));
+    const spillOrder: Side[] = ["E", "W", "N", "S"];
+    for (const node of input.nodes) {
+      const sides = portsByNodeSide.get(node.id)!;
+      const nodePos = centers.get(node.id);
+      if (!nodePos) continue;
+
+      let guard = 0;
+      while (guard++ < 8) {
+        let spilled = false;
+        for (const face of spillOrder) {
+          const list = sides[face];
+          if (list.length <= MAX_PORTS_PER_FACE) continue;
+
+          // Group ports on this face by otherNodeId (never split a neighbor bundle!)
+          const byNbr = new Map<string, PendingPort[]>();
+          for (const p of list) {
+            let arr = byNbr.get(p.otherNodeId);
+            if (!arr) {
+              arr = [];
+              byNbr.set(p.otherNodeId, arr);
+            }
+            arr.push(p);
+          }
+          if (byNbr.size < 2) continue;
+
+          const nbrGroups = [...byNbr.entries()]
+            .map(([nbrId, ports]) => {
+              const otherPos = centers.get(nbrId);
+              const meanOrder = ports.reduce((s, p) => s + p.tangentOrder, 0) / ports.length;
+              return { nbrId, ports, otherPos, meanOrder };
+            })
+            .sort((a, b) => a.meanOrder - b.meanOrder);
+
+          const isEW = face === "E" || face === "W";
+          const loSide: Side = isEW ? "N" : "W";
+          const hiSide: Side = isEW ? "S" : "E";
+          const loGroup = nbrGroups[0];
+          const hiGroup = nbrGroups[nbrGroups.length - 1];
+          const nodeSz = boxSize.get(node.id) ?? { w: 120, h: 50 };
+
+          // Only spill small bundles whose neighbor sits clearly past the node's
+          // perpendicular extent (no direct face overlap) onto a lightly-loaded face.
+          const loOtherSz = boxSize.get(loGroup.nbrId) ?? { w: 120, h: 50 };
+          const hiOtherSz = boxSize.get(hiGroup.nbrId) ?? { w: 120, h: 50 };
+          const loClearDirection = Boolean(
+            loGroup.otherPos &&
+              loGroup.ports.length <= MAX_SPILL_BUNDLE_SIZE &&
+              sides[loSide].length <= 4 &&
+              (isEW
+                ? loGroup.otherPos.y + loOtherSz.h * 0.5 < nodePos.y - nodeSz.h * 0.5 - 20
+                : loGroup.otherPos.x + loOtherSz.w * 0.5 < nodePos.x - nodeSz.w * 0.5 - 20),
+          );
+          const hiClearDirection = Boolean(
+            hiGroup.otherPos &&
+              hiGroup.ports.length <= MAX_SPILL_BUNDLE_SIZE &&
+              sides[hiSide].length <= 4 &&
+              (isEW
+                ? hiGroup.otherPos.y - hiOtherSz.h * 0.5 > nodePos.y + nodeSz.h * 0.5 + 20
+                : hiGroup.otherPos.x - hiOtherSz.w * 0.5 > nodePos.x + nodeSz.w * 0.5 + 20),
+          );
+
+          let chosen: { grp: typeof loGroup; targetSide: Side } | null = null;
+          const canSpillLo =
+            loClearDirection &&
+            sides[loSide].length + loGroup.ports.length <= list.length - 4;
+          const canSpillHi =
+            hiClearDirection &&
+            sides[hiSide].length + hiGroup.ports.length <= list.length - 4;
+
+          if (canSpillLo && canSpillHi) {
+            const loScore =
+              sides[loSide].length +
+              (loGroup.otherPos
+                ? (isEW ? loGroup.otherPos.y - nodePos.y : loGroup.otherPos.x - nodePos.x) * 0.01
+                : 0);
+            const hiScore =
+              sides[hiSide].length -
+              (hiGroup.otherPos
+                ? (isEW ? hiGroup.otherPos.y - nodePos.y : hiGroup.otherPos.x - nodePos.x) * 0.01
+                : 0);
+            chosen =
+              loScore <= hiScore
+                ? { grp: loGroup, targetSide: loSide }
+                : { grp: hiGroup, targetSide: hiSide };
+          } else if (canSpillLo) {
+            chosen = { grp: loGroup, targetSide: loSide };
+          } else if (canSpillHi) {
+            chosen = { grp: hiGroup, targetSide: hiSide };
+          }
+
+          if (!chosen) continue;
+
+          const movingIds = new Set(chosen.grp.ports.map((p) => p.edgeId));
+          sides[face] = list.filter((p) => !movingIds.has(p.edgeId));
+          for (const p of chosen.grp.ports) {
+            const b = bundleLookup.get(p.edgeId);
+            const otherPos = centers.get(p.otherNodeId) ?? nodePos;
+            const aimPos =
+              b && b.crossingPts.length > 0
+                ? p.end === "source"
+                  ? b.crossingPts[0].point
+                  : b.crossingPts[b.crossingPts.length - 1].point
+                : otherPos;
+            const ray = normalize(aimPos.x - nodePos.x, aimPos.y - nodePos.y);
+            const centeredIdx = b ? b.bundleIndex - (b.bundleSize - 1) / 2 : 0;
+            const cwShift = b
+              ? (p.end === "source" ? 1 : -1) * centeredIdx * 0.002 * b.canonicalSign
+              : 0;
+            p.side = chosen.targetSide;
+            p.tangentOrder = sideTangentOrder(chosen.targetSide, ray, cwShift);
+            sides[chosen.targetSide].push(p);
+          }
+          spilled = true;
+          break;
+        }
+        if (!spilled) break;
+      }
+    }
   }
 
   // Dynamically grow any node whose side perimeter cannot fit its assigned ports
@@ -1602,6 +1991,15 @@ function allocateSizingAndPorts(
 
   const portPairStep = (prev: PendingPort, cur: PendingPort, listLen: number): number => {
     const maxSw = Math.max(prev.strokeWidth, cur.strokeWidth);
+    if (options.orthogonalPortPitch) {
+      // Orthogonal edges exit strictly at 90°, so exact H2 separation (without the
+      // 1.45x diagonal projection factor) keeps high-degree boxes compact and legible.
+      const ownH2 = 3 * maxSw + prev.paintedHalfWidth + cur.paintedHalfWidth + 1.0;
+      const oppH2 = 3 * maxSw + prev.oppPaintedHalfWidth + cur.oppPaintedHalfWidth + 0.9;
+      const bundleBonus =
+        listLen >= 4 && prev.otherNodeId !== cur.otherNodeId ? 4.0 : 0;
+      return Math.max(12.0, ownH2, oppH2) + bundleBonus;
+    }
     const diagSep =
       DIAG_FACTOR * (3 * maxSw + prev.paintedHalfWidth + cur.paintedHalfWidth) +
       PORT_EXTRA_MARGIN;
@@ -1892,6 +2290,9 @@ function routeAllEdges(
       dashed: e.dashed,
       dashPattern: e.dashPattern,
       specKey: e.specKey,
+      bundleSpecKeys: e.bundleSpecKeys,
+      bundleRuleCount: e.bundleRuleCount,
+      label: e.label,
       tooltip: e.tooltip,
       arrowWidth: aw,
       arrowLength: al,
@@ -2656,22 +3057,26 @@ function compactPlanarPlacement(
         if (w >= 2 && db.shortfall > 0) {
           energy += 25 * w * db.shortfall;
         }
-        // Penalize overhang of a heavy facing bundle's port band past the opposite
-        // node's sharp-corner usable face, plus any shortage in shared usable face span
-        // needed to fit all `w` edges at full arrowhead pitch (0-bend straight lines!).
-        if (w >= 4 || ovPerp > 0) {
+        // Smoothly taper overhang penalty with bundle weight (no hard cliff at w=4),
+        // plus any shortage in shared usable face span needed for 0-bend straight lines.
+        const smoothRamp = (e0: number, e1: number, x: number): number => {
+          const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+          return t * t * (3 - 2 * t);
+        };
+        const overhangRamp = smoothRamp(2.5, 4.5, w);
+        if (overhangRamp > 0 || ovPerp > 0) {
           const uFaceLo = (db.horizFacing ? uT : uL) + 6;
           const uFaceHi = (db.horizFacing ? uB : uR) - 6;
           const vFaceLo = (db.horizFacing ? vT : vL) + 6;
           const vFaceHi = (db.horizFacing ? vB : vR) - 6;
-          if (w >= 4) {
+          if (overhangRamp > 0) {
             const overhang =
               Math.max(0, db.bU.hi - vFaceHi) +
               Math.max(0, vFaceLo - db.bU.lo) +
               Math.max(0, db.bV.hi - uFaceHi) +
               Math.max(0, uFaceLo - db.bV.lo);
             if (overhang > 0) {
-              energy += 4.0 * w * overhang;
+              energy += 4.0 * w * overhangRamp * overhang;
             }
           }
           const sharedUsable = Math.min(uFaceHi, vFaceHi) - Math.max(uFaceLo, vFaceLo);
@@ -2680,7 +3085,9 @@ function compactPlanarPlacement(
             energy += 4.5 * w * (minStraightSpan - Math.max(0, sharedUsable));
           }
         }
-        if (w >= 2 && db.rise > 24) {
+        // Taper diagonal obstacle clearance smoothly with rise (no cliff at rise=24px)
+        const riseRamp = w >= 2 ? smoothRamp(20, 36, db.rise) : 0;
+        if (riseRamp > 0) {
           for (const cid of compNodeIds) {
             if (cid === se.u || cid === se.v) continue;
             const rc = rects.get(cid)!;
@@ -2689,7 +3096,7 @@ function compactPlanarPlacement(
               segmentToRectDist(db.uHi, db.vHi, rc),
             );
             if (minD < 17) {
-              energy += 35 * w * (17 - minD);
+              energy += 35 * w * riseRamp * (17 - minD);
             }
           }
         }
@@ -3432,6 +3839,46 @@ function compactPlanarPlacement(
         }
       }
     }
+
+    // Post-compaction polish 2: align horizontal equator nodes in 2-pole blocks
+    // (nodes sitting between the same top/bottom poles whose Y centers drifted
+    // during individual sweeps) onto one crisp shared horizontal row!
+    const polePairGroups = new Map<string, string[]>();
+    for (const id of compNodeIds) {
+      const nbrs = adj.get(id) ?? [];
+      if (nbrs.length < 2 || nbrs.length > 4) continue;
+      const p = centers.get(id)!;
+      let topPole: string | null = null;
+      let botPole: string | null = null;
+      for (const { nbr } of nbrs) {
+        const pn = centers.get(nbr);
+        if (!pn) continue;
+        if (pn.y < p.y - 60) topPole = topPole ? (pn.y < centers.get(topPole)!.y ? nbr : topPole) : nbr;
+        else if (pn.y > p.y + 60) botPole = botPole ? (pn.y > centers.get(botPole)!.y ? nbr : botPole) : nbr;
+      }
+      if (topPole && botPole) {
+        const k = `${topPole}\0${botPole}`;
+        let arr = polePairGroups.get(k);
+        if (!arr) {
+          arr = [];
+          polePairGroups.set(k, arr);
+        }
+        arr.push(id);
+      }
+    }
+    for (const ids of polePairGroups.values()) {
+      if (ids.length < 3) continue;
+      const ys = ids.map((id) => centers.get(id)!.y).sort((a, b) => a - b);
+      const targetY = ys[Math.floor(ys.length / 2)];
+      for (const id of ids) {
+        const p = centers.get(id)!;
+        const dy = targetY - p.y;
+        if (Math.abs(dy) < 0.5 || Math.abs(dy) > 220) continue;
+        if (isCompFeasible(compNodeIds, cEdges, [id], 0, dy)) {
+          p.y += dy;
+        }
+      }
+    }
   };
 
   for (const comp of analysis.components) {
@@ -3440,8 +3887,24 @@ function compactPlanarPlacement(
     }
   }
 
-  // Refresh sizes and re-pack isolated nodes neatly beneath the compacted components
+  // Refresh sizes and re-pack multi-node components tightly if there are >= 2
+  // (shrinking a large planar block can otherwise leave a wide void beside smaller sibling components).
   sizes = refreshSizes();
+  const multiNodeComps = analysis.components.filter((c) => c.nodeIds.length > 1);
+  if (multiNodeComps.length >= 2) {
+    const compLayouts = multiNodeComps.map((comp) => {
+      const subCenters = new Map<string, Point2D>();
+      for (const id of comp.nodeIds) {
+        const p = centers.get(id);
+        if (p) subCenters.set(id, { ...p });
+      }
+      return { comp, centers: subCenters, crossingChains: new Map<string, CrossingPointSpec[]>() };
+    });
+    const repacked = packComponents(compLayouts, sizes, 34);
+    for (const [id, p] of repacked.centers) {
+      centers.set(id, p);
+    }
+  }
   repackIsolatedStrip(centers, sizes, analysis, 26, 16);
 
   // Normalize top-left origin to (40, 40)
@@ -4096,6 +4559,9 @@ function solveDenseRacGraph(
       dashed: s.edge.dashed,
       dashPattern: s.edge.dashPattern,
       specKey: s.edge.specKey,
+      bundleSpecKeys: s.edge.bundleSpecKeys,
+      bundleRuleCount: s.edge.bundleRuleCount,
+      label: s.edge.label,
       tooltip: s.edge.tooltip,
       arrowWidth: s.edge.directed ? (s.edge.arrowWidth ?? 8) : 0,
       arrowLength: s.edge.directed ? (s.edge.arrowLength ?? 10) : 0,
@@ -4131,6 +4597,368 @@ function solveDenseRacGraph(
 }
 
 /**
+ * Compact, structurally-clustered cardinal layout for dense non-planar graphs
+ * in Orthogonal (90°) mode. Groups nodes purely by graph-theoretic role
+ * (high-degree core hubs, intermediate brokers bridging hubs to sinks, and
+ * structurally equivalent sibling clusters) into clean cardinal rows/columns
+ * with generous internal bus corridors, avoiding the 5000px+ diagonal RAC
+ * staircase explosion while preserving crisp 90° port sizing.
+ */
+function solveCompactOrthogonalNonPlanar(
+  input: LayoutInputGraph,
+  analysis: GraphAnalysis,
+  measurer: TextMeasurer,
+  showEdgeLabels: boolean,
+  t0: number,
+): LayoutResult {
+  const nodes = input.nodes;
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const nonSelfEdges = input.edges.filter(
+    (e) => e.sourceId !== e.targetId && nodeMap.has(e.sourceId) && nodeMap.has(e.targetId),
+  );
+
+  // Build directed and undirected neighborhood summaries
+  const outNbrs = new Map<string, Set<string>>();
+  const inNbrs = new Map<string, Set<string>>();
+  const allNbrs = new Map<string, Set<string>>();
+  const wDeg = new Map<string, number>();
+  for (const n of nodes) {
+    outNbrs.set(n.id, new Set());
+    inNbrs.set(n.id, new Set());
+    allNbrs.set(n.id, new Set());
+    wDeg.set(n.id, 0);
+  }
+  for (const e of nonSelfEdges) {
+    outNbrs.get(e.sourceId)!.add(e.targetId);
+    inNbrs.get(e.targetId)!.add(e.sourceId);
+    allNbrs.get(e.sourceId)!.add(e.targetId);
+    allNbrs.get(e.targetId)!.add(e.sourceId);
+    wDeg.set(e.sourceId, (wDeg.get(e.sourceId) ?? 0) + 1);
+    wDeg.set(e.targetId, (wDeg.get(e.targetId) ?? 0) + 1);
+  }
+
+  const connectedIds = nodes.filter((n) => (allNbrs.get(n.id)?.size ?? 0) > 0).map((n) => n.id);
+  const isolatedIds = nodes.filter((n) => (allNbrs.get(n.id)?.size ?? 0) === 0).map((n) => n.id);
+  const N = connectedIds.length;
+
+  // 1. Identify Core Hubs: top-tier highest-degree nodes connecting to >= 65% of the
+  //    component AND within 82% of the maximum degree so intermediate brokers don't get
+  //    lumped into the core hub tier on smaller filtered subgraphs.
+  const byDegreeDesc = [...connectedIds].sort(
+    (a, b) =>
+      (allNbrs.get(b)!.size - allNbrs.get(a)!.size) ||
+      (wDeg.get(b)! - wDeg.get(a)!) ||
+      a.localeCompare(b),
+  );
+  const maxNbrDeg = byDegreeDesc.length > 0 ? allNbrs.get(byDegreeDesc[0])!.size : 0;
+  const hubThreshold = Math.max(
+    4,
+    Math.ceil(0.65 * Math.max(1, N - 1)),
+    Math.ceil(0.82 * maxNbrDeg),
+  );
+  let coreIds = byDegreeDesc.filter((id) => allNbrs.get(id)!.size >= hubThreshold).slice(0, 5);
+  if (coreIds.length === 0) {
+    coreIds = byDegreeDesc.slice(0, Math.min(3, byDegreeDesc.length));
+  }
+  const coreSet = new Set(coreIds);
+
+  // 2. Identify Intermediate Brokers: non-core nodes that bridge Core Hubs to >= 2 non-core targets
+  const remainingAfterCore = connectedIds.filter((id) => !coreSet.has(id));
+  const brokerIds = remainingAfterCore
+    .filter((id) => {
+      const hasCoreLink = [...allNbrs.get(id)!].some((nb) => coreSet.has(nb));
+      const nonCoreOut = [...outNbrs.get(id)!].filter((nb) => !coreSet.has(nb)).length;
+      return hasCoreLink && nonCoreOut >= 2;
+    })
+    .sort((a, b) => (wDeg.get(b)! - wDeg.get(a)!) || a.localeCompare(b));
+  const brokerSet = new Set(brokerIds);
+
+  // 3. Partition remaining nodes by broker attachment and structural equivalence
+  const restIds = remainingAfterCore.filter((id) => !brokerSet.has(id));
+  const downstreamIds = restIds
+    .filter((id) => [...allNbrs.get(id)!].some((nb) => brokerSet.has(nb)))
+    .sort((a, b) => a.localeCompare(b));
+  const downstreamSet = new Set(downstreamIds);
+
+  const hubOnlyIds = restIds.filter((id) => !downstreamSet.has(id));
+  const hubOnlySet = new Set(hubOnlyIds);
+  // Group hub-only nodes by external (core) neighbor signature + internal peer connectivity
+  const peerClusters: string[][] = [];
+  const leafClusters: string[][] = [];
+  const hubSigGroups = new Map<string, string[]>();
+  for (const id of hubOnlyIds) {
+    const extSig = [...allNbrs.get(id)!]
+      .filter((nb) => coreSet.has(nb))
+      .sort()
+      .join(",");
+    const hasPeer = [...allNbrs.get(id)!].some((nb) => !coreSet.has(nb) && hubOnlySet.has(nb));
+    const key = `${hasPeer ? "P" : "L"}:${extSig}`;
+    let arr = hubSigGroups.get(key);
+    if (!arr) {
+      arr = [];
+      hubSigGroups.set(key, arr);
+    }
+    arr.push(id);
+  }
+  for (const [key, ids] of [...hubSigGroups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    ids.sort((a, b) => a.localeCompare(b));
+    if (key.startsWith("P:")) peerClusters.push(ids);
+    else leafClusters.push(ids);
+  }
+
+  const topIds: string[] = [];
+  const eastIds: string[] = [];
+  const westIds: string[] = [];
+  const bottomIds: string[] = [...downstreamIds];
+  for (const grp of peerClusters) {
+    topIds.push(...grp);
+  }
+  let sideIdx = 0;
+  for (const grp of leafClusters) {
+    // If there are no brokers and a multi-node leaf cluster connects to >= 2 core hubs,
+    // place it in the bottom row so all core hubs reach it directly without routing through each other.
+    const coreLinkCount = [...allNbrs.get(grp[0])!].filter((nb) => coreSet.has(nb)).length;
+    if (brokerIds.length === 0 && coreIds.length >= 2 && coreLinkCount >= 2 && grp.length >= 2) {
+      bottomIds.push(...grp);
+    } else if (sideIdx++ % 2 === 0) {
+      eastIds.push(...grp);
+    } else {
+      westIds.push(...grp);
+    }
+  }
+
+  coreIds.sort((a, b) => a.localeCompare(b));
+
+  const centers = new Map<string, Point2D>();
+  let sizes = new Map<string, { w: number; h: number }>();
+  for (const n of nodes) {
+    sizes.set(n.id, baseNodeSize(n, measurer));
+  }
+
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, Math.round(v)));
+  const countBetween = (setA: Set<string>, setB: Set<string>): number => {
+    let c = 0;
+    for (const e of nonSelfEdges) {
+      if (
+        (setA.has(e.sourceId) && setB.has(e.targetId)) ||
+        (setB.has(e.sourceId) && setA.has(e.targetId))
+      ) {
+        c++;
+      }
+    }
+    return c;
+  };
+  const topSet = new Set(topIds);
+  const sideSet = new Set([...eastIds, ...westIds]);
+  const bottomSet = new Set(bottomIds);
+  let eCoreInternal = 0;
+  for (const e of nonSelfEdges) {
+    if (coreSet.has(e.sourceId) && coreSet.has(e.targetId)) eCoreInternal++;
+  }
+  const eCoreTop = countBetween(coreSet, topSet);
+  const eCoreSide = countBetween(coreSet, sideSet);
+  const eCoreBroker = countBetween(coreSet, brokerSet);
+  const eCoreBottom = countBetween(coreSet, bottomSet);
+  const eBrokerDown = countBetween(brokerSet, bottomSet);
+
+  const lblBonus = showEdgeLabels ? 24 : 0;
+  const dualTierMesh = coreIds.length >= 2 && brokerIds.length >= 2;
+  const coreGapX =
+    clamp(
+      48 + (eCoreInternal + eCoreBroker * 0.35) * (dualTierMesh ? 4.4 : 3.2),
+      64,
+      dualTierMesh ? 190 : 120,
+    ) + lblBonus;
+  const brokerGapX =
+    clamp(
+      48 + (eCoreBottom * 0.7 + eBrokerDown * 0.4 + (dualTierMesh ? eCoreBroker * 1.15 : 0)) * 4.0,
+      72,
+      dualTierMesh ? 240 : 135,
+    ) + lblBonus;
+  const brokerGapY =
+    clamp(44 + (eCoreBroker + eCoreBottom * 0.5) * 2.7, 62, coreIds.length >= 3 ? 175 : 145) + lblBonus;
+  const downGapX = clamp(24 + (eBrokerDown + eCoreBottom) * 0.65, 28, 52) + lblBonus;
+  const downGapY =
+    clamp(52 + (eBrokerDown + eCoreBottom) * 3.2, 76, coreIds.length >= 3 ? 185 : 155) + lblBonus;
+  const topGapX = clamp(36 + eCoreTop * 3.8, 46, 92) + lblBonus;
+  const topGapY = clamp(40 + eCoreTop * 4.5, 52, 112) + lblBonus;
+  const sideGapX = clamp(36 + eCoreSide * 5.5, 48, 110) + lblBonus;
+  const sideGapY = clamp(18 + eCoreSide * 1.4, 22, 34) + (showEdgeLabels ? 14 : 0);
+
+  const placeRow = (ids: string[], centerX: number, yCenter: number, gapX: number) => {
+    if (ids.length === 0) return { left: centerX, right: centerX, top: yCenter, bottom: yCenter };
+    const totalW =
+      ids.reduce((acc, id) => acc + (sizes.get(id)?.w ?? 140), 0) +
+      Math.max(0, ids.length - 1) * gapX;
+    let curX = centerX - totalW * 0.5;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const id of ids) {
+      const sz = sizes.get(id) ?? { w: 140, h: 50 };
+      centers.set(id, { x: curX + sz.w * 0.5, y: yCenter });
+      curX += sz.w + gapX;
+      minY = Math.min(minY, yCenter - sz.h * 0.5);
+      maxY = Math.max(maxY, yCenter + sz.h * 0.5);
+    }
+    return { left: centerX - totalW * 0.5, right: centerX + totalW * 0.5, top: minY, bottom: maxY };
+  };
+
+  const placeColumn = (ids: string[], xAnchor: number, anchorIsLeft: boolean, centerY: number, gapY: number) => {
+    if (ids.length === 0) return;
+    const totalH =
+      ids.reduce((acc, id) => acc + (sizes.get(id)?.h ?? 50), 0) +
+      Math.max(0, ids.length - 1) * gapY;
+    let curY = centerY - totalH * 0.5;
+    for (const id of ids) {
+      const sz = sizes.get(id) ?? { w: 140, h: 50 };
+      const cx = anchorIsLeft ? xAnchor + sz.w * 0.5 : xAnchor - sz.w * 0.5;
+      centers.set(id, { x: cx, y: curY + sz.h * 0.5 });
+      curY += sz.h + gapY;
+    }
+  };
+
+  const maxH = (ids: string[]) =>
+    ids.reduce((m, id) => Math.max(m, sizes.get(id)?.h ?? 50), 0);
+
+  const placeAll = () => {
+    const coreBox = placeRow(coreIds, 0, 0, coreGapX);
+
+    if (topIds.length > 0) {
+      const topH = maxH(topIds);
+      placeRow(topIds, 0, coreBox.top - topGapY - topH * 0.5, topGapX);
+    }
+
+    let lowerAnchorY = coreBox.bottom;
+    let brkBox = coreBox;
+    if (brokerIds.length > 0) {
+      const brkH = maxH(brokerIds);
+      brkBox = placeRow(brokerIds, 0, coreBox.bottom + brokerGapY + brkH * 0.5, brokerGapX);
+      lowerAnchorY = brkBox.bottom;
+    }
+
+    if (bottomIds.length > 0) {
+      const botH = maxH(bottomIds);
+      placeRow(bottomIds, 0, lowerAnchorY + downGapY + botH * 0.5, downGapX);
+    }
+
+    // Place side leaf columns cleanly outside both core and broker widths, and
+    // aligned so they do not hang down into the broker corridor below coreBox!
+    if (eastIds.length > 0) {
+      const eastH =
+        eastIds.reduce((acc, id) => acc + (sizes.get(id)?.h ?? 50), 0) +
+        Math.max(0, eastIds.length - 1) * sideGapY;
+      const eastX = Math.max(coreBox.right, brkBox.right) + sideGapX;
+      const eastCenterY =
+        brokerIds.length > 0 ? Math.min(0, coreBox.bottom - eastH * 0.5) : 0;
+      placeColumn(eastIds, eastX, true, eastCenterY, sideGapY);
+    }
+    if (westIds.length > 0) {
+      const westH =
+        westIds.reduce((acc, id) => acc + (sizes.get(id)?.h ?? 50), 0) +
+        Math.max(0, westIds.length - 1) * sideGapY;
+      const westX = Math.min(coreBox.left, brkBox.left) - sideGapX;
+      const westCenterY =
+        brokerIds.length > 0 ? Math.min(0, coreBox.bottom - westH * 0.5) : 0;
+      placeColumn(westIds, westX, false, westCenterY, sideGapY);
+    }
+
+    if (isolatedIds.length > 0) {
+      let maxY = -Infinity;
+      for (const id of connectedIds) {
+        const p = centers.get(id)!;
+        const sz = sizes.get(id)!;
+        maxY = Math.max(maxY, p.y + sz.h * 0.5);
+      }
+      const isoH = maxH(isolatedIds);
+      placeRow(isolatedIds, 0, (Number.isFinite(maxY) ? maxY : 0) + 48 + isoH * 0.5, 20);
+    }
+  };
+
+  // Iterative sizing + placement passes until 90° port-grown box sizes converge,
+  // with monotonic upper-envelope damping after pass 2 so side-flip oscillations
+  // can never leave boxes overlapping or corridors collapsed!
+  let lastChanged = true;
+  for (let pass = 0; pass < 6; pass++) {
+    placeAll();
+
+    const sized = allocateSizingAndPorts(input, centers, new Map(), measurer, {
+      skipDecollide: true,
+      orthogonalPortPitch: true,
+    });
+    let changed = false;
+    const nextSizes = new Map<string, { w: number; h: number }>();
+    for (const n of sized.placedNodes) {
+      const prev = sizes.get(n.id);
+      const nw = pass >= 2 && prev ? Math.max(prev.w, n.width) : n.width;
+      const nh = pass >= 2 && prev ? Math.max(prev.h, n.height) : n.height;
+      if (!prev || Math.abs(prev.w - nw) > 1 || Math.abs(prev.h - nh) > 1) {
+        changed = true;
+      }
+      nextSizes.set(n.id, { w: nw, h: nh });
+    }
+    sizes = nextSizes;
+    lastChanged = changed;
+    if (!changed) break;
+  }
+  if (lastChanged) {
+    placeAll();
+  }
+
+  // Normalize top-left to (40, 40)
+  let minX = Infinity;
+  let minY = Infinity;
+  for (const n of nodes) {
+    const p = centers.get(n.id)!;
+    const sz = sizes.get(n.id)!;
+    minX = Math.min(minX, p.x - sz.w * 0.5);
+    minY = Math.min(minY, p.y - sz.h * 0.5);
+  }
+  const shiftX = 40 - minX;
+  const shiftY = 40 - minY;
+  for (const p of centers.values()) {
+    p.x = Math.round((p.x + shiftX) * 10) / 10;
+    p.y = Math.round((p.y + shiftY) * 10) / 10;
+  }
+
+  const { placedNodes, bundles, sourcePorts, targetPorts } = allocateSizingAndPorts(
+    input,
+    centers,
+    new Map(),
+    measurer,
+    { skipDecollide: false, orthogonalPortPitch: true },
+  );
+  const routedEdges = routeAllEdges(
+    placedNodes,
+    bundles,
+    sourcePorts,
+    targetPorts,
+    showEdgeLabels,
+    measurer,
+    { humanLayout: true },
+  );
+  const validation = validateScene(
+    input,
+    analysis,
+    { nodes: placedNodes, edges: routedEdges },
+    { runLocalRerouteCheck: false },
+  );
+  const dt = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+  return {
+    engineVersion: ENGINE_VERSION,
+    graphRevision: input.graphRevision,
+    anchorRevision: input.anchorRevision,
+    seed: input.seed,
+    view: input.view,
+    nodes: placedNodes,
+    edges: routedEdges,
+    analysis,
+    validation,
+    bounds: computeSceneBounds(placedNodes, routedEdges),
+    computeTimeMs: dt,
+  };
+}
+
+/**
  * Full Stage A–G Solver:
  * Runs graph analysis -> candidate placement -> sizing & ports -> joint curve
  * routing -> iterative Stage F validation & repair until hard-valid!
@@ -4159,6 +4987,13 @@ export function solveLayout(
   // Detect whether any human-persisted positions exist
   const anchoredNodes = sortedNodes.filter((n) => n.persistedAnchor != null);
 
+  // Detect non-planar components and ultra-dense non-planar blocks (> 30 simple edges)
+  const hasNonPlanarComp = analysis.components.some((c) => !c.isPlanar);
+  const hasUltraDenseBlock = analysis.components.some((c) =>
+    c.blocks.some((b) => !b.isPlanar && b.simpleEdges.length > 30),
+  );
+  const multiNodeCompCount = analysis.components.filter((c) => c.nodeIds.length > 1).length;
+
   // Helper that overlays human-chosen persisted positions verbatim on top of an
   // algorithmic base layout (never rejecting or shifting human overrides).
   const applyPersistedAnchors = (
@@ -4179,14 +5014,76 @@ export function solveLayout(
     for (const n of baseResult.nodes) {
       centers.set(n.id, { x: n.cx, y: n.cy });
     }
+    // If only a subset of nodes have saved anchors and their coordinate frame is
+    // far from baseResult (e.g. migrating from an older staircase layout), translate
+    // unanchored nodes by the anchored centroid offset so they stay beside the cluster.
+    if (anchoredNodes.length > 0 && anchoredNodes.length < baseResult.nodes.length) {
+      let sumDx = 0;
+      let sumDy = 0;
+      let cnt = 0;
+      for (const n of anchoredNodes) {
+        if (!n.persistedAnchor) continue;
+        const baseC = centers.get(n.id);
+        if (!baseC) continue;
+        sumDx += n.persistedAnchor.x - baseC.x;
+        sumDy += n.persistedAnchor.y - baseC.y;
+        cnt++;
+      }
+      if (cnt > 0) {
+        const avgDx = sumDx / cnt;
+        const avgDy = sumDy / cnt;
+        if (Math.hypot(avgDx, avgDy) > 250) {
+          for (const [id, c] of centers) {
+            centers.set(id, { x: c.x + avgDx, y: c.y + avgDy });
+          }
+        }
+      }
+    }
+    const anchoredSet = new Set<string>();
     for (const n of anchoredNodes) {
       if (n.persistedAnchor) {
         centers.set(n.id, { ...n.persistedAnchor });
+        anchoredSet.add(n.id);
+      }
+    }
+    // Gently decollide unanchored nodes only (never moving human-anchored nodes)
+    // so migrated unanchored boxes never overlap human-placed neighbors.
+    if (anchoredSet.size > 0 && anchoredSet.size < baseResult.nodes.length) {
+      const szById = new Map(baseResult.nodes.map((n) => [n.id, { w: n.width, h: n.height }]));
+      const ids = baseResult.nodes.map((n) => n.id);
+      for (let pass = 0; pass < 24; pass++) {
+        let pushed = false;
+        for (const u of ids) {
+          if (anchoredSet.has(u)) continue;
+          const pu = centers.get(u)!;
+          const su = szById.get(u) ?? { w: 140, h: 50 };
+          for (const v of ids) {
+            if (u === v) continue;
+            const pv = centers.get(v)!;
+            const sv = szById.get(v) ?? { w: 140, h: 50 };
+            const minDx = (su.w + sv.w) * 0.5 + 36;
+            const minDy = (su.h + sv.h) * 0.5 + 36;
+            const dx = pu.x - pv.x;
+            const dy = pu.y - pv.y;
+            const ox = minDx - Math.abs(dx);
+            const oy = minDy - Math.abs(dy);
+            if (ox > 0 && oy > 0) {
+              pushed = true;
+              if (ox < oy) {
+                pu.x += (dx >= 0 ? 1 : -1) * (ox + 2);
+              } else {
+                pu.y += (dy >= 0 ? 1 : -1) * (oy + 2);
+              }
+            }
+          }
+        }
+        if (!pushed) break;
       }
     }
     const { placedNodes: aNodes, bundles: aBundles, sourcePorts: aSp, targetPorts: aTp } =
       allocateSizingAndPorts(normalizedInput, centers, new Map(), measurer, {
         skipDecollide: true,
+        orthogonalPortPitch: options.routingMode === "orthogonal" && hasNonPlanarComp,
       });
     const aEdges = routeAllEdges(aNodes, aBundles, aSp, aTp, showEdgeLabels, measurer, {
       humanLayout: true,
@@ -4213,12 +5110,23 @@ export function solveLayout(
     };
   };
 
-  // Use the exact 2-Sided Right-Angle Crossing (RAC) staircase solver for
-  // ultra-dense non-planar graphs (any block with > 30 simple edges, e.g. K12
-  // live Network Topology) so every crossing is guaranteed 90° and isolated!
-  const hasUltraDenseBlock = analysis.components.some((c) =>
-    c.blocks.some((b) => !b.isPlanar && b.simpleEdges.length > 30),
-  );
+  // For non-planar graphs in Orthogonal (90°) mode (single multi-node component
+  // plus any number of isolated nodes), use the compact structurally-clustered
+  // cardinal layout with density-adaptive corridors and true 90° port pitch so
+  // both full and filtered views stay compact, legible, and balanced.
+  if (options.routingMode === "orthogonal" && hasNonPlanarComp && multiNodeCompCount === 1) {
+    const compactRes = solveCompactOrthogonalNonPlanar(
+      normalizedInput,
+      analysis,
+      measurer,
+      showEdgeLabels,
+      t0,
+    );
+    return anchoredNodes.length > 0 ? applyPersistedAnchors(compactRes, false) : compactRes;
+  }
+
+  // In Smooth mode, keep the exact 2-sided RAC staircase solver for ultra-dense
+  // non-planar blocks (> 30 simple edges) so every crossing is guaranteed 90° and isolated.
   if (hasUltraDenseBlock && analysis.components.length === 1) {
     const racRes = solveDenseRacGraph(normalizedInput, analysis, measurer, showEdgeLabels, t0);
     return anchoredNodes.length > 0 ? applyPersistedAnchors(racRes, true) : racRes;
@@ -4275,6 +5183,7 @@ export function solveLayout(
         candCenters,
         candChains,
         measurer,
+        { routingMode: options.routingMode },
       );
       const routedEdges = routeAllEdges(
         placedNodes,
@@ -4504,8 +5413,10 @@ export function applyUserNodeMove(
   if (!draggedNode) return currentResult;
 
   // Preserve the clean 2-sided RAC orthogonal staircase & node dimensions on
-  // ultra-dense graphs instead of collapsing them into curved non-RAC routes.
+  // ultra-dense graphs in Smooth mode; in Orthogonal mode always re-allocate
+  // true-facing ports cleanly so dragged nodes never drag stale staircase ports.
   const isRacLayout =
+    options.routingMode !== "orthogonal" &&
     currentResult.edges.length > 30 &&
     currentResult.edges.every((e) => e.routeKind === "polyline");
   if (isRacLayout) {
@@ -4527,12 +5438,13 @@ export function applyUserNodeMove(
     ),
   };
 
+  const hasNonPlanar = currentResult.analysis.components.some((c) => !c.isPlanar);
   const { placedNodes, bundles, sourcePorts, targetPorts } = allocateSizingAndPorts(
     updatedInput,
     centers,
     new Map(),
     measurer,
-    { skipDecollide: true },
+    { skipDecollide: true, orthogonalPortPitch: options.routingMode === "orthogonal" && hasNonPlanar },
   );
 
   const routedEdges = routeAllEdges(

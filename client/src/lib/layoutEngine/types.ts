@@ -70,6 +70,10 @@ export interface LayoutInputEdge {
   dashPattern?: string;
   /** Optional canonical ACL spec key (e.g. "tcp|443", "ssh|*", "*|*"). */
   specKey?: string;
+  /** All canonical ACL spec keys represented by this edge (when bundled). */
+  bundleSpecKeys?: string[];
+  /** Number of merged rules represented by this edge (when bundled, >= 2). */
+  bundleRuleCount?: number;
   /** Optional hover tooltip describing this permitted rule or mesh session. */
   tooltip?: string;
   /** Arrowhead width & length in world px (0 if undirected). */
@@ -193,6 +197,11 @@ export interface EdgeLabelPlacement {
   y: number;
   width: number;
   height: number;
+  /** Optional maxGraph relative coordinate [-1, 1] along the edge polyline. */
+  relativePos?: number;
+  /** Optional world-space offset from the anchor point on the edge. */
+  offsetX?: number;
+  offsetY?: number;
 }
 
 export interface RoutedEdge {
@@ -206,6 +215,12 @@ export interface RoutedEdge {
   dashed: boolean;
   dashPattern?: string;
   specKey?: string;
+  /** All canonical ACL spec keys represented by this edge (when bundled). */
+  bundleSpecKeys?: string[];
+  /** Number of merged rules represented by this edge (when bundled, >= 2). */
+  bundleRuleCount?: number;
+  /** Original display label (used by smooth & orthogonal label placers). */
+  label?: string | null;
   tooltip?: string;
   arrowWidth: number;
   arrowLength: number;
@@ -312,16 +327,42 @@ export interface ValidationReport {
   elegance: EleganceMetrics;
 }
 
+export interface OrthogonalMetrics {
+  nonOrthoSegs: number;
+  selfIntersections: number;
+  hairpins: number;
+  collinearOverlaps: number;
+  nodePenetrations: number;
+  microSegsUnder8px: number;
+  clippedTargetStubs: number;
+  totalCrossings: number;
+  adjacentNodeCrossings: number;
+  samePairCrossings: number;
+  crossingsWithin14pxOfPort: number;
+  totalBends: number;
+  maxBends: number;
+  meanDetourRatio: number;
+  maxDetourRatio: number;
+  minParallelGapWorld: number;
+  tightParallelPairsUnder7px: number;
+  minEdgeNodeGapWorld: number;
+  minPortSepWorld: number;
+  labelNodeOverlaps: number;
+  labelLabelOverlaps: number;
+}
+
 export interface LayoutResult {
   engineVersion: string;
   graphRevision: string;
   anchorRevision: string;
   seed: number;
   view: ViewKind;
+  routingMode?: "smooth" | "orthogonal";
   nodes: PlacedNode[];
   edges: RoutedEdge[];
   analysis: GraphAnalysis;
   validation: ValidationReport;
+  orthogonalMetrics?: OrthogonalMetrics;
   bounds: Rect2D;
   computeTimeMs: number;
 }

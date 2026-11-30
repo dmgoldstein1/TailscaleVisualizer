@@ -33,6 +33,8 @@ interface TagTopologyProps {
    * Unioned with the device aggregation; null on older servers.
    */
   serverTagLinks?: TagLink[] | null;
+  /** Optional policy-wide ACL spec keys so protocol colors stay identical across views. */
+  globalSpecKeys?: string[];
   /** Open the device inspector for a member of a tag. */
   onDeviceClick: (device: Device) => void;
 }
@@ -56,6 +58,7 @@ export function TagTopology({
   aclUpdatedAt,
   definedTags,
   serverTagLinks = null,
+  globalSpecKeys,
   onDeviceClick,
 }: TagTopologyProps) {
   const hasAclData = aclUpdatedAt !== null;
@@ -118,6 +121,7 @@ export function TagTopology({
         aclLinks={tagAclLinks}
         aclWarnings={aclWarnings}
         aclUpdatedAt={aclUpdatedAt}
+        globalSpecKeys={globalSpecKeys}
         nodeLoops={nodeLoops}
         onDeviceClick={(synthetic) => {
           const idx = synthetic.id - TAG_NODE_ID_BASE;

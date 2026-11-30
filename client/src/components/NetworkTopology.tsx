@@ -28,6 +28,8 @@ export interface NetworkTopologyProps {
   /** ISO timestamp of the last successful ACL fetch, or null. */
   aclUpdatedAt: string | null;
   onDeviceClick: (device: Device) => void;
+  /** Optional policy-wide ACL spec keys so protocol colors stay identical across views. */
+  globalSpecKeys?: string[];
   /**
    * Self-access loops per node id (Tag Topology intra-tag permissions).
    * Rendered as a circular arrow inside the node box; absent/empty in the
@@ -44,6 +46,7 @@ export function NetworkTopology({
   aclWarnings,
   aclUpdatedAt,
   onDeviceClick,
+  globalSpecKeys,
   nodeLoops,
 }: NetworkTopologyProps) {
   return (
@@ -55,6 +58,7 @@ export function NetworkTopology({
       aclWarnings={aclWarnings}
       aclUpdatedAt={aclUpdatedAt}
       onDeviceClick={onDeviceClick}
+      globalSpecKeys={globalSpecKeys}
       nodeLoops={nodeLoops}
     />
   );
