@@ -169,11 +169,13 @@ function layoutBlock(
     block.nodeIds.reduce((s, id) => s + (nodeBaseSizes.get(id)?.h ?? 50), 0) /
     Math.max(1, n);
   const maxWeight = Math.max(1, ...block.simpleEdges.map((e) => e.weight));
-  const baseUnit = Math.max(avgW * 1.35, avgH * 2.6, 170) * scale;
+  // Compact placement: keep enough room for orthogonal tracks (9-12px) and
+  // port stacks, but avoid the old 70px+ air that tripled bounding area.
+  const baseUnit = Math.max(avgW * 1.08, avgH * 1.9, 132) * scale;
 
   // Case 1: Planar biconnected block -> Tutte barycentric embedding (0 crossings!)
   if (block.isPlanar && block.embedding) {
-    const outerRadius = Math.max(baseUnit * 0.9, baseUnit * (n / 4.2)) * (1 + Math.max(0, maxWeight - 2) * 0.12);
+    const outerRadius = Math.max(baseUnit * 0.68, baseUnit * (n / 5.2)) * (1 + Math.max(0, maxWeight - 2) * 0.08);
     const raw = tutteEmbedPlanar(
       block.nodeIds,
       block.simpleEdges.map((e) => [e.u, e.v]),
@@ -203,9 +205,9 @@ function layoutBlock(
       const allVerts = [...p.realVertices, ...p.dummyVertices];
       const dummySet = new Set(p.dummyVertices);
       const outerRadius = Math.max(
-        baseUnit * 1.2,
-        baseUnit * ((p.realVertices.length + p.dummyVertices.length * 0.65) / 3.6),
-      ) * (1 + Math.max(0, maxWeight - 2) * 0.16);
+        baseUnit * 0.85,
+        baseUnit * ((p.realVertices.length + p.dummyVertices.length * 0.65) / 4.4),
+      ) * (1 + Math.max(0, maxWeight - 2) * 0.1);
       const raw = tutteEmbedPlanar(
         allVerts,
         p.planarEdges,
@@ -481,7 +483,7 @@ function optimizeCrossingDummies(
       for (const rv of p.realVertices) {
         const rp = pos.get(rv)!;
         const sz = nodeBaseSizes.get(rv) ?? { w: 140, h: 50 };
-        const minR = Math.hypot(sz.w * 0.5, sz.h * 0.5) + 45 * scale;
+        const minR = Math.hypot(sz.w * 0.5, sz.h * 0.5) + 22 * scale;
         const dx = cur.x - rp.x;
         const dy = cur.y - rp.y;
         const dd = Math.hypot(dx, dy);
@@ -513,8 +515,8 @@ function computeRequiredScaleForDummies(
       const sb = nodeBaseSizes.get(b) ?? { w: 140, h: 50 };
       const dx = Math.abs(pa.x - pb.x);
       const dy = Math.abs(pa.y - pb.y);
-      const needX = (sa.w + sb.w) * 0.5 + 75 * scale;
-      const needY = (sa.h + sb.h) * 0.5 + 75 * scale;
+      const needX = (sa.w + sb.w) * 0.5 + 24 * scale;
+      const needY = (sa.h + sb.h) * 0.5 + 24 * scale;
       if (dx < needX && dy < needY) {
         const sX = dx > 1 ? needX / dx : 4;
         const sY = dy > 1 ? needY / dy : 4;
@@ -528,7 +530,7 @@ function computeRequiredScaleForDummies(
     for (const rv of p.realVertices) {
       const pr = pos.get(rv)!;
       const sr = nodeBaseSizes.get(rv) ?? { w: 140, h: 50 };
-      const need = Math.hypot(sr.w * 0.5, sr.h * 0.5) + 42 * scale;
+      const need = Math.hypot(sr.w * 0.5, sr.h * 0.5) + 24 * scale;
       const dd = dist(pd, pr);
       if (dd < need && dd > 1) {
         reqScale = Math.max(reqScale, need / dd);
@@ -541,7 +543,7 @@ function computeRequiredScaleForDummies(
     for (let j = i + 1; j < p.dummyVertices.length; j++) {
       const pb = pos.get(p.dummyVertices[j])!;
       const dd = dist(pa, pb);
-      const need = 65 * scale;
+      const need = 28 * scale;
       if (dd < need && dd > 1) {
         reqScale = Math.max(reqScale, need / dd);
       }
@@ -550,7 +552,7 @@ function computeRequiredScaleForDummies(
   return Math.min(reqScale, 6.0);
 }
 
-/** Uniformly scale a crossing-free planar point set so all node boxes have generous clearance. */
+/** Uniformly scale a crossing-free planar point set so all node boxes have compact clearance. */
 function expandMinimumSpacing(
   raw: Map<string, Point2D>,
   nodeIds: string[],
@@ -568,8 +570,10 @@ function expandMinimumSpacing(
       const sb = nodeBaseSizes.get(b) ?? { w: 140, h: 50 };
       const dx = Math.abs(pa.x - pb.x);
       const dy = Math.abs(pa.y - pb.y);
-      const needX = (sa.w + sb.w) * 0.5 + 70 * scale;
-      const needY = (sa.h + sb.h) * 0.5 + 70 * scale;
+      // Compact gaps: validator needs ~7px node-node; 22px leaves room for
+      // 9-12px orthogonal tracks + arrowheads without needless air.
+      const needX = (sa.w + sb.w) * 0.5 + 22 * scale;
+      const needY = (sa.h + sb.h) * 0.5 + 22 * scale;
       if (dx < needX && dy < needY) {
         const sX = dx > 1 ? needX / dx : 5;
         const sY = dy > 1 ? needY / dy : 5;
@@ -681,6 +685,31 @@ function layoutComponent(
   }
   placedUnits.add(rootUnit.id);
 
+  // Estimate port-grown heights for nodes in this component so cardinal
+  // attachment of hubs & heavy multi-edge bridges accounts for tall boxes upfront.
+  const estSizes = new Map<string, { w: number; h: number }>();
+  const incidentEdgesByNode = new Map<string, number>();
+  const maxBundleByNode = new Map<string, number>();
+  const addEstEdge = (u: string, v: string, w: number) => {
+    incidentEdgesByNode.set(u, (incidentEdgesByNode.get(u) ?? 0) + w);
+    incidentEdgesByNode.set(v, (incidentEdgesByNode.get(v) ?? 0) + w);
+    maxBundleByNode.set(u, Math.max(maxBundleByNode.get(u) ?? 0, w));
+    maxBundleByNode.set(v, Math.max(maxBundleByNode.get(v) ?? 0, w));
+  };
+  for (const b of comp.blocks) {
+    for (const se of b.simpleEdges) addEstEdge(se.u, se.v, se.weight);
+  }
+  for (const br of comp.bridges) addEstEdge(br.u, br.v, br.weight);
+  for (const id of comp.nodeIds) {
+    const base = nodeBaseSizes.get(id) ?? { w: 140, h: 50 };
+    const tot = incidentEdgesByNode.get(id) ?? 0;
+    const maxB = maxBundleByNode.get(id) ?? 0;
+    // Estimate realistic port-grown height (typical port step ~23px, corner pad 12px each)
+    const sidePorts = Math.max(maxB, Math.ceil(tot * 0.42));
+    const estH = sidePorts >= 3 ? Math.max(base.h, 24 + (sidePorts - 1) * 23) : base.h;
+    estSizes.set(id, { w: base.w, h: Math.min(260, estH) });
+  }
+
   // BFS outward across articulation points to attach remaining blocks & bridges
   const queue: string[] = [...rootUnit.nodeIds];
   const visitedNodes = new Set<string>(rootUnit.nodeIds);
@@ -713,118 +742,492 @@ function layoutComponent(
         if (op) usedAngles.push(Math.atan2(op.y - ap.y, op.x - ap.x));
       }
     }
-    const baseOutAngle = findLargestOpenWedgeCenter(
-      usedAngles,
-      Math.atan2(ap.y - cy, ap.x - cx),
-    );
+    const wedge = findLargestOpenWedge(usedAngles, Math.atan2(ap.y - cy, ap.x - cx));
+    const baseOutAngle = wedge.mid;
 
-    const fanSpread = Math.min(Math.PI * 0.85, Math.max(0.45, pendingUnits.length * 0.42));
-    pendingUnits.forEach((unit, idx) => {
-      placedUnits.add(unit.id);
-      const frac =
-        pendingUnits.length === 1
-          ? 0
-          : (idx / (pendingUnits.length - 1) - 0.5) * fanSpread;
-      const dirAngle = baseOutAngle + frac;
-      const dir = { x: Math.cos(dirAngle), y: Math.sin(dirAngle) };
+    // Keep proven radial attachment for non-planar components (preserves crossing-dummy geometry)
+    if (!comp.isPlanar) {
+      const fanSpread = Math.min(Math.PI * 0.85, Math.max(0.45, pendingUnits.length * 0.42));
+      pendingUnits.forEach((unit, idx) => {
+        placedUnits.add(unit.id);
+        const frac =
+          pendingUnits.length === 1
+            ? 0
+            : (idx / (pendingUnits.length - 1) - 0.5) * fanSpread;
+        const dirAngle = baseOutAngle + frac;
+        const dir = { x: Math.cos(dirAngle), y: Math.sin(dirAngle) };
 
-      if (unit.kind === "bridge") {
-        const other = unit.nodeIds[0] === artic ? unit.nodeIds[1] : unit.nodeIds[0];
-        const sA = nodeBaseSizes.get(artic) ?? { w: 140, h: 50 };
-        const sB = nodeBaseSizes.get(other) ?? { w: 140, h: 50 };
-        const step =
-          (Math.max(sA.w, sB.w) * 0.72 + Math.max(sA.h, sB.h) * 0.72 + 125) *
-          scale;
-        // Find a clear distance along `dir` that doesn't collide with any already-placed node
-        let distTry = step;
-        for (let attempt = 0; attempt < 8; attempt++) {
-          const cand = { x: ap.x + dir.x * distTry, y: ap.y + dir.y * distTry };
-          if (!collidesWithPlaced(cand, sB, centers, nodeBaseSizes, 55 * scale)) {
-            centers.set(other, cand);
-            break;
+        if (unit.kind === "bridge") {
+          const other = unit.nodeIds[0] === artic ? unit.nodeIds[1] : unit.nodeIds[0];
+          const bA = nodeBaseSizes.get(artic) ?? { w: 140, h: 50 };
+          const bB = nodeBaseSizes.get(other) ?? { w: 140, h: 50 };
+          const step =
+            (Math.max(bA.w, bB.w) * 0.6 + Math.max(bA.h, bB.h) * 0.6 + 52) * scale;
+          let distTry = step;
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const cand = { x: ap.x + dir.x * distTry, y: ap.y + dir.y * distTry };
+            if (!collidesWithPlaced(cand, bB, centers, nodeBaseSizes, 20 * scale)) {
+              centers.set(other, cand);
+              break;
+            }
+            distTry += 34 * scale;
+            if (attempt === 7) centers.set(other, cand);
           }
-          distTry += 85 * scale;
-          if (attempt === 7) centers.set(other, cand);
-        }
-        if (!visitedNodes.has(other)) {
-          visitedNodes.add(other);
-          queue.push(other);
-        }
-      } else {
-        // Attach child biconnected block rotated so `artic` sits on its inner rim facing back!
-        const sub = layoutBlock(unit.block!, nodeBaseSizes, scale, articSet);
-        if (sub.isDenseRing) anyDenseRing = true;
-        const localAp = sub.centers.get(artic) ?? { x: 0, y: 0 };
-        // Compute local centroid of sub-block
-        let scx = 0;
-        let scy = 0;
-        for (const p of sub.centers.values()) {
-          scx += p.x;
-          scy += p.y;
-        }
-        scx /= sub.centers.size;
-        scy /= sub.centers.size;
-        const localOutAngle = Math.atan2(scy - localAp.y, scx - localAp.x);
-        const rot = dirAngle - localOutAngle;
-        const cosR = Math.cos(rot);
-        const sinR = Math.sin(rot);
-        const transform = (pt: Point2D): Point2D => {
-          const rx = pt.x - localAp.x;
-          const ry = pt.y - localAp.y;
-          return {
-            x: ap.x + rx * cosR - ry * sinR,
-            y: ap.y + rx * sinR + ry * cosR,
+          if (!visitedNodes.has(other)) {
+            visitedNodes.add(other);
+            queue.push(other);
+          }
+        } else {
+          const sub = layoutBlock(unit.block!, nodeBaseSizes, scale, articSet);
+          if (sub.isDenseRing) anyDenseRing = true;
+          const localAp = sub.centers.get(artic) ?? { x: 0, y: 0 };
+          let scx = 0;
+          let scy = 0;
+          for (const p of sub.centers.values()) {
+            scx += p.x;
+            scy += p.y;
+          }
+          scx /= sub.centers.size;
+          scy /= sub.centers.size;
+          const localOutAngle = Math.atan2(scy - localAp.y, scx - localAp.x);
+          const rot = dirAngle - localOutAngle;
+          const cosR = Math.cos(rot);
+          const sinR = Math.sin(rot);
+          const transform = (pt: Point2D): Point2D => {
+            const rx = pt.x - localAp.x;
+            const ry = pt.y - localAp.y;
+            return { x: ap.x + rx * cosR - ry * sinR, y: ap.y + rx * sinR + ry * cosR };
           };
-        };
-        const rotVec = (v: Point2D): Point2D => ({
-          x: v.x * cosR - v.y * sinR,
-          y: v.x * sinR + v.y * cosR,
-        });
-
-        // Check if transformed block collides with existing nodes; if so, stretch radially along dir
-        let extraPush = 0;
-        for (let tries = 0; tries < 6; tries++) {
-          let hit = false;
+          const rotVec = (v: Point2D): Point2D => ({
+            x: v.x * cosR - v.y * sinR,
+            y: v.x * sinR + v.y * cosR,
+          });
+          let extraPush = 0;
+          for (let tries = 0; tries < 6; tries++) {
+            let hit = false;
+            for (const [nid, lp] of sub.centers) {
+              if (nid === artic) continue;
+              const tp = transform(lp);
+              tp.x += dir.x * extraPush;
+              tp.y += dir.y * extraPush;
+              const sz = nodeBaseSizes.get(nid) ?? { w: 140, h: 50 };
+              if (collidesWithPlaced(tp, sz, centers, nodeBaseSizes, 20 * scale)) {
+                hit = true;
+                break;
+              }
+            }
+            if (!hit) break;
+            extraPush += 38 * scale;
+          }
           for (const [nid, lp] of sub.centers) {
             if (nid === artic) continue;
             const tp = transform(lp);
             tp.x += dir.x * extraPush;
             tp.y += dir.y * extraPush;
-            const sz = nodeBaseSizes.get(nid) ?? { w: 140, h: 50 };
-            if (collidesWithPlaced(tp, sz, centers, nodeBaseSizes, 55 * scale)) {
-              hit = true;
-              break;
+            centers.set(nid, tp);
+            if (!visitedNodes.has(nid)) {
+              visitedNodes.add(nid);
+              queue.push(nid);
             }
           }
-          if (!hit) break;
-          extraPush += 95 * scale;
+          for (const [k, ch] of sub.crossingChains) {
+            crossingChains.set(
+              k,
+              ch.map((spec) => {
+                const tp = transform(spec.point);
+                return {
+                  point: { x: tp.x + dir.x * extraPush, y: tp.y + dir.y * extraPush },
+                  tangent: rotVec(spec.tangent),
+                };
+              }),
+            );
+          }
         }
+      });
+      continue;
+    }
 
+    const sA = estSizes.get(artic) ?? nodeBaseSizes.get(artic) ?? { w: 140, h: 50 };
+    const cardGap = 32 * scale;
+    const siblingGap = 18 * scale;
+
+    // Collect already-placed edges from `artic` so newly attached nodes never block them!
+    const existingArticRays: Point2D[] = [];
+    for (const u of nodeToUnits.get(artic) ?? []) {
+      if (!placedUnits.has(u.id)) continue;
+      for (const other of u.nodeIds) {
+        if (other === artic) continue;
+        const op = centers.get(other);
+        if (op) existingArticRays.push(op);
+      }
+    }
+
+    // Identify which cardinal directions (N, E, S, W) lie cleanly inside the open wedge
+    const cardinalSpecs: Array<{ side: Side; ang: number; dx: number; dy: number }> = [
+      { side: "E", ang: 0, dx: 1, dy: 0 },
+      { side: "S", ang: Math.PI * 0.5, dx: 0, dy: 1 },
+      { side: "W", ang: Math.PI, dx: -1, dy: 0 },
+      { side: "N", ang: -Math.PI * 0.5, dx: 0, dy: -1 },
+    ];
+    const angleInWedge = (ang: number, marginRad = 0.22): boolean => {
+      if (usedAngles.length === 0) return true;
+      const norm = ((ang - wedge.start) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);
+      return norm >= marginRad && norm <= wedge.span - marginRad;
+    };
+    const openCardinals = cardinalSpecs
+      .filter((c) => angleInWedge(c.ang, 0.18))
+      .sort((a, b) => {
+        const dA = Math.abs(Math.atan2(Math.sin(a.ang - baseOutAngle), Math.cos(a.ang - baseOutAngle)));
+        const dB = Math.abs(Math.atan2(Math.sin(b.ang - baseOutAngle), Math.cos(b.ang - baseOutAngle)));
+        return dA - dB;
+      });
+
+    // Separate pending bridges vs child blocks (deterministic order)
+    const pendingBlocks = pendingUnits
+      .filter((u) => u.kind === "block")
+      .sort((a, b) => b.nodeIds.length - a.nodeIds.length || a.id.localeCompare(b.id));
+    const pendingBridges = pendingUnits
+      .filter((u) => u.kind === "bridge")
+      .sort((a, b) => (b.bridge?.weight ?? 1) - (a.bridge?.weight ?? 1) || a.id.localeCompare(b.id));
+
+    // Track how much of each cardinal face is already occupied by a child block
+    const claimedFaces = new Set<Side>();
+    // Track per-face reserved bounds (e.g., upper part of E face used by a triangle block)
+    const faceReservedTop = new Map<Side, number>();
+    const faceReservedBottom = new Map<Side, number>();
+    const faceReservedSpan = new Map<Side, number>();
+
+    // Helper to place a candidate node cleanly without colliding with placed nodes OR existing rays
+    const placeClear = (
+      nid: string,
+      initCand: Point2D,
+      pushDir: Point2D,
+      sz: { w: number; h: number },
+    ) => {
+      let cand = { ...initCand };
+      for (let attempt = 0; attempt < 14; attempt++) {
+        const rCand: Rect2D = {
+          x: cand.x - sz.w * 0.5,
+          y: cand.y - sz.h * 0.5,
+          width: sz.w,
+          height: sz.h,
+        };
+        const hitsRay = existingArticRays.some(
+          (op) => segmentToRectDist(ap, op, rCand) < 22 * scale,
+        );
+        if (!hitsRay && !collidesWithPlaced(cand, sz, centers, estSizes, 18 * scale)) {
+          centers.set(nid, cand);
+          return;
+        }
+        cand = { x: cand.x + pushDir.x * 26 * scale, y: cand.y + pushDir.y * 26 * scale };
+      }
+      centers.set(nid, cand);
+    };
+
+    // 1. Attach planar child blocks cleanly (compact cardinal L-corner for 3-node triangles!)
+    for (let bi = 0; bi < pendingBlocks.length; bi++) {
+      const unit = pendingBlocks[bi];
+      placedUnits.add(unit.id);
+      const blk = unit.block!;
+
+      // Compact cardinal placement for a 3-node (triangle) child block when >= 2 adjacent open faces exist!
+      if (blk.isPlanar && blk.nodeIds.length === 3 && openCardinals.length >= 2) {
+        const others = blk.nodeIds.filter((id) => id !== artic);
+        const weightToArtic = (nid: string) =>
+          blk.simpleEdges.find(
+            (se) => (se.u === artic && se.v === nid) || (se.v === artic && se.u === nid),
+          )?.weight ?? 1;
+        others.sort((a, b) => weightToArtic(b) - weightToArtic(a) || a.localeCompare(b));
+        const [heavyId, lightId] = others;
+        const sHeavy = estSizes.get(heavyId) ?? nodeBaseSizes.get(heavyId) ?? { w: 140, h: 50 };
+        const sLight = estSizes.get(lightId) ?? nodeBaseSizes.get(lightId) ?? { w: 140, h: 50 };
+
+        // Prefer N over S when both are open (keeps upper-right corner natural and leaves S open for leaves)
+        const availNS =
+          openCardinals.find((c) => c.side === "N" && !claimedFaces.has("N")) ??
+          openCardinals.find((c) => c.side === "S" && !claimedFaces.has("S"));
+        const availEW = openCardinals.find((c) => (c.side === "E" || c.side === "W") && !claimedFaces.has(c.side));
+        if (availNS && availEW) {
+          claimedFaces.add(availNS.side);
+          // Place heavyId directly facing `artic` on N or S (0-bend straight vertical bundle!)
+          const heavyY =
+            availNS.side === "N"
+              ? ap.y - (sA.h + sHeavy.h) * 0.5 - cardGap
+              : ap.y + (sA.h + sHeavy.h) * 0.5 + cardGap;
+          // Push horizontally toward availEW if needed to clear any NW/NE ray!
+          placeClear(heavyId, { x: ap.x, y: heavyY }, { x: availEW.dx, y: 0 }, sHeavy);
+          const placedHeavy = centers.get(heavyId)!;
+
+          // Place lightId beside upper/lower corner on E or W facing BOTH artic and heavyId
+          const lightX =
+            availEW.side === "E"
+              ? Math.max(
+                  ap.x + (sA.w + sLight.w) * 0.5 + cardGap + 14 * scale,
+                  placedHeavy.x + (sHeavy.w + sLight.w) * 0.5 + 22 * scale,
+                )
+              : Math.min(
+                  ap.x - (sA.w + sLight.w) * 0.5 - cardGap - 14 * scale,
+                  placedHeavy.x - (sHeavy.w + sLight.w) * 0.5 - 22 * scale,
+                );
+          const articCornerY =
+            availNS.side === "N"
+              ? ap.y - sA.h * 0.5 + sLight.h * 0.35
+              : ap.y + sA.h * 0.5 - sLight.h * 0.35;
+          placeClear(lightId, { x: lightX, y: articCornerY }, { x: availEW.dx, y: 0 }, sLight);
+          const placedLight = centers.get(lightId)!;
+
+          // Record reserved strip on availEW so bridges on availEW stack cleanly below/above lightId
+          if (availNS.side === "N") {
+            const topLimit = placedLight.y + sLight.h * 0.5 + siblingGap;
+            faceReservedTop.set(availEW.side, topLimit);
+            faceReservedSpan.set(availEW.side, Math.max(0, topLimit - (ap.y - sA.h * 0.5)));
+          } else {
+            const botLimit = placedLight.y - sLight.h * 0.5 - siblingGap;
+            faceReservedBottom.set(availEW.side, botLimit);
+            faceReservedSpan.set(availEW.side, Math.max(0, (ap.y + sA.h * 0.5) - botLimit));
+          }
+
+          for (const nid of [heavyId, lightId]) {
+            if (!visitedNodes.has(nid)) {
+              visitedNodes.add(nid);
+              queue.push(nid);
+            }
+          }
+          continue;
+        }
+      }
+
+      // General child block fallback (rotated cleanly outward into open wedge)
+      const frac =
+        pendingUnits.length === 1
+          ? 0
+          : (bi / Math.max(1, pendingUnits.length - 1) - 0.5) * Math.min(Math.PI * 0.7, pendingUnits.length * 0.4);
+      const dirAngle = baseOutAngle + frac;
+      const dir = { x: Math.cos(dirAngle), y: Math.sin(dirAngle) };
+      const sub = layoutBlock(blk, nodeBaseSizes, scale, articSet);
+      if (sub.isDenseRing) anyDenseRing = true;
+      const localAp = sub.centers.get(artic) ?? { x: 0, y: 0 };
+      let scx = 0;
+      let scy = 0;
+      for (const p of sub.centers.values()) {
+        scx += p.x;
+        scy += p.y;
+      }
+      scx /= sub.centers.size;
+      scy /= sub.centers.size;
+      const localOutAngle = Math.atan2(scy - localAp.y, scx - localAp.x);
+      const rot = dirAngle - localOutAngle;
+      const cosR = Math.cos(rot);
+      const sinR = Math.sin(rot);
+      const transform = (pt: Point2D): Point2D => {
+        const rx = pt.x - localAp.x;
+        const ry = pt.y - localAp.y;
+        return {
+          x: ap.x + rx * cosR - ry * sinR,
+          y: ap.y + rx * sinR + ry * cosR,
+        };
+      };
+      const rotVec = (v: Point2D): Point2D => ({
+        x: v.x * cosR - v.y * sinR,
+        y: v.x * sinR + v.y * cosR,
+      });
+
+      let extraPush = 0;
+      for (let tries = 0; tries < 6; tries++) {
+        let hit = false;
         for (const [nid, lp] of sub.centers) {
           if (nid === artic) continue;
           const tp = transform(lp);
           tp.x += dir.x * extraPush;
           tp.y += dir.y * extraPush;
-          centers.set(nid, tp);
-          if (!visitedNodes.has(nid)) {
-            visitedNodes.add(nid);
-            queue.push(nid);
+          const sz = estSizes.get(nid) ?? nodeBaseSizes.get(nid) ?? { w: 140, h: 50 };
+          if (collidesWithPlaced(tp, sz, centers, estSizes, 20 * scale)) {
+            hit = true;
+            break;
           }
         }
-        for (const [k, ch] of sub.crossingChains) {
-          crossingChains.set(
-            k,
-            ch.map((spec) => {
-              const tp = transform(spec.point);
-              return {
-                point: { x: tp.x + dir.x * extraPush, y: tp.y + dir.y * extraPush },
-                tangent: rotVec(spec.tangent),
-              };
-            }),
-          );
+        if (!hit) break;
+        extraPush += 38 * scale;
+      }
+
+      for (const [nid, lp] of sub.centers) {
+        if (nid === artic) continue;
+        const tp = transform(lp);
+        tp.x += dir.x * extraPush;
+        tp.y += dir.y * extraPush;
+        centers.set(nid, tp);
+        if (!visitedNodes.has(nid)) {
+          visitedNodes.add(nid);
+          queue.push(nid);
         }
       }
-    });
+      for (const [k, ch] of sub.crossingChains) {
+        crossingChains.set(
+          k,
+          ch.map((spec) => {
+            const tp = transform(spec.point);
+            return {
+              point: { x: tp.x + dir.x * extraPush, y: tp.y + dir.y * extraPush },
+              tangent: rotVec(spec.tangent),
+            };
+          }),
+        );
+      }
+    }
+
+    // 2. Attach pending bridges cleanly onto open cardinal faces (aligned & stacked!)
+    if (pendingBridges.length > 0) {
+      const availFaces = openCardinals.filter((c) => !claimedFaces.has(c.side));
+      if (availFaces.length > 0) {
+        // Assign each bridge to the best available face, filling the primary open face
+        // (matching hub span) first before spilling to adjacent open faces.
+        const faceBuckets = new Map<Side, typeof pendingBridges>();
+        for (const f of availFaces) faceBuckets.set(f.side, []);
+
+        // Sort available faces: prefer E/W when hub is tall (or single bridge closest to baseOutAngle)
+        const orderedFaces = [...availFaces].sort((a, b) => {
+          if (pendingBridges.length === 1) {
+            const dA = Math.abs(Math.atan2(Math.sin(a.ang - baseOutAngle), Math.cos(a.ang - baseOutAngle)));
+            const dB = Math.abs(Math.atan2(Math.sin(b.ang - baseOutAngle), Math.cos(b.ang - baseOutAngle)));
+            return dA - dB;
+          }
+          const aVert = a.side === "E" || a.side === "W";
+          const bVert = b.side === "E" || b.side === "W";
+          if (sA.h > sA.w * 0.9 && aVert !== bVert) return aVert ? -1 : 1;
+          const dA = Math.abs(Math.atan2(Math.sin(a.ang - baseOutAngle), Math.cos(a.ang - baseOutAngle)));
+          const dB = Math.abs(Math.atan2(Math.sin(b.ang - baseOutAngle), Math.cos(b.ang - baseOutAngle)));
+          return dA - dB;
+        });
+
+        const faceUsedSpan = new Map<Side, number>();
+        for (const f of orderedFaces) faceUsedSpan.set(f.side, 0);
+
+        for (const unit of pendingBridges) {
+          placedUnits.add(unit.id);
+          const other = unit.nodeIds[0] === artic ? unit.nodeIds[1] : unit.nodeIds[0];
+          const sB = estSizes.get(other) ?? nodeBaseSizes.get(other) ?? { w: 140, h: 50 };
+
+          // Pick the first face that still has comfortable room alongside `artic`, else least loaded face
+          let chosen = orderedFaces[0].side;
+          let foundFit = false;
+          for (const f of orderedFaces) {
+            const isVert = f.side === "E" || f.side === "W";
+            const reserved = faceReservedSpan.get(f.side) ?? 0;
+            const maxSpan = isVert
+              ? Math.max(80, sA.h - reserved + 18)
+              : sA.w + 150;
+            const childSpan = isVert ? sB.h : sB.w;
+            const used = faceUsedSpan.get(f.side) ?? 0;
+            const addSpan = used > 0 ? siblingGap + childSpan : childSpan;
+            if (used + addSpan <= maxSpan) {
+              chosen = f.side;
+              faceUsedSpan.set(f.side, used + addSpan);
+              foundFit = true;
+              break;
+            }
+          }
+          if (!foundFit) {
+            // Pick face with smallest relative load
+            let bestLoad = Infinity;
+            for (const f of orderedFaces) {
+              const isVert = f.side === "E" || f.side === "W";
+              const used = faceUsedSpan.get(f.side) ?? 0;
+              const cap = isVert ? Math.max(80, sA.h) : Math.max(120, sA.w);
+              const load = used / cap;
+              if (load < bestLoad) {
+                bestLoad = load;
+                chosen = f.side;
+              }
+            }
+            const isVert = chosen === "E" || chosen === "W";
+            const childSpan = isVert ? sB.h : sB.w;
+            const used = faceUsedSpan.get(chosen) ?? 0;
+            faceUsedSpan.set(chosen, used + (used > 0 ? siblingGap : 0) + childSpan);
+          }
+          faceBuckets.get(chosen)!.push(unit);
+        }
+
+        // Place each face's stacked/rowed bridges cleanly aligned with `artic`'s face!
+        for (const f of orderedFaces) {
+          const list = faceBuckets.get(f.side) ?? [];
+          if (list.length === 0) continue;
+          const isVert = f.side === "E" || f.side === "W";
+          const childInfos = list.map((u) => {
+            const other = u.nodeIds[0] === artic ? u.nodeIds[1] : u.nodeIds[0];
+            const sz = estSizes.get(other) ?? nodeBaseSizes.get(other) ?? { w: 140, h: 50 };
+            return { unit: u, other, sz };
+          });
+
+          if (isVert) {
+            const totalH =
+              childInfos.reduce((s, c) => s + c.sz.h, 0) +
+              siblingGap * Math.max(0, childInfos.length - 1);
+            let topY = ap.y - totalH * 0.5;
+            const resTop = faceReservedTop.get(f.side);
+            if (resTop !== undefined && topY < resTop) topY = resTop;
+            const resBot = faceReservedBottom.get(f.side);
+            if (resBot !== undefined && topY + totalH > resBot) topY = resBot - totalH;
+
+            let curY = topY;
+            for (const ci of childInfos) {
+              const candX = ap.x + f.dx * ((sA.w + ci.sz.w) * 0.5 + cardGap);
+              const candY = curY + ci.sz.h * 0.5;
+              placeClear(ci.other, { x: candX, y: candY }, { x: f.dx, y: 0 }, ci.sz);
+              curY += ci.sz.h + siblingGap;
+              if (!visitedNodes.has(ci.other)) {
+                visitedNodes.add(ci.other);
+                queue.push(ci.other);
+              }
+            }
+          } else {
+            const totalW =
+              childInfos.reduce((s, c) => s + c.sz.w, 0) +
+              siblingGap * Math.max(0, childInfos.length - 1);
+            // Order horizontally so heavier/deterministically-sorted leaves sit centered nicely
+            let curX = ap.x - totalW * 0.5;
+            for (const ci of childInfos) {
+              const candX = curX + ci.sz.w * 0.5;
+              const candY = ap.y + f.dy * ((sA.h + ci.sz.h) * 0.5 + cardGap);
+              placeClear(ci.other, { x: candX, y: candY }, { x: 0, y: f.dy }, ci.sz);
+              curX += ci.sz.w + siblingGap;
+              if (!visitedNodes.has(ci.other)) {
+                visitedNodes.add(ci.other);
+                queue.push(ci.other);
+              }
+            }
+          }
+        }
+      } else {
+        // Fallback radial placement when open wedge is very narrow (< 20°)
+        const fanSpread = Math.min(Math.PI * 0.8, Math.max(0.4, pendingBridges.length * 0.38));
+        pendingBridges.forEach((unit, idx) => {
+          placedUnits.add(unit.id);
+          const other = unit.nodeIds[0] === artic ? unit.nodeIds[1] : unit.nodeIds[0];
+          const sB = estSizes.get(other) ?? nodeBaseSizes.get(other) ?? { w: 140, h: 50 };
+          const frac =
+            pendingBridges.length === 1
+              ? 0
+              : (idx / (pendingBridges.length - 1) - 0.5) * fanSpread;
+          const dirAngle = baseOutAngle + frac;
+          const dir = { x: Math.cos(dirAngle), y: Math.sin(dirAngle) };
+          const step =
+            (Math.abs(dir.x) * (sA.w + sB.w) * 0.5 +
+              Math.abs(dir.y) * (sA.h + sB.h) * 0.5 +
+              cardGap) *
+            1.05;
+          placeClear(
+            other,
+            { x: ap.x + dir.x * step, y: ap.y + dir.y * step },
+            dir,
+            sB,
+          );
+          if (!visitedNodes.has(other)) {
+            visitedNodes.add(other);
+            queue.push(other);
+          }
+        });
+      }
+    }
   }
 
   return { centers, crossingChains, isDenseRing: anyDenseRing };
@@ -856,24 +1259,29 @@ function collidesWithPlaced(
   return false;
 }
 
-/** Find the midpoint angle of the largest angular gap around a vertex. */
-function findLargestOpenWedgeCenter(usedAngles: number[], fallbackAngle: number): number {
-  if (usedAngles.length === 0) return fallbackAngle;
+/** Find the largest angular gap `[start, start + span]` and its midpoint around a vertex. */
+function findLargestOpenWedge(
+  usedAngles: number[],
+  fallbackAngle: number,
+): { start: number; span: number; mid: number } {
+  if (usedAngles.length === 0) {
+    return { start: fallbackAngle - Math.PI, span: 2 * Math.PI, mid: fallbackAngle };
+  }
   const sorted = usedAngles
     .map((a) => ((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI))
     .sort((a, b) => a - b);
   let bestGap = -1;
-  let bestMid = fallbackAngle;
+  let bestStart = sorted[0];
   for (let i = 0; i < sorted.length; i++) {
     const a = sorted[i];
     const b = i + 1 < sorted.length ? sorted[i + 1] : sorted[0] + 2 * Math.PI;
     const gap = b - a;
     if (gap > bestGap) {
       bestGap = gap;
-      bestMid = a + gap * 0.5;
+      bestStart = a;
     }
   }
-  return bestMid;
+  return { start: bestStart, span: bestGap, mid: bestStart + bestGap * 0.5 };
 }
 
 /** Radial tree layout for acyclic components (e.g., stars, paths, trees). */
@@ -1037,11 +1445,13 @@ function allocateSizingAndPorts(
   interface PendingPort {
     edgeId: string;
     nodeId: string;
+    otherNodeId: string;
     end: "source" | "target";
     side: Side;
     /** Tangent sort coordinate along the side (increasing x on N/S, increasing y on E/W). */
     tangentOrder: number;
     paintedHalfWidth: number;
+    oppPaintedHalfWidth: number;
     strokeWidth: number;
   }
 
@@ -1116,19 +1526,23 @@ function allocateSizingAndPorts(
     portsByNodeSide.get(e.sourceId)![sideS].push({
       edgeId: e.id,
       nodeId: e.sourceId,
+      otherNodeId: e.targetId,
       end: "source",
       side: sideS,
       tangentOrder: sideTangentOrder(sideS, rayS, cwShiftS),
       paintedHalfWidth: srcHalfW,
+      oppPaintedHalfWidth: tgtHalfW,
       strokeWidth: sw,
     });
     portsByNodeSide.get(e.targetId)![sideT].push({
       edgeId: e.id,
       nodeId: e.targetId,
+      otherNodeId: e.sourceId,
       end: "target",
       side: sideT,
       tangentOrder: sideTangentOrder(sideT, rayT, cwShiftT),
       paintedHalfWidth: tgtHalfW,
+      oppPaintedHalfWidth: srcHalfW,
       strokeWidth: sw,
     });
   }
@@ -1136,43 +1550,97 @@ function allocateSizingAndPorts(
   // Dynamically grow any node whose side perimeter cannot fit its assigned ports
   // with full H2 port spacing AND >= 45° diagonal perpendicular clearance:
   // sep(i, i+1) >= sqrt(2) * (3*max(wA, wB) + hA + hB) + margin
+  // Also match opposite-end arrowhead pitch and add a crisp visual separator
+  // between distinct neighbor bundles on busy faces so parallel bundles align
+  // cleanly onto 0-bend straight orthogonal lines without micro-jogs!
   const DIAG_FACTOR = 1.45;
   const PORT_EXTRA_MARGIN = 3.0;
-  const CORNER_PAD = 12.0;
+  const BUNDLE_SEP_BONUS = 8.0;
+
+  const sharpCornerPad = (
+    p: PendingPort,
+    adj: PendingPort | undefined,
+  ): number => {
+    const visual = Math.max(6.0, p.paintedHalfWidth + 2.0);
+    if (!adj) return visual;
+    const h2Req =
+      3 * Math.max(p.strokeWidth, adj.strokeWidth) +
+      p.paintedHalfWidth +
+      adj.paintedHalfWidth +
+      1.0;
+    return Math.max(visual, Math.ceil((h2Req / Math.SQRT2) * 10) / 10);
+  };
+
+  const sideCornerPads = (
+    sides: Record<Side, PendingPort[]>,
+    s: Side,
+  ): { padLo: number; padHi: number } => {
+    const list = sides[s];
+    if (list.length === 0) return { padLo: 6.0, padHi: 6.0 };
+    const firstP = list[0];
+    const lastP = list[list.length - 1];
+    let adjLo: PendingPort | undefined;
+    let adjHi: PendingPort | undefined;
+    if (s === "N") {
+      adjLo = sides.W[0];
+      adjHi = sides.E[0];
+    } else if (s === "S") {
+      adjLo = sides.W[sides.W.length - 1];
+      adjHi = sides.E[sides.E.length - 1];
+    } else if (s === "E") {
+      adjLo = sides.N[sides.N.length - 1];
+      adjHi = sides.S[sides.S.length - 1];
+    } else {
+      adjLo = sides.N[0];
+      adjHi = sides.S[0];
+    }
+    return {
+      padLo: sharpCornerPad(firstP, adjLo),
+      padHi: sharpCornerPad(lastP, adjHi),
+    };
+  };
+
+  const portPairStep = (prev: PendingPort, cur: PendingPort, listLen: number): number => {
+    const maxSw = Math.max(prev.strokeWidth, cur.strokeWidth);
+    const diagSep =
+      DIAG_FACTOR * (3 * maxSw + prev.paintedHalfWidth + cur.paintedHalfWidth) +
+      PORT_EXTRA_MARGIN;
+    const oppArrowSep =
+      3 * maxSw + prev.oppPaintedHalfWidth + cur.oppPaintedHalfWidth + 0.9;
+    const bundleBonus =
+      listLen >= 4 && prev.otherNodeId !== cur.otherNodeId ? BUNDLE_SEP_BONUS : 0;
+    return Math.max(diagSep, oppArrowSep) + bundleBonus;
+  };
 
   for (const n of input.nodes) {
     const sides = portsByNodeSide.get(n.id)!;
     const sz = boxSize.get(n.id)!;
-    const sideRequiredSpan = (list: PendingPort[]): number => {
-      if (list.length === 0) return 0;
-      let span = CORNER_PAD * 2;
-      for (let i = 0; i < list.length; i++) {
-        if (i > 0) {
-          const prev = list[i - 1];
-          const cur = list[i];
-          span +=
-            DIAG_FACTOR *
-              (3 * Math.max(prev.strokeWidth, cur.strokeWidth) +
-                prev.paintedHalfWidth +
-                cur.paintedHalfWidth) +
-            PORT_EXTRA_MARGIN;
-        }
-      }
-      return Math.ceil(span);
-    };
 
     for (const s of ["N", "S", "E", "W"] as Side[]) {
       sides[s].sort((a, b) => a.tangentOrder - b.tangentOrder || a.edgeId.localeCompare(b.edgeId));
     }
 
-    const reqW = Math.max(sideRequiredSpan(sides.N), sideRequiredSpan(sides.S));
-    const reqH = Math.max(sideRequiredSpan(sides.E), sideRequiredSpan(sides.W));
+    const sideRequiredSpan = (s: Side): number => {
+      const list = sides[s];
+      if (list.length === 0) return 0;
+      const { padLo, padHi } = sideCornerPads(sides, s);
+      let span = padLo + padHi;
+      for (let i = 1; i < list.length; i++) {
+        span += portPairStep(list[i - 1], list[i], list.length);
+      }
+      return Math.ceil(span);
+    };
+
+    const reqW = Math.max(sideRequiredSpan("N"), sideRequiredSpan("S"));
+    const reqH = Math.max(sideRequiredSpan("E"), sideRequiredSpan("W"));
     if (reqW > sz.w) sz.w = reqW;
     if (reqH > sz.h) sz.h = reqH;
   }
 
   // Separate any node boxes that might overlap after dynamic growth
   // (skipped for human-positioned overrides so manual moves stay exactly where placed).
+  // Compact 10px gap comfortably clears the H1/H3 requirement (~7px) plus
+  // orthogonal track half-widths, without the old 36px air.
   const finalCenters = new Map<string, Point2D>();
   for (const [id, p] of centers) finalCenters.set(id, { ...p });
   if (!options.skipDecollide) {
@@ -1186,8 +1654,8 @@ function allocateSizingAndPorts(
           const b = input.nodes[j].id;
           const pb = finalCenters.get(b)!;
           const sb = boxSize.get(b)!;
-          const minDx = (sa.w + sb.w) * 0.5 + 36;
-          const minDy = (sa.h + sb.h) * 0.5 + 36;
+          const minDx = (sa.w + sb.w) * 0.5 + 14;
+          const minDy = (sa.h + sb.h) * 0.5 + 14;
           const dx = pb.x - pa.x;
           const dy = pb.y - pa.y;
           const ox = minDx - Math.abs(dx);
@@ -1234,31 +1702,27 @@ function allocateSizingAndPorts(
       const list = sides[s];
       if (list.length === 0) continue;
       const sideLen = s === "N" || s === "S" ? sz.w : sz.h;
-      const usable = Math.max(1, sideLen - CORNER_PAD * 2);
+      const { padLo, padHi } = sideCornerPads(sides, s);
+      const usable = Math.max(1, sideLen - padLo - padHi);
 
-      // Compute exact positions along [CORNER_PAD, sideLen - CORNER_PAD]
+      // Compute exact positions along [padLo, sideLen - padHi]
       const offsets: number[] = [];
       if (list.length === 1) {
-        offsets.push(sideLen * 0.5);
+        const mid = sideLen * 0.5;
+        offsets.push(Math.max(padLo, Math.min(sideLen - padHi, mid)));
       } else {
         // Compute minimum step between consecutive ports, then scale up evenly to fill usable span
         const steps: number[] = [];
         let sumSteps = 0;
         for (let i = 1; i < list.length; i++) {
-          const prev = list[i - 1];
-          const cur = list[i];
-          const step =
-            DIAG_FACTOR *
-              (3 * Math.max(prev.strokeWidth, cur.strokeWidth) +
-                prev.paintedHalfWidth +
-                cur.paintedHalfWidth) +
-            PORT_EXTRA_MARGIN;
+          const step = portPairStep(list[i - 1], list[i], list.length);
           steps.push(step);
           sumSteps += step;
         }
         const stretch = sumSteps > 0 ? Math.max(1, Math.min(2.2, usable / sumSteps)) : 1;
         const totalSpan = sumSteps * stretch;
-        let curOff = (sideLen - totalSpan) * 0.5;
+        const centeredStart = (sideLen - totalSpan) * 0.5;
+        let curOff = Math.max(padLo, Math.min(sideLen - padHi - totalSpan, centeredStart));
         offsets.push(curOff);
         for (const st of steps) {
           curOff += st * stretch;
@@ -1268,7 +1732,7 @@ function allocateSizingAndPorts(
 
       list.forEach((pp, i) => {
         const off = offsets[i];
-        const frac = Math.max(0.02, Math.min(0.98, off / sideLen));
+        const frac = Math.max(0.005, Math.min(0.995, off / sideLen));
         let px = x;
         let py = y;
         let normX = 0;
@@ -1557,8 +2021,1452 @@ function routeAllEdges(
 }
 
 /**
+ * Placement-only angular separation for targets sharing a heavy source.
+ *
+ * Tutte embeddings place topologically symmetric targets (e.g. two 0-device
+ * leaves off the same hub) at nearly identical angles, so their parallel
+ * edges run collinear and overlap (EDGE_EDGE_OVERLAP with 0px gap). Uniform
+ * scaling cannot fix that — it preserves angles. Instead, nudge the
+ * deterministically-later target perpendicular until adjacent targets clear
+ * ~9° as seen from the shared source, gluing incident crossing guides along.
+ * No routing code is touched; only node centers move.
+ */
+function separateSharedSourceTargets(
+  centers: Map<string, Point2D>,
+  chains: Map<string, CrossingPointSpec[]>,
+  input: LayoutInputGraph,
+  nodeBaseSizes: Map<string, { w: number; h: number }>,
+  scale: number,
+): void {
+  const bySource = new Map<string, string[]>();
+  for (const e of input.edges) {
+    if (e.sourceId === e.targetId) continue;
+    if (!centers.has(e.sourceId) || !centers.has(e.targetId)) continue;
+    let arr = bySource.get(e.sourceId);
+    if (!arr) {
+      arr = [];
+      bySource.set(e.sourceId, arr);
+    }
+    if (!arr.includes(e.targetId)) arr.push(e.targetId);
+  }
+  const MIN_SEP = 0.16; // ~9.2° minimum angular separation from a shared source
+  const sources = [...bySource.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+
+  for (let pass = 0; pass < 3; pass++) {
+    let movedAny = false;
+    for (const [src, targets] of sources) {
+      if (targets.length < 2) continue;
+      const sp = centers.get(src);
+      if (!sp) continue;
+      const angs = targets
+        .slice()
+        .sort((a, b) => a.localeCompare(b))
+        .map((id) => {
+          const p = centers.get(id)!;
+          return { id, ang: Math.atan2(p.y - sp.y, p.x - sp.x) };
+        })
+        .sort((a, b) => a.ang - b.ang);
+      for (let i = 0; i < angs.length; i++) {
+        const a = angs[i];
+        const b = angs[(i + 1) % angs.length];
+        let d = b.ang - a.ang;
+        if (d <= 0) d += Math.PI * 2;
+        if (d >= MIN_SEP) continue;
+        const moveId = a.id < b.id ? b.id : a.id;
+        const mp = centers.get(moveId);
+        if (!mp) continue;
+        const dx = mp.x - sp.x;
+        const dy = mp.y - sp.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const sgn = moveId === b.id ? 1 : -1;
+        const push = (MIN_SEP - d) * len * 0.9 + 14 * scale;
+        const nx = (-dy / len) * sgn;
+        const ny = (dx / len) * sgn;
+        const cand = { x: mp.x + nx * push, y: mp.y + ny * push };
+        // Collision check excluding the moving node itself.
+        let hit = false;
+        const sz = nodeBaseSizes.get(moveId) ?? { w: 140, h: 50 };
+        const candRect: Rect2D = {
+          x: cand.x - sz.w * 0.5,
+          y: cand.y - sz.h * 0.5,
+          width: sz.w,
+          height: sz.h,
+        };
+        for (const [id, p] of centers) {
+          if (id === moveId) continue;
+          const s = nodeBaseSizes.get(id) ?? { w: 140, h: 50 };
+          const rB: Rect2D = {
+            x: p.x - s.w * 0.5,
+            y: p.y - s.h * 0.5,
+            width: s.w,
+            height: s.h,
+          };
+          if (rectToRectDist(candRect, rB) < 10 * scale) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) continue;
+        const dmx = cand.x - mp.x;
+        const dmy = cand.y - mp.y;
+        centers.set(moveId, cand);
+        for (const [k, ch] of chains) {
+          if (k.split("\0").includes(moveId)) {
+            for (const spec of ch) {
+              spec.point.x += dmx;
+              spec.point.y += dmy;
+            }
+          }
+        }
+        movedAny = true;
+      }
+    }
+    if (!movedAny) break;
+  }
+}
+
+/**
+ * Placement-only heavy-pair alignment for clean orthogonal straight lines.
+ *
+ * Parallel edges between the same two tags want a 0-bend straight orthogonal
+ * connection, which needs shared y (for E<->W facing) or shared x (for
+ * N<->S facing). Tutte embeddings leave heavy pairs offset (e.g. 145px
+ * apart), forcing needless Z-jogs. For each pair with >=2 parallel edges,
+ * move both centers toward their degree-weighted midpoint along the minor
+ * axis only (never changing the major axis, never touching routing). Low
+ * degree leaves move most; hubs barely shift. Collision-checked with
+ * fallback to half/quarter steps. Deterministic order by weight desc.
+ */
+function alignHeavyPairs(
+  centers: Map<string, Point2D>,
+  chains: Map<string, CrossingPointSpec[]>,
+  input: LayoutInputGraph,
+  nodeBaseSizes: Map<string, { w: number; h: number }>,
+  scale: number,
+): void {
+  const pairCount = new Map<string, { u: string; v: string; count: number }>();
+  const degree = new Map<string, number>();
+  for (const e of input.edges) {
+    if (e.sourceId === e.targetId) continue;
+    if (!centers.has(e.sourceId) || !centers.has(e.targetId)) continue;
+    degree.set(e.sourceId, (degree.get(e.sourceId) ?? 0) + 1);
+    degree.set(e.targetId, (degree.get(e.targetId) ?? 0) + 1);
+    const a = e.sourceId < e.targetId ? e.sourceId : e.targetId;
+    const b = e.sourceId < e.targetId ? e.targetId : e.sourceId;
+    const k = `${a}\0${b}`;
+    const rec = pairCount.get(k);
+    if (rec) rec.count += 1;
+    else pairCount.set(k, { u: a, v: b, count: 1 });
+  }
+  const heavy = [...pairCount.values()]
+    .filter((p) => p.count >= 2)
+    .sort((a, b) => b.count - a.count || `${a.u}\0${a.v}`.localeCompare(`${b.u}\0${b.v}`));
+
+  const collides = (moveId: string, cand: Point2D): boolean => {
+    const sz = nodeBaseSizes.get(moveId) ?? { w: 140, h: 50 };
+    const candRect: Rect2D = {
+      x: cand.x - sz.w * 0.5,
+      y: cand.y - sz.h * 0.5,
+      width: sz.w,
+      height: sz.h,
+    };
+    for (const [id, p] of centers) {
+      if (id === moveId) continue;
+      const s = nodeBaseSizes.get(id) ?? { w: 140, h: 50 };
+      const rB: Rect2D = {
+        x: p.x - s.w * 0.5,
+        y: p.y - s.h * 0.5,
+        width: s.w,
+        height: s.h,
+      };
+      if (rectToRectDist(candRect, rB) < 10 * scale) return true;
+    }
+    return false;
+  };
+  const glueChain = (moveId: string, dx: number, dy: number) => {
+    for (const [k, ch] of chains) {
+      if (k.split("\0").includes(moveId)) {
+        for (const spec of ch) {
+          spec.point.x += dx;
+          spec.point.y += dy;
+        }
+      }
+    }
+  };
+
+  for (let pass = 0; pass < 1; pass++) {
+    let movedAny = false;
+    for (const p of heavy) {
+      const pu = centers.get(p.u);
+      const pv = centers.get(p.v);
+      if (!pu || !pv) continue;
+      const dx = pv.x - pu.x;
+      const dy = pv.y - pu.y;
+      const horizontal = Math.abs(dx) >= Math.abs(dy);
+      const offset = horizontal ? dy : dx;
+      if (Math.abs(offset) < 1) continue;
+      const degU = degree.get(p.u) ?? 1;
+      const degV = degree.get(p.v) ?? 1;
+      // Freeze hubs: a node with many incident edges anchors many bundles;
+      // moving it to satisfy one pair drags all others (observed: my-hardware
+      // drifting 500px+ and exploding crossings 0->26). Only move leaves.
+      // Gentle nudge only: 30% of the offset capped at 48px. Full alignment
+      // destroys the smooth curved embedding (0->14 crossings); a small
+      // nudge widens side overlap enough for straight orthogonal lines
+      // without hurting smooth validation. Single pass in sorted order.
+      const HUB_DEG = 8;
+      const uHub = degU > HUB_DEG;
+      const vHub = degV > HUB_DEG;
+      if (uHub && vHub) continue;
+      if (Math.abs(offset) > 160) continue;
+      let moveU = 0;
+      let moveV = 0;
+      const gentle = Math.max(-48, Math.min(48, offset * 0.3));
+      if (uHub && !vHub) {
+        moveV = -gentle;
+      } else if (vHub && !uHub) {
+        moveU = gentle;
+      } else {
+        const wU = 1 / (degU + 1);
+        const wV = 1 / (degV + 1);
+        const sumW = wU + wV;
+        // Proportional gentle moves (30% of full weighted step).
+        moveU = (offset * 0.3 * wU) / sumW;
+        moveV = (-offset * 0.3 * wV) / sumW;
+      }
+      for (const frac of [1, 0.5, 0.25]) {
+        const candU = horizontal
+          ? { x: pu.x, y: pu.y + moveU * frac }
+          : { x: pu.x + moveU * frac, y: pu.y };
+        const candV = horizontal
+          ? { x: pv.x, y: pv.y + moveV * frac }
+          : { x: pv.x + moveV * frac, y: pv.y };
+        // Check U against all (with V still at old pos) then V against all
+        // (with U at new pos) to avoid false positives between the pair.
+        if (collides(p.u, candU)) continue;
+        const oldU = centers.get(p.u)!;
+        centers.set(p.u, candU);
+        if (collides(p.v, candV)) {
+          centers.set(p.u, oldU);
+          continue;
+        }
+        centers.set(p.u, oldU);
+        // Commit both.
+        const dUx = candU.x - pu.x;
+        const dUy = candU.y - pu.y;
+        const dVx = candV.x - pv.x;
+        const dVy = candV.y - pv.y;
+        centers.set(p.u, candU);
+        centers.set(p.v, candV);
+        glueChain(p.u, dUx, dUy);
+        glueChain(p.v, dVx, dVy);
+        movedAny = true;
+        break;
+      }
+    }
+    if (!movedAny) break;
+  }
+}
+
+/**
+ * Re-pack isolated (0-edge) nodes neatly in compact centered horizontal rows
+ * directly beneath the non-isolated bounding box, preserving H3 clearance
+ * without adding needless width or empty vertical margin.
+ */
+function repackIsolatedStrip(
+  centers: Map<string, Point2D>,
+  sizes: Map<string, { w: number; h: number }>,
+  analysis: GraphAnalysis,
+  vertGap = 26,
+  horizGap = 16,
+): void {
+  const isolatedIds: string[] = [];
+  const nonIsoIds: string[] = [];
+  for (const comp of analysis.components) {
+    if (comp.nodeIds.length === 1 && comp.edgeIds.length === 0) {
+      isolatedIds.push(comp.nodeIds[0]);
+    } else {
+      for (const id of comp.nodeIds) nonIsoIds.push(id);
+    }
+  }
+  if (isolatedIds.length === 0) return;
+  isolatedIds.sort((a, b) => a.localeCompare(b));
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const id of nonIsoIds) {
+    const p = centers.get(id);
+    const s = sizes.get(id);
+    if (!p || !s) continue;
+    minX = Math.min(minX, p.x - s.w * 0.5);
+    maxX = Math.max(maxX, p.x + s.w * 0.5);
+    maxY = Math.max(maxY, p.y + s.h * 0.5);
+  }
+  const hasNonIso = Number.isFinite(minX) && Number.isFinite(maxY);
+  const nonIsoW = hasNonIso ? maxX - minX : 760;
+  const nonIsoMidX = hasNonIso ? (minX + maxX) * 0.5 : 420;
+  const rowLimit = Math.max(720, nonIsoW);
+
+  // Partition isolated nodes into balanced rows fitting within `rowLimit`
+  const rows: string[][] = [];
+  let curRow: string[] = [];
+  let curW = 0;
+  for (const id of isolatedIds) {
+    const w = sizes.get(id)?.w ?? 120;
+    const add = curRow.length > 0 ? horizGap + w : w;
+    if (curRow.length > 0 && curW + add > rowLimit) {
+      rows.push(curRow);
+      curRow = [id];
+      curW = w;
+    } else {
+      curRow.push(id);
+      curW += add;
+    }
+  }
+  if (curRow.length > 0) rows.push(curRow);
+
+  let curY = hasNonIso ? maxY + vertGap : 40;
+  for (const row of rows) {
+    const rowW =
+      row.reduce((s, id) => s + (sizes.get(id)?.w ?? 120), 0) +
+      horizGap * Math.max(0, row.length - 1);
+    const rowH = Math.max(...row.map((id) => sizes.get(id)?.h ?? 50));
+    let curX = hasNonIso ? Math.max(minX, nonIsoMidX - rowW * 0.5) : 40;
+    for (const id of row) {
+      const sz = sizes.get(id) ?? { w: 120, h: 50 };
+      centers.set(id, { x: curX + sz.w * 0.5, y: curY + rowH * 0.5 });
+      curX += sz.w + horizGap;
+    }
+    curY += rowH + 18;
+  }
+}
+
+/**
+ * Topology-preserving 2D orthogonal compaction for planar components.
+ *
+ * Pulls connected nodes tightly together (removing Tutte's radial bloat) and
+ * aligns facing intervals so parallel multi-edge bundles become 0-bend straight
+ * lines instead of multi-turn Z/L detours, while strictly preserving:
+ *  - Zero center-to-center edge crossings (planar embedding invariant)
+ *  - Node-to-node clearances (direct gap >= targetGap or minConnGap)
+ *  - Unobstructed parallel-bus bands AND corridor clearances for edges passing
+ *    around/between intermediate nodes (e.g. a 7-wire horizontal bus passing
+ *    cleanly underneath a middle node, or a 2-wire bus climbing a side channel).
+ *
+ * Moves both individual nodes AND articulation nodes rigidly with their
+ * attached subtrees so compacting a core block slides its branches cleanly!
+ */
+function compactPlanarPlacement(
+  input: LayoutInputGraph,
+  analysis: GraphAnalysis,
+  initialCenters: Map<string, Point2D>,
+  measurer: TextMeasurer,
+  showEdgeLabels: boolean,
+): Map<string, Point2D> {
+  const centers = new Map<string, Point2D>();
+  for (const [id, p] of initialCenters) centers.set(id, { x: p.x, y: p.y });
+
+  // Build weighted simple edges for non-self edges
+  const simpleMap = new Map<string, { u: string; v: string; weight: number }>();
+  for (const e of input.edges) {
+    if (e.sourceId === e.targetId) continue;
+    if (!centers.has(e.sourceId) || !centers.has(e.targetId)) continue;
+    const u = e.sourceId < e.targetId ? e.sourceId : e.targetId;
+    const v = e.sourceId < e.targetId ? e.targetId : e.sourceId;
+    const k = `${u}\0${v}`;
+    const rec = simpleMap.get(k);
+    if (rec) rec.weight += 1;
+    else simpleMap.set(k, { u, v, weight: 1 });
+  }
+  const simpleEdges = [...simpleMap.values()].sort(
+    (a, b) => b.weight - a.weight || a.u.localeCompare(b.u) || a.v.localeCompare(b.v),
+  );
+  if (simpleEdges.length === 0) return centers;
+
+  const adj = new Map<string, Array<{ nbr: string; weight: number }>>();
+  for (const n of input.nodes) adj.set(n.id, []);
+  for (const se of simpleEdges) {
+    adj.get(se.u)?.push({ nbr: se.v, weight: se.weight });
+    adj.get(se.v)?.push({ nbr: se.u, weight: se.weight });
+  }
+
+  // Determine which components are planar multi-node components eligible for compaction
+  const eligibleIds = new Set<string>();
+  const rigidGroups = new Map<string, string[]>(); // core vertex -> [core, ...attached articulation branches]
+  const compEdgesByComp = new Map<string, Array<{ u: string; v: string; weight: number }>>();
+
+  for (const comp of analysis.components) {
+    if (!comp.isPlanar || comp.nodeIds.length <= 1) continue;
+    // Skip pure trees/stars (handled directly by layoutTreeComponent)
+    if (comp.blocks.length === 0) continue;
+
+    const compSet = new Set(comp.nodeIds);
+    for (const id of comp.nodeIds) eligibleIds.add(id);
+    const cEdges = simpleEdges.filter((se) => compSet.has(se.u) && compSet.has(se.v));
+    compEdgesByComp.set(comp.id, cEdges);
+
+    // Find the largest block (core) and identify attached branch subtrees off each articulation point
+    const sortedBlocks = [...comp.blocks].sort(
+      (a, b) => b.nodeIds.length - a.nodeIds.length || a.id.localeCompare(b.id),
+    );
+    const coreSet = new Set(sortedBlocks[0].nodeIds);
+    for (const coreNode of sortedBlocks[0].nodeIds) {
+      // BFS from coreNode without stepping into other coreSet nodes
+      const branch: string[] = [coreNode];
+      const seen = new Set<string>(coreSet);
+      const q = [coreNode];
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        for (const { nbr } of adj.get(cur) ?? []) {
+          if (!compSet.has(nbr) || seen.has(nbr)) continue;
+          seen.add(nbr);
+          branch.push(nbr);
+          q.push(nbr);
+        }
+      }
+      if (branch.length > 1) {
+        rigidGroups.set(coreNode, branch);
+      }
+    }
+  }
+
+  if (eligibleIds.size === 0) return centers;
+
+  const targetGap = showEdgeLabels ? 86 : 34;
+  const minConnGap = showEdgeLabels ? 72 : 30;
+  const minOtherGap = 18;
+  const PORT_STEP = 13.8;
+
+  const pairWeightMap = new Map<string, number>();
+  for (const se of simpleEdges) {
+    pairWeightMap.set(`${se.u}\0${se.v}`, se.weight);
+    pairWeightMap.set(`${se.v}\0${se.u}`, se.weight);
+  }
+  // Core hubs sharing a heavy bundle (w >= 5, both degree >= 3) share their
+  // inter-hub corridor with diagonal chords & multi-track Z-jogs, so preserve
+  // comfortable ~58px breathing room between them while degree-1 leaves pack tight.
+  const minPairGap = (a: string, b: string): number => {
+    const w = pairWeightMap.get(`${a}\0${b}`);
+    if (w === undefined) return minOtherGap;
+    if (
+      w >= 5 &&
+      (adj.get(a)?.length ?? 0) >= 3 &&
+      (adj.get(b)?.length ?? 0) >= 3
+    ) {
+      // Exact orthogonal Z-jog channel capacity: 2 * NODE_CLEARANCE(14) + (w - 1) * H2_PITCH(7.6)
+      return Math.max(minConnGap, Math.ceil(28 + (w - 1) * 7.6));
+    }
+    return minConnGap;
+  };
+
+  const refreshSizes = (): Map<string, { w: number; h: number }> => {
+    const { placedNodes } = allocateSizingAndPorts(input, centers, new Map(), measurer, {
+      skipDecollide: true,
+    });
+    const sz = new Map<string, { w: number; h: number }>();
+    for (const n of placedNodes) sz.set(n.id, { w: n.width, h: n.height });
+    return sz;
+  };
+
+  let sizes = refreshSizes();
+
+  // Helper: rect of node at position `p`
+  const rectAt = (id: string, p: Point2D): Rect2D => {
+    const s = sizes.get(id) ?? { w: 140, h: 50 };
+    return { x: p.x - s.w * 0.5, y: p.y - s.h * 0.5, width: s.w, height: s.h };
+  };
+
+  // Precompute per-node neighbor list for accurate smooth port-band estimation
+  // (ensures an edge bundle passing below/above an intermediate node clears it
+  // in BOTH smooth straight-line mode AND orthogonal mode!).
+  const estimatePortBand = (
+    nodeId: string,
+    targetId: string,
+    side: "E" | "W" | "N" | "S",
+    getPos: (id: string) => Point2D,
+    rects: Map<string, Rect2D>,
+  ): { lo: number; hi: number; bundleCount: number } => {
+    const pNode = getPos(nodeId);
+    const rNode = rects.get(nodeId)!;
+    const isEW = side === "E" || side === "W";
+    const sideStart = isEW ? rNode.y : rNode.x;
+    const sideLen = isEW ? rNode.height : rNode.width;
+    const pad = 6;
+    const usable = Math.max(1, sideLen - pad * 2);
+
+    // Count edges on this same side sorted by coordinate of neighbor
+    const items: Array<{ nbr: string; weight: number; coord: number }> = [];
+    for (const { nbr, weight } of adj.get(nodeId) ?? []) {
+      const pn = getPos(nbr);
+      const dx = pn.x - pNode.x;
+      const dy = pn.y - pNode.y;
+      const nbrSide: Side =
+        Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? "E" : "W") : dy >= 0 ? "S" : "N";
+      if (nbrSide !== side) continue;
+      items.push({ nbr, weight, coord: isEW ? pn.y : pn.x });
+    }
+    items.sort((a, b) => a.coord - b.coord || a.nbr.localeCompare(b.nbr));
+    const total = items.reduce((s, it) => s + it.weight, 0);
+    if (total <= 1) {
+      return {
+        lo: sideStart + sideLen * 0.5,
+        hi: sideStart + sideLen * 0.5,
+        bundleCount: items.length,
+      };
+    }
+
+    let before = 0;
+    let targetW = 1;
+    for (const it of items) {
+      if (it.nbr === targetId) {
+        targetW = it.weight;
+        break;
+      }
+      before += it.weight;
+    }
+    const lo = sideStart + pad + (usable * before) / (total - 1);
+    const hi = sideStart + pad + (usable * (before + targetW - 1)) / (total - 1);
+    return { lo, hi, bundleCount: items.length };
+  };
+
+  // For a multi-edge diagonal bundle (w >= 2), compute the actual port-band
+  // longitudinal run & transverse rise so parallel lines stay >= H2 clearance
+  // in smooth mode AND have a clean spacious channel in orthogonal mode.
+  const evalDiagBundle = (
+    se: { u: string; v: string; weight: number },
+    getPos: (id: string) => Point2D,
+    rects: Map<string, Rect2D>,
+  ) => {
+    const pa = getPos(se.u);
+    const pb = getPos(se.v);
+    const ra = rects.get(se.u)!;
+    const rb = rects.get(se.v)!;
+    const horizFacing = Math.abs(pb.x - pa.x) >= Math.abs(pb.y - pa.y);
+    const sideU: Side = horizFacing
+      ? pb.x >= pa.x
+        ? "E"
+        : "W"
+      : pb.y >= pa.y
+        ? "S"
+        : "N";
+    const sideV: Side = horizFacing
+      ? pb.x >= pa.x
+        ? "W"
+        : "E"
+      : pb.y >= pa.y
+        ? "N"
+        : "S";
+    const bU = estimatePortBand(se.u, se.v, sideU, getPos, rects);
+    const bV = estimatePortBand(se.v, se.u, sideV, getPos, rects);
+    const midU = 0.5 * (bU.lo + bU.hi);
+    const midV = 0.5 * (bV.lo + bV.hi);
+    const run = horizFacing
+      ? Math.max(0, Math.max(ra.x - (rb.x + rb.width), rb.x - (ra.x + ra.width)))
+      : Math.max(0, Math.max(ra.y - (rb.y + rb.height), rb.y - (ra.y + ra.height)));
+    const rise = Math.abs(midV - midU);
+    // If both boxes already share enough unobstructed perpendicular usable face to
+    // connect with 0-bend straight orthogonal lines, no diagonal Z-jog channel is needed!
+    const sharedUsable = horizFacing
+      ? Math.min(ra.y + ra.height - 6, rb.y + rb.height - 6) - Math.max(ra.y + 6, rb.y + 6)
+      : Math.min(ra.x + ra.width - 6, rb.x + rb.width - 6) - Math.max(ra.x + 6, rb.x + 6);
+    const straightBandNeed = (se.weight - 1) * PORT_STEP + 2;
+    const reqRun =
+      rise > 24 && sharedUsable < straightBandNeed
+        ? Math.min(96, Math.max(44, rise * 0.66))
+        : 0;
+    const ptOnSide = (r: Rect2D, s: Side, coord: number): Point2D =>
+      s === "E"
+        ? { x: r.x + r.width, y: coord }
+        : s === "W"
+          ? { x: r.x, y: coord }
+          : s === "S"
+            ? { x: coord, y: r.y + r.height }
+            : { x: coord, y: r.y };
+    return {
+      horizFacing,
+      bU,
+      bV,
+      run,
+      rise,
+      reqRun,
+      shortfall: Math.max(0, reqRun - run),
+      uLo: ptOnSide(ra, sideU, bU.lo),
+      uHi: ptOnSide(ra, sideU, bU.hi),
+      vLo: ptOnSide(rb, sideV, bV.lo),
+      vHi: ptOnSide(rb, sideV, bV.hi),
+    };
+  };
+
+  // Evaluate compactness + orthogonal face-alignment energy for a component
+  const compEnergy = (
+    compNodeIds: string[],
+    cEdges: Array<{ u: string; v: string; weight: number }>,
+  ): number => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const rects = new Map<string, Rect2D>();
+    for (const id of compNodeIds) {
+      const p = centers.get(id)!;
+      const r = rectAt(id, p);
+      rects.set(id, r);
+      minX = Math.min(minX, r.x);
+      minY = Math.min(minY, r.y);
+      maxX = Math.max(maxX, r.x + r.width);
+      maxY = Math.max(maxY, r.y + r.height);
+    }
+    const getPosCur = (id: string) => centers.get(id)!;
+
+    let energy = 0.85 * ((maxX - minX) + (maxY - minY));
+    for (const se of cEdges) {
+      const pu = centers.get(se.u)!;
+      const pv = centers.get(se.v)!;
+      const su = sizes.get(se.u) ?? { w: 140, h: 50 };
+      const sv = sizes.get(se.v) ?? { w: 140, h: 50 };
+      const uL = pu.x - su.w * 0.5;
+      const uR = pu.x + su.w * 0.5;
+      const uT = pu.y - su.h * 0.5;
+      const uB = pu.y + su.h * 0.5;
+      const vL = pv.x - sv.w * 0.5;
+      const vR = pv.x + sv.w * 0.5;
+      const vT = pv.y - sv.h * 0.5;
+      const vB = pv.y + sv.h * 0.5;
+
+      const gapX = Math.max(0, Math.max(uL - vR, vL - uR));
+      const gapY = Math.max(0, Math.max(uT - vB, vT - uB));
+
+      const w = se.weight;
+      // Pull connected faces down toward `targetGap`
+      energy += w * (Math.max(0, gapX - targetGap) + Math.max(0, gapY - targetGap));
+      // Gentle center proximity tie-breaker
+      energy += 0.16 * w * (Math.abs(pu.x - pv.x) + Math.abs(pu.y - pv.y));
+
+      // Diagonal multi-edge channel & obstacle clearance pressure so pinched
+      // diagonal bundles open just enough to stay valid in smooth + orthogonal modes,
+      // plus actual port-band overhang penalty so facing bundles align cleanly
+      // onto exact 0-bend straight orthogonal tracks without short-turn micro-jogs!
+      const horizFacing = Math.abs(pv.x - pu.x) >= Math.abs(pv.y - pu.y);
+      const ovPerp = horizFacing
+        ? Math.max(0, Math.min(uB, vB) - Math.max(uT, vT))
+        : Math.max(0, Math.min(uR, vR) - Math.max(uL, vL));
+      if (w >= 2 || ovPerp > 0) {
+        const db = evalDiagBundle(se, getPosCur, rects);
+        if (w >= 2 && db.shortfall > 0) {
+          energy += 25 * w * db.shortfall;
+        }
+        // Penalize overhang of a heavy facing bundle's port band past the opposite
+        // node's sharp-corner usable face, plus any shortage in shared usable face span
+        // needed to fit all `w` edges at full arrowhead pitch (0-bend straight lines!).
+        if (w >= 4 || ovPerp > 0) {
+          const uFaceLo = (db.horizFacing ? uT : uL) + 6;
+          const uFaceHi = (db.horizFacing ? uB : uR) - 6;
+          const vFaceLo = (db.horizFacing ? vT : vL) + 6;
+          const vFaceHi = (db.horizFacing ? vB : vR) - 6;
+          if (w >= 4) {
+            const overhang =
+              Math.max(0, db.bU.hi - vFaceHi) +
+              Math.max(0, vFaceLo - db.bU.lo) +
+              Math.max(0, db.bV.hi - uFaceHi) +
+              Math.max(0, uFaceLo - db.bV.lo);
+            if (overhang > 0) {
+              energy += 4.0 * w * overhang;
+            }
+          }
+          const sharedUsable = Math.min(uFaceHi, vFaceHi) - Math.max(uFaceLo, vFaceLo);
+          const minStraightSpan = (w - 1) * 13.85 + 2.5;
+          if (sharedUsable < minStraightSpan) {
+            energy += 4.5 * w * (minStraightSpan - Math.max(0, sharedUsable));
+          }
+        }
+        if (w >= 2 && db.rise > 24) {
+          for (const cid of compNodeIds) {
+            if (cid === se.u || cid === se.v) continue;
+            const rc = rects.get(cid)!;
+            const minD = Math.min(
+              segmentToRectDist(db.uLo, db.vLo, rc),
+              segmentToRectDist(db.uHi, db.vHi, rc),
+            );
+            if (minD < 17) {
+              energy += 35 * w * (17 - minD);
+            }
+          }
+        }
+      }
+
+      // Strong orthogonal face-alignment reward so parallel bundles become 0-bend straight lines
+      const needSpan = (w - 1) * PORT_STEP + 14;
+      if (Math.abs(pv.x - pu.x) >= Math.abs(pv.y - pu.y)) {
+        // Compute effective unobstructed vertical overlap (excluding intermediate obstacles)
+        const ovTop = Math.max(uT, vT);
+        const ovBot = Math.min(uB, vB);
+        let effOvY = Math.max(0, ovBot - ovTop);
+        if (effOvY > 0) {
+          const minX = Math.min(uR, vR);
+          const maxX = Math.max(uL, vL);
+          for (const cid of compNodeIds) {
+            if (cid === se.u || cid === se.v) continue;
+            const pc = centers.get(cid)!;
+            const sc = sizes.get(cid) ?? { w: 140, h: 50 };
+            const cL = pc.x - sc.w * 0.5;
+            const cR = pc.x + sc.w * 0.5;
+            if (cR > minX - 4 && cL < maxX + 4) {
+              const cT = pc.y - sc.h * 0.5 - 15;
+              const cB = pc.y + sc.h * 0.5 + 15;
+              const above = Math.max(0, Math.min(ovBot, cT) - ovTop);
+              const below = Math.max(0, ovBot - Math.max(ovTop, cB));
+              effOvY = Math.min(effOvY, Math.max(above, below));
+            }
+          }
+        }
+        const wantOv = Math.min(su.h, sv.h, needSpan);
+        const deficit = Math.max(0, wantOv - effOvY);
+        energy += 4.5 * w * deficit;
+      } else {
+        const ovLeft = Math.max(uL, vL);
+        const ovRight = Math.min(uR, vR);
+        let effOvX = Math.max(0, ovRight - ovLeft);
+        if (effOvX > 0) {
+          const minY = Math.min(uB, vB);
+          const maxY = Math.max(uT, vT);
+          for (const cid of compNodeIds) {
+            if (cid === se.u || cid === se.v) continue;
+            const pc = centers.get(cid)!;
+            const sc = sizes.get(cid) ?? { w: 140, h: 50 };
+            const cT = pc.y - sc.h * 0.5;
+            const cB = pc.y + sc.h * 0.5;
+            if (cB > minY - 4 && cT < maxY + 4) {
+              const cL = pc.x - sc.w * 0.5 - 15;
+              const cR = pc.x + sc.w * 0.5 + 15;
+              const left = Math.max(0, Math.min(ovRight, cL) - ovLeft);
+              const right = Math.max(0, ovRight - Math.max(ovLeft, cR));
+              effOvX = Math.min(effOvX, Math.max(left, right));
+            }
+          }
+        }
+        const wantOv = Math.min(su.w, sv.w, needSpan);
+        const deficit = Math.max(0, wantOv - effOvX);
+        energy += 4.5 * w * deficit;
+      }
+    }
+    return energy;
+  };
+
+  // Record initial relative side of connected pairs so compaction shrinks gaps
+  // cleanly without ever flipping a node across a neighbor to the opposite side!
+  const initSideX = new Map<string, number>();
+  const initSideY = new Map<string, number>();
+  for (const se of simpleEdges) {
+    const pu = centers.get(se.u)!;
+    const pv = centers.get(se.v)!;
+    const su = sizes.get(se.u) ?? { w: 140, h: 50 };
+    const sv = sizes.get(se.v) ?? { w: 140, h: 50 };
+    const k = `${se.u}\0${se.v}`;
+    if (Math.abs(pv.x - pu.x) > (su.w + sv.w) * 0.4) {
+      initSideX.set(k, pv.x > pu.x ? 1 : -1);
+    }
+    if (Math.abs(pv.y - pu.y) > (su.h + sv.h) * 0.4) {
+      initSideY.set(k, pv.y > pu.y ? 1 : -1);
+    }
+  }
+
+  // Ensure initial positions satisfy node-node clearances against real port-grown sizes
+  // (e.g. after Stage D grows a hub from 50px to 220px tall) so compaction starts feasible.
+  const ensureInitialClearance = (compNodeIds: string[]) => {
+    for (let pass = 0; pass < 16; pass++) {
+      let pushed = false;
+      for (let i = 0; i < compNodeIds.length; i++) {
+        const a = compNodeIds[i];
+        const pa = centers.get(a)!;
+        const sa = sizes.get(a) ?? { w: 140, h: 50 };
+        for (let j = i + 1; j < compNodeIds.length; j++) {
+          const b = compNodeIds[j];
+          const pb = centers.get(b)!;
+          const sb = sizes.get(b) ?? { w: 140, h: 50 };
+          const req = minPairGap(a, b) + 2;
+          const minDx = (sa.w + sb.w) * 0.5 + req;
+          const minDy = (sa.h + sb.h) * 0.5 + req;
+          const dx = pb.x - pa.x;
+          const dy = pb.y - pa.y;
+          const ox = minDx - Math.abs(dx);
+          const oy = minDy - Math.abs(dy);
+          if (ox > 0 && oy > 0) {
+            pushed = true;
+            if (ox < oy) {
+              const s = dx >= 0 ? 1 : -1;
+              pa.x -= s * ox * 0.52;
+              pb.x += s * ox * 0.52;
+            } else {
+              const s = dy >= 0 ? 1 : -1;
+              pa.y -= s * oy * 0.52;
+              pb.y += s * oy * 0.52;
+            }
+          }
+        }
+      }
+      if (!pushed) break;
+    }
+  };
+
+  // Hard feasibility check for moving `movingSet` by `(dx, dy)` inside `compNodeIds`
+  const isCompFeasible = (
+    compNodeIds: string[],
+    cEdges: Array<{ u: string; v: string; weight: number }>,
+    movingIds: string[],
+    dx: number,
+    dy: number,
+  ): boolean => {
+    const movingSet = new Set(movingIds);
+    const getPos = (id: string): Point2D => {
+      const p = centers.get(id)!;
+      return movingSet.has(id) ? { x: p.x + dx, y: p.y + dy } : p;
+    };
+    const origPos = (id: string): Point2D => centers.get(id)!;
+
+    // 1. Node-node clearance (moving vs stationary in the same component)
+    const rects = new Map<string, Rect2D>();
+    for (const id of compNodeIds) {
+      rects.set(id, rectAt(id, getPos(id)));
+    }
+    for (const mId of movingIds) {
+      const rM = rects.get(mId)!;
+      for (const otherId of compNodeIds) {
+        if (movingSet.has(otherId)) continue;
+        const rO = rects.get(otherId)!;
+        const req = minPairGap(mId, otherId);
+        if (rectToRectDist(rM, rO) < req) return false;
+      }
+    }
+
+    // 1b. Preserve initial half-space side and pure-cardinal face dominance for
+    // clearly separated connected pairs (prevents leaves or cardinal child-block
+    // nodes from drifting onto the wrong side of their parent hub!)
+    for (const se of cEdges) {
+      if (!movingSet.has(se.u) && !movingSet.has(se.v)) continue;
+      const pu = getPos(se.u);
+      const pv = getPos(se.v);
+      const k = `${se.u}\0${se.v}`;
+      const sx = initSideX.get(k);
+      const sy = initSideY.get(k);
+      if (sx !== undefined && (pv.x - pu.x) * sx < 8) return false;
+      if (sy !== undefined && sx === undefined && (pv.y - pu.y) * sy < 8) return false;
+      if (sy !== undefined && sx === undefined && Math.abs(pv.x - pu.x) > Math.abs(pv.y - pu.y) - 4) {
+        return false;
+      }
+      if (sx !== undefined && sy === undefined && Math.abs(pv.y - pu.y) > Math.abs(pv.x - pu.x) - 4) {
+        return false;
+      }
+    }
+
+    // Lazily built original rects for improvement checks
+    let origRectsCache: Map<string, Rect2D> | null = null;
+    const getOrigRects = () => {
+      if (!origRectsCache) {
+        origRectsCache = new Map<string, Rect2D>();
+        for (const id of compNodeIds) origRectsCache.set(id, rectAt(id, origPos(id)));
+      }
+      return origRectsCache;
+    };
+
+    // 1c. For diagonal multi-edge bundles (w >= 2), preserve minimum face-to-face
+    // run proportional to actual port-band rise so parallel lines stay >= H2 clearance
+    // in smooth mode AND have a clean channel in orthogonal mode.
+    for (const se of cEdges) {
+      if (se.weight < 2) continue;
+      if (!movingSet.has(se.u) && !movingSet.has(se.v)) continue;
+      const db = evalDiagBundle(se, getPos, rects);
+      if (db.shortfall > 0) {
+        const oldDb = evalDiagBundle(se, origPos, getOrigRects());
+        // Permit moves that strictly improve an already-pinched diagonal channel
+        if (db.shortfall > oldDb.shortfall - 0.25) {
+          return false;
+        }
+      }
+    }
+
+    // 2. Zero straight-line crossings between non-adjacent simple edges (preserves planar embedding!)
+    for (let i = 0; i < cEdges.length; i++) {
+      const e1 = cEdges[i];
+      const e1Moved = movingSet.has(e1.u) || movingSet.has(e1.v);
+      const a1 = getPos(e1.u);
+      const a2 = getPos(e1.v);
+      for (let j = i + 1; j < cEdges.length; j++) {
+        const e2 = cEdges[j];
+        if (!e1Moved && !movingSet.has(e2.u) && !movingSet.has(e2.v)) continue;
+        if (e1.u === e2.u || e1.u === e2.v || e1.v === e2.u || e1.v === e2.v) continue;
+        const b1 = getPos(e2.u);
+        const b2 = getPos(e2.v);
+        if (segmentIntersection(a1, a2, b1, b2).hit) return false;
+      }
+    }
+
+    // 3. Corridor & edge-node clearance preservation for every non-incident (edge, node) pair
+    for (const se of cEdges) {
+      const pa = getPos(se.u);
+      const pb = getPos(se.v);
+      const ra = rects.get(se.u)!;
+      const rb = rects.get(se.v)!;
+      const aRight = ra.x + ra.width;
+      const aBottom = ra.y + ra.height;
+      const bRight = rb.x + rb.width;
+      const bBottom = rb.y + rb.height;
+      const horizFacing = Math.abs(pb.x - pa.x) >= Math.abs(pb.y - pa.y);
+      const bandNeed = (se.weight - 1) * PORT_STEP + 10;
+      const channelNeed = 26 + se.weight * 14;
+      const diagClear = 15 + Math.min(se.weight - 1, 5) * 6.5;
+
+      for (const cid of compNodeIds) {
+        if (cid === se.u || cid === se.v) continue;
+        if (!movingSet.has(cid) && !movingSet.has(se.u) && !movingSet.has(se.v)) continue;
+        // Skip internal triples moving rigidly together (their relative geometry is unchanged)
+        if (movingSet.has(cid) && movingSet.has(se.u) && movingSet.has(se.v)) continue;
+        const rc = rects.get(cid)!;
+        const cRight = rc.x + rc.width;
+        const cBottom = rc.y + rc.height;
+
+        const isLeafEdge =
+          (adj.get(se.u)?.length ?? 0) <= 1 || (adj.get(se.v)?.length ?? 0) <= 1;
+
+        // 3a. Direct facing corridor (between non-leaf endpoints that actually overlap
+        // along the perpendicular axis, e.g. a horizontal bus passing below/above an interior node):
+        // Interpolate the actual port ribbon across `rc`'s longitudinal span so we get exact
+        // smooth + orthogonal clearance without false positives from nodes sitting under one end!
+        if ((!isLeafEdge || se.weight >= 2) && horizFacing) {
+          const leftId = pa.x <= pb.x ? se.u : se.v;
+          const rightId = pa.x <= pb.x ? se.v : se.u;
+          const leftR = pa.x <= pb.x ? ra : rb;
+          const rightR = pa.x <= pb.x ? rb : ra;
+          const xStart = leftR.x + leftR.width;
+          const xEnd = rightR.x;
+          const ovTop = Math.max(ra.y, rb.y);
+          const ovBot = Math.min(aBottom, bBottom);
+          const betweenX = xEnd > xStart + 4 && cRight > xStart - 4 && rc.x < xEnd + 4;
+          if (betweenX && ovBot - ovTop >= bandNeed) {
+            const evalRibbonH = (posFn: (id: string) => Point2D, rMap: Map<string, Rect2D>) => {
+              const lR = rMap.get(leftId)!;
+              const rR = rMap.get(rightId)!;
+              const cR = rMap.get(cid)!;
+              const x0 = lR.x + lR.width;
+              const x1 = rR.x;
+              const spanX = Math.max(1, x1 - x0);
+              const t0 = Math.max(0, Math.min(1, (cR.x - x0) / spanX));
+              const t1 = Math.max(0, Math.min(1, (cR.x + cR.width - x0) / spanX));
+              const bL = estimatePortBand(leftId, rightId, "E", posFn, rMap);
+              const bR = estimatePortBand(rightId, leftId, "W", posFn, rMap);
+              const topAt0 = bL.lo + (bR.lo - bL.lo) * t0;
+              const topAt1 = bL.lo + (bR.lo - bL.lo) * t1;
+              const botAt0 = bL.hi + (bR.hi - bL.hi) * t0;
+              const botAt1 = bL.hi + (bR.hi - bL.hi) * t1;
+              const ribMinY = Math.min(topAt0, topAt1);
+              const ribMaxY = Math.max(botAt0, botAt1);
+              return {
+                clearB: ribMinY - (cR.y + cR.height),
+                clearA: cR.y - ribMaxY,
+              };
+            };
+            const { clearB, clearA } = evalRibbonH(getPos, rects);
+            if (clearB >= 10 || clearA >= 10) {
+              continue;
+            }
+            const old = evalRibbonH(origPos, getOrigRects());
+            if (Math.max(clearB, clearA) > Math.max(old.clearB, old.clearA) + 0.5) {
+              continue;
+            }
+            return false;
+          }
+        } else if (!isLeafEdge || se.weight >= 2) {
+          const topId = pa.y <= pb.y ? se.u : se.v;
+          const botId = pa.y <= pb.y ? se.v : se.u;
+          const topR = pa.y <= pb.y ? ra : rb;
+          const botR = pa.y <= pb.y ? rb : ra;
+          const yStart = topR.y + topR.height;
+          const yEnd = botR.y;
+          const ovLeft = Math.max(ra.x, rb.x);
+          const ovRight = Math.min(aRight, bRight);
+          const betweenY = yEnd > yStart + 4 && cBottom > yStart - 4 && rc.y < yEnd + 4;
+          if (betweenY && ovRight - ovLeft >= bandNeed) {
+            const evalRibbonV = (posFn: (id: string) => Point2D, rMap: Map<string, Rect2D>) => {
+              const tR = rMap.get(topId)!;
+              const bR = rMap.get(botId)!;
+              const cR = rMap.get(cid)!;
+              const y0 = tR.y + tR.height;
+              const y1 = bR.y;
+              const spanY = Math.max(1, y1 - y0);
+              const t0 = Math.max(0, Math.min(1, (cR.y - y0) / spanY));
+              const t1 = Math.max(0, Math.min(1, (cR.y + cR.height - y0) / spanY));
+              const bT = estimatePortBand(topId, botId, "S", posFn, rMap);
+              const bB = estimatePortBand(botId, topId, "N", posFn, rMap);
+              const leftAt0 = bT.lo + (bB.lo - bT.lo) * t0;
+              const leftAt1 = bT.lo + (bB.lo - bT.lo) * t1;
+              const rightAt0 = bT.hi + (bB.hi - bT.hi) * t0;
+              const rightAt1 = bT.hi + (bB.hi - bT.hi) * t1;
+              const ribMinX = Math.min(leftAt0, leftAt1);
+              const ribMaxX = Math.max(rightAt0, rightAt1);
+              return {
+                clearR: ribMinX - (cR.x + cR.width),
+                clearL: cR.x - ribMaxX,
+              };
+            };
+            const { clearR, clearL } = evalRibbonV(getPos, rects);
+            if (clearR >= 10 || clearL >= 10) {
+              continue;
+            }
+            const old = evalRibbonV(origPos, getOrigRects());
+            if (Math.max(clearR, clearL) > Math.max(old.clearR, old.clearL) + 0.5) {
+              continue;
+            }
+            return false;
+          }
+        }
+
+        // 3b. Diagonal / L-corridor check for edges whose endpoints are separated diagonally
+        const gapX = Math.max(0, Math.max(ra.x - bRight, rb.x - aRight));
+        const gapY = Math.max(0, Math.max(ra.y - bBottom, rb.y - aBottom));
+        const diagSeparated = Math.abs(pb.x - pa.x) > 40 && Math.abs(pb.y - pa.y) > 40;
+        if (!isLeafEdge && diagSeparated && (gapY > 12 || gapX > 12)) {
+          // For multi-edge diagonal bundles (w >= 2), check actual port-to-port ribbon clearance
+          // against `rc` so neither smooth straight lines nor orthogonal channels get pinched!
+          if (se.weight >= 2) {
+            const db = evalDiagBundle(se, getPos, rects);
+            const minD = Math.min(
+              segmentToRectDist(db.uLo, db.vLo, rc),
+              segmentToRectDist(db.uHi, db.vHi, rc),
+            );
+            // Also ensure two opposite-corner obstacles facing a diagonal N/S bundle
+            // leave enough vertical Z-jog corridor (`>= 18 + 10*w`) for orthogonal tracks!
+            if (!db.horizFacing && minD >= 16) {
+              const segMinX = Math.min(db.uLo.x, db.uHi.x, db.vLo.x, db.vHi.x);
+              const segMaxX = Math.max(db.uLo.x, db.uHi.x, db.vLo.x, db.vHi.x);
+              const topEndBot = Math.min(aBottom, bBottom);
+              const botEndTop = Math.max(ra.y, rb.y);
+              if (cBottom <= botEndTop + 2 && rc.y >= topEndBot - 2 && rc.x <= segMaxX + 10 && cRight >= segMinX - 10) {
+                const needSlot = 18 + se.weight * 10;
+                for (const cid2 of compNodeIds) {
+                  if (cid2 === cid || cid2 === se.u || cid2 === se.v) continue;
+                  const rc2 = rects.get(cid2)!;
+                  if (rc2.y + rc2.height > botEndTop + 2 || rc2.y < topEndBot - 2) continue;
+                  if (rc2.x > segMaxX + 10 || rc2.x + rc2.width < segMinX - 10) continue;
+                  // Check if rc and rc2 sit on opposite sides of the diagonal forming a narrow horizontal slot
+                  const slot = Math.max(rc.y - (rc2.y + rc2.height), rc2.y - cBottom);
+                  if (slot > 0 && slot < needSlot) {
+                    const oldR1 = getOrigRects().get(cid)!;
+                    const oldR2 = getOrigRects().get(cid2)!;
+                    const oldSlot = Math.max(oldR1.y - (oldR2.y + oldR2.height), oldR2.y - (oldR1.y + oldR1.height));
+                    if (slot <= oldSlot + 0.25) return false;
+                  }
+                }
+              }
+            }
+            if (minD >= 16) {
+              continue;
+            }
+            const oldDb = evalDiagBundle(se, origPos, getOrigRects());
+            const oldRc = getOrigRects().get(cid)!;
+            const oldMinD = Math.min(
+              segmentToRectDist(oldDb.uLo, oldDb.vLo, oldRc),
+              segmentToRectDist(oldDb.uHi, oldDb.vHi, oldRc),
+            );
+            if (minD > oldMinD + 0.25) {
+              continue;
+            }
+            return false;
+          }
+
+          const leftR = pa.x <= pb.x ? ra : rb;
+          const rightR = pa.x <= pb.x ? rb : ra;
+          const topR = pa.y <= pb.y ? ra : rb;
+          const botR = pa.y <= pb.y ? rb : ra;
+          const leftRRight = leftR.x + leftR.width;
+          const topRBot = topR.y + topR.height;
+
+          const gapLeftOfC = rc.x - leftRRight;
+          const gapRightOfC = rightR.x - cRight;
+          const gapAboveC = rc.y - topRBot;
+          const gapBelowC = botR.y - cBottom;
+
+          const cInSpanY = cBottom > topRBot - 6 && rc.y < botR.y + 6;
+          const cInSpanX = cRight > leftR.x - 6 && rc.x < rightR.x + rightR.width + 6;
+          const topLeftIsEndpoint = topR === leftR;
+
+          if (cInSpanY && cInSpanX) {
+            const l1Open = topLeftIsEndpoint
+              ? gapAboveC >= 22 && gapRightOfC >= channelNeed
+              : gapLeftOfC >= 22 && gapAboveC >= 22;
+            const l2Open = topLeftIsEndpoint
+              ? gapLeftOfC >= channelNeed && gapBelowC >= 22
+              : gapRightOfC >= channelNeed && gapBelowC >= 22;
+
+            if (l1Open || l2Open) {
+              continue;
+            }
+          }
+        }
+
+        if (segmentToRectDist(pa, pb, rc) < diagClear) return false;
+      }
+    }
+
+    return true;
+  };
+
+  // Run deterministic compaction sweeps per eligible planar component
+  const compactComponent = (comp: ComponentAnalysis) => {
+    const cEdges = compEdgesByComp.get(comp.id);
+    if (!cEdges || cEdges.length === 0) return;
+    const weightSum = (id: string): number =>
+      (adj.get(id) ?? []).reduce((acc, it) => acc + it.weight, 0);
+    const compNodeIds = [...comp.nodeIds].sort(
+      (a, b) => weightSum(b) - weightSum(a) || a.localeCompare(b),
+    );
+    const coreRigidKeys = compNodeIds.filter((id) => rigidGroups.has(id));
+
+    const tryMoveGroup = (movingIds: string[], candDeltas: Array<[number, number]>): boolean => {
+      let bestE = compEnergy(compNodeIds, cEdges);
+      let bestDx = 0;
+      let bestDy = 0;
+      for (const [dx, dy] of candDeltas) {
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+        if (!isCompFeasible(compNodeIds, cEdges, movingIds, dx, dy)) continue;
+        // Temporarily apply to evaluate energy
+        for (const id of movingIds) {
+          const p = centers.get(id)!;
+          p.x += dx;
+          p.y += dy;
+        }
+        const e = compEnergy(compNodeIds, cEdges);
+        for (const id of movingIds) {
+          const p = centers.get(id)!;
+          p.x -= dx;
+          p.y -= dy;
+        }
+        if (e < bestE - 0.5) {
+          bestE = e;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+      if (Math.abs(bestDx) >= 0.5 || Math.abs(bestDy) >= 0.5) {
+        for (const id of movingIds) {
+          const p = centers.get(id)!;
+          p.x += bestDx;
+          p.y += bestDy;
+        }
+        return true;
+      }
+      return false;
+    };
+
+    const generateAxisTargets = (id: string, movingSet: Set<string>, axis: "x" | "y"): number[] => {
+      const p = centers.get(id)!;
+      const su = sizes.get(id) ?? { w: 140, h: 50 };
+      const cur = axis === "x" ? p.x : p.y;
+      const halfU = (axis === "x" ? su.w : su.h) * 0.5;
+      const raw: number[] = [];
+
+      let wSum = 0;
+      let weightedSum = 0;
+      for (const { nbr, weight } of adj.get(id) ?? []) {
+        if (movingSet.has(nbr)) continue;
+        const pn = centers.get(nbr);
+        const sn = sizes.get(nbr);
+        if (!pn || !sn) continue;
+        const nc = axis === "x" ? pn.x : pn.y;
+        const halfN = (axis === "x" ? sn.w : sn.h) * 0.5;
+        wSum += weight;
+        weightedSum += weight * nc;
+
+        // Exact alignment & tight-gap snap candidates on the SAME side of neighbor `nbr`
+        raw.push(nc, nc - halfN + halfU, nc + halfN - halfU);
+        if (cur <= nc) {
+          raw.push(nc - halfN - targetGap - halfU, nc - halfN - minConnGap - halfU);
+        }
+        if (cur >= nc) {
+          raw.push(nc + halfN + targetGap + halfU, nc + halfN + minConnGap + halfU);
+        }
+        // Overlap-band alignment targets (useful when a tall hub hosts multiple stacked bundles)
+        const needSpan = Math.min(halfU * 2, halfN * 2, (weight - 1) * PORT_STEP + 24);
+        raw.push(
+          nc - halfN + needSpan - halfU,
+          nc + halfN - needSpan + halfU,
+        );
+      }
+
+      if (wSum > 0) {
+        const goal = weightedSum / wSum;
+        for (const frac of [1.0, 0.75, 0.5, 0.3, 0.15]) {
+          raw.push(cur + (goal - cur) * frac);
+        }
+      }
+
+      // Also include small directional step probes so nodes slide smoothly up to exact barriers
+      for (const step of [-160, -96, -56, -32, -16, -8, 8, 16, 32, 56, 96, 160]) {
+        raw.push(cur + step);
+      }
+
+      // Deduplicate deltas
+      const deltas: number[] = [];
+      raw.sort((a, b) => a - b);
+      for (const t of raw) {
+        const d = t - cur;
+        if (Math.abs(d) < 0.5) continue;
+        if (deltas.length === 0 || Math.abs(d - deltas[deltas.length - 1]) > 1.5) {
+          deltas.push(d);
+        }
+      }
+      return deltas;
+    };
+
+    ensureInitialClearance(compNodeIds);
+    for (let round = 0; round < 3; round++) {
+      if (round > 0) {
+        sizes = refreshSizes();
+        ensureInitialClearance(compNodeIds);
+      }
+      for (let sweep = 0; sweep < 5; sweep++) {
+        let moved = false;
+        // On the very first sweep, settle vertical heights of unattached core vertices
+        // before horizontal slides compress inter-column gaps (lets diagonal chords
+        // naturally pick clean E/W channels even on narrow font widths!).
+        if (round === 0 && sweep === 0) {
+          for (const id of compNodeIds) {
+            if (rigidGroups.has(id)) continue;
+            const singleSet = new Set([id]);
+            const yDeltas = generateAxisTargets(id, singleSet, "y").map((d) => [0, d] as [number, number]);
+            if (tryMoveGroup([id], yDeltas)) moved = true;
+          }
+        }
+        // 1. Rigid core+branch slides (lets hubs pull inward with all their leaves attached!)
+        for (const coreId of coreRigidKeys) {
+          const grp = rigidGroups.get(coreId)!;
+          const grpSet = new Set(grp);
+          const xDeltas = generateAxisTargets(coreId, grpSet, "x").map((d) => [d, 0] as [number, number]);
+          if (tryMoveGroup(grp, xDeltas)) moved = true;
+          const yDeltas = generateAxisTargets(coreId, grpSet, "y").map((d) => [0, d] as [number, number]);
+          if (tryMoveGroup(grp, yDeltas)) moved = true;
+        }
+        // 2. Individual node compaction & alignment
+        for (const id of compNodeIds) {
+          const singleSet = new Set([id]);
+          const xDeltas = generateAxisTargets(id, singleSet, "x").map((d) => [d, 0] as [number, number]);
+          if (tryMoveGroup([id], xDeltas)) moved = true;
+          const yDeltas = generateAxisTargets(id, singleSet, "y").map((d) => [0, d] as [number, number]);
+          if (tryMoveGroup([id], yDeltas)) moved = true;
+
+          // 2b. For degree-1 leaves whose face gap exceeds targetGap (e.g., pushed to a second
+          // row/column behind a sibling), probe 2D snaps right beside the parent's face!
+          const nbrs = adj.get(id) ?? [];
+          if (nbrs.length === 1) {
+            const pId = nbrs[0].nbr;
+            const pu = centers.get(id)!;
+            const pp = centers.get(pId)!;
+            const su = sizes.get(id) ?? { w: 140, h: 50 };
+            const sp = sizes.get(pId) ?? { w: 140, h: 50 };
+            const gx = Math.max(0, Math.abs(pu.x - pp.x) - (su.w + sp.w) * 0.5);
+            const gy = Math.max(0, Math.abs(pu.y - pp.y) - (su.h + sp.h) * 0.5);
+            const cands2D: Array<[number, number]> = [];
+            if (Math.abs(pu.y - pp.y) > Math.abs(pu.x - pp.x) && gy > targetGap + 12) {
+              const sgnY = pu.y >= pp.y ? 1 : -1;
+              for (const g of [minConnGap, targetGap, targetGap + 10]) {
+                const ty = pp.y + sgnY * ((sp.h + su.h) * 0.5 + g);
+                const dy = ty - pu.y;
+                for (const dx of [-160, -110, -70, -40, 40, 70, 110, 160]) {
+                  cands2D.push([dx, dy]);
+                }
+              }
+            } else if (Math.abs(pu.x - pp.x) >= Math.abs(pu.y - pp.y) && gx > targetGap + 12) {
+              const sgnX = pu.x >= pp.x ? 1 : -1;
+              for (const g of [minConnGap, targetGap, targetGap + 10]) {
+                const tx = pp.x + sgnX * ((sp.w + su.w) * 0.5 + g);
+                const dx = tx - pu.x;
+                for (const dy of [-120, -80, -45, 45, 80, 120]) {
+                  cands2D.push([dx, dy]);
+                }
+              }
+            }
+            if (cands2D.length > 0 && tryMoveGroup([id], cands2D)) moved = true;
+          }
+        }
+        // 3. Coupled vertical stagger for heavy horizontal chords with an interior neighbor
+        // (breaks the saddle point where an interior node wants to drop to align with a hub
+        // while the opposite chord endpoint must step slightly down to keep the bus clear below!)
+        for (const se of cEdges) {
+          if (se.weight < 3) continue;
+          const pu = centers.get(se.u)!;
+          const pv = centers.get(se.v)!;
+          if (Math.abs(pv.x - pu.x) < Math.abs(pv.y - pu.y)) continue;
+          const grpU = rigidGroups.get(se.u) ?? [se.u];
+          const grpV = rigidGroups.get(se.v) ?? [se.v];
+          // Find common neighbors of se.u and se.v sitting strictly inside the X gap between se.u and se.v
+          const nbrsU = new Set((adj.get(se.u) ?? []).map((x) => x.nbr));
+          const su = sizes.get(se.u) ?? { w: 140, h: 50 };
+          const sv = sizes.get(se.v) ?? { w: 140, h: 50 };
+          const gapLoX = Math.min(pu.x + su.w * 0.5, pv.x + sv.w * 0.5);
+          const gapHiX = Math.max(pu.x - su.w * 0.5, pv.x - sv.w * 0.5);
+          if (gapHiX <= gapLoX + 20) continue;
+          for (const { nbr: mid } of adj.get(se.v) ?? []) {
+            if (!nbrsU.has(mid)) continue;
+            const pm = centers.get(mid)!;
+            if (pm.x <= gapLoX || pm.x >= gapHiX) continue;
+            const degU = (adj.get(se.u) ?? []).reduce((s, x) => s + x.weight, 0);
+            const degV = (adj.get(se.v) ?? []).reduce((s, x) => s + x.weight, 0);
+            const lightGrp = degU <= degV ? grpU : grpV;
+            const heavyGrp = degU <= degV ? grpV : grpU;
+            // Try opposite-direction vertical stagger: heavyGrp moves toward `mid` while
+            // lightGrp steps away from `mid` so the heavy chord stays clear underneath/above `mid`!
+            const dirTowardMid = pm.y < (pu.y + pv.y) * 0.5 ? -1 : 1;
+            const heavySet = new Set(heavyGrp);
+            const lightOnly = lightGrp.filter((id) => !heavySet.has(id));
+            for (const [dHeavy, dLight] of [
+              [dirTowardMid * 48, -dirTowardMid * 16],
+              [dirTowardMid * 60, -dirTowardMid * 24],
+              [dirTowardMid * 72, -dirTowardMid * 32],
+              [dirTowardMid * 32, -dirTowardMid * 32],
+              [dirTowardMid * 24, -dirTowardMid * 28],
+              [dirTowardMid * 24, -dirTowardMid * 12],
+              [dirTowardMid * 20, -dirTowardMid * 12],
+              [dirTowardMid * 16, -dirTowardMid * 16],
+              [dirTowardMid * 16, -dirTowardMid * 8],
+              [dirTowardMid * 12, -dirTowardMid * 12],
+              [dirTowardMid * 16, -dirTowardMid * 32],
+              [dirTowardMid * 40, -dirTowardMid * 12],
+              [dirTowardMid * 40, 0],
+              [0, -dirTowardMid * 24],
+            ]) {
+              const eBefore = compEnergy(compNodeIds, cEdges);
+              for (const id of heavyGrp) centers.get(id)!.y += dHeavy;
+              for (const id of lightOnly) centers.get(id)!.y += dLight;
+              // Verify both sub-groups clear each other and all stationary nodes/edges
+              const okH = isCompFeasible(compNodeIds, cEdges, heavyGrp, 0, 0);
+              const okL = okH && (lightOnly.length === 0 || isCompFeasible(compNodeIds, cEdges, lightOnly, 0, 0));
+              const eAfter = okL ? compEnergy(compNodeIds, cEdges) : Infinity;
+              if (okL && eAfter < eBefore - 0.5) {
+                moved = true;
+                break;
+              }
+              for (const id of heavyGrp) centers.get(id)!.y -= dHeavy;
+              for (const id of lightOnly) centers.get(id)!.y -= dLight;
+            }
+            // Also try shifting `mid` and `lightGrp` together away from `mid`'s edge,
+            // with `lightGrp` stepping further than `mid` so the `se` chord ribbon
+            // opens clearance underneath `mid` while `mid` aligns its port band with `heavyGrp`!
+            const midGrp = rigidGroups.get(mid) ?? [mid];
+            const midSet = new Set(midGrp);
+            const lightExclMid = lightOnly.filter((id) => !midSet.has(id));
+            const midPlusLight = [...midGrp, ...lightExclMid];
+            for (const [sMid, sLight] of [
+              [12, 28],
+              [16, 36],
+              [20, 44],
+              [8, 24],
+              [24, 24],
+            ]) {
+              const dyMid = -dirTowardMid * sMid;
+              const dyLight = -dirTowardMid * sLight;
+              const eBefore = compEnergy(compNodeIds, cEdges);
+              for (const id of midGrp) centers.get(id)!.y += dyMid;
+              for (const id of lightExclMid) centers.get(id)!.y += dyLight;
+              const ok = isCompFeasible(compNodeIds, cEdges, midPlusLight, 0, 0);
+              const eAfter = ok ? compEnergy(compNodeIds, cEdges) : Infinity;
+              if (ok && eAfter < eBefore - 0.5) {
+                moved = true;
+                break;
+              }
+              for (const id of midGrp) centers.get(id)!.y -= dyMid;
+              for (const id of lightExclMid) centers.get(id)!.y -= dyLight;
+            }
+          }
+        }
+        if (!moved) break;
+      }
+    }
+
+    // Post-compaction polish: align sibling degree-1 leaves sitting on the same
+    // side of a shared parent onto one crisp horizontal row (N/S) or vertical
+    // column (E/W) when their nearest-to-parent edges are within 20px.
+    const sibByParentSide = new Map<string, string[]>();
+    for (const id of compNodeIds) {
+      const nbrs = adj.get(id) ?? [];
+      if (nbrs.length !== 1) continue;
+      const parentId = nbrs[0].nbr;
+      const pL = centers.get(id)!;
+      const pP = centers.get(parentId);
+      if (!pP) continue;
+      const dx = pL.x - pP.x;
+      const dy = pL.y - pP.y;
+      const side: Side = Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? "E" : "W") : dy >= 0 ? "S" : "N";
+      const key = `${parentId}\0${side}`;
+      let arr = sibByParentSide.get(key);
+      if (!arr) {
+        arr = [];
+        sibByParentSide.set(key, arr);
+      }
+      arr.push(id);
+    }
+    for (const [key, ids] of sibByParentSide) {
+      if (ids.length < 2) continue;
+      const side = key.split("\0")[1] as Side;
+      const edgeCoord = (id: string): number => {
+        const p = centers.get(id)!;
+        const s = sizes.get(id) ?? { w: 120, h: 50 };
+        if (side === "S") return p.y - s.h * 0.5;
+        if (side === "N") return p.y + s.h * 0.5;
+        if (side === "E") return p.x - s.w * 0.5;
+        return p.x + s.w * 0.5;
+      };
+      // Outer baseline: farthest from parent so every sibling clears any corner barrier
+      const targetEdge =
+        side === "S" || side === "E"
+          ? Math.max(...ids.map(edgeCoord))
+          : Math.min(...ids.map(edgeCoord));
+      for (const id of ids) {
+        const curEdge = edgeCoord(id);
+        const delta = targetEdge - curEdge;
+        if (Math.abs(delta) < 0.5 || Math.abs(delta) > 20) continue;
+        const dx = side === "E" || side === "W" ? delta : 0;
+        const dy = side === "N" || side === "S" ? delta : 0;
+        if (isCompFeasible(compNodeIds, cEdges, [id], dx, dy)) {
+          const p = centers.get(id)!;
+          p.x += dx;
+          p.y += dy;
+        }
+      }
+    }
+  };
+
+  for (const comp of analysis.components) {
+    if (comp.isPlanar && comp.blocks.length > 0) {
+      compactComponent(comp);
+    }
+  }
+
+  // Refresh sizes and re-pack isolated nodes neatly beneath the compacted components
+  sizes = refreshSizes();
+  repackIsolatedStrip(centers, sizes, analysis, 26, 16);
+
+  // Normalize top-left origin to (40, 40)
+  let minX = Infinity;
+  let minY = Infinity;
+  for (const [id, p] of centers) {
+    const s = sizes.get(id) ?? { w: 120, h: 50 };
+    minX = Math.min(minX, p.x - s.w * 0.5);
+    minY = Math.min(minY, p.y - s.h * 0.5);
+  }
+  if (Number.isFinite(minX) && Number.isFinite(minY)) {
+    const shiftX = 40 - minX;
+    const shiftY = 40 - minY;
+    for (const p of centers.values()) {
+      p.x += shiftX;
+      p.y += shiftY;
+    }
+  }
+
+  return centers;
+}
+
+/**
  * Pack multiple connected components into a compact, balanced ~16:10 layout
- * with generous clearance between components (never colliding or crossing!).
+ * with enough clearance for orthogonal tracks (never colliding or crossing!).
  */
 function packComponents(
   compLayouts: Array<{
@@ -1567,7 +3475,7 @@ function packComponents(
     crossingChains: Map<string, CrossingPointSpec[]>;
   }>,
   nodeBaseSizes: Map<string, { w: number; h: number }>,
-  compMargin = 95,
+  compMargin = 32,
 ): {
   centers: Map<string, Point2D>;
   crossingChains: Map<string, CrossingPointSpec[]>;
@@ -1654,25 +3562,44 @@ function packComponents(
     maxUsedW = Math.max(maxUsedW, curX - compMargin);
   }
 
-  // Pack isolated nodes neatly in a compact horizontal strip below non-isolated components
+  // Pack isolated nodes neatly in a compact centered horizontal strip below non-isolated components
   if (isolated.length > 0) {
-    let ix = 40;
-    let iy = nonIsolated.length > 0 ? curY + rowH + compMargin * 0.85 : 40;
-    const isoRowLimit = Math.max(760, maxUsedW);
-    let isoRowH = 0;
+    const isoGapX = 16;
+    const isoGapY = 18;
+    const isoRowLimit = Math.max(720, maxUsedW > 40 ? maxUsedW - 40 : 720);
+    const nonIsoMidX = nonIsolated.length > 0 ? 40 + (maxUsedW - 40) * 0.5 : 40;
+
+    const rows: Array<typeof isolated> = [];
+    let curRow: typeof isolated = [];
+    let curRowW = 0;
     for (const it of isolated) {
-      if (ix > 40 && ix + it.w > isoRowLimit) {
-        ix = 40;
-        iy += isoRowH + 36;
-        isoRowH = 0;
+      const add = curRow.length > 0 ? isoGapX + it.w : it.w;
+      if (curRow.length > 0 && curRowW + add > isoRowLimit) {
+        rows.push(curRow);
+        curRow = [it];
+        curRowW = it.w;
+      } else {
+        curRow.push(it);
+        curRowW += add;
       }
-      const dx = ix - it.minX;
-      const dy = iy - it.minY;
-      for (const [id, p] of it.cl.centers) {
-        allCenters.set(id, { x: p.x + dx, y: p.y + dy });
+    }
+    if (curRow.length > 0) rows.push(curRow);
+
+    let iy = nonIsolated.length > 0 ? curY + rowH + Math.min(32, compMargin) : 40;
+    for (const row of rows) {
+      const rowW =
+        row.reduce((s, it) => s + it.w, 0) + isoGapX * Math.max(0, row.length - 1);
+      const rH = Math.max(...row.map((it) => it.h));
+      let ix = nonIsolated.length > 0 ? Math.max(40, nonIsoMidX - rowW * 0.5) : 40;
+      for (const it of row) {
+        const dx = ix - it.minX;
+        const dy = iy - it.minY;
+        for (const [id, p] of it.cl.centers) {
+          allCenters.set(id, { x: p.x + dx, y: p.y + dy });
+        }
+        ix += it.w + isoGapX;
       }
-      ix += it.w + 36;
-      isoRowH = Math.max(isoRowH, it.h);
+      iy += rH + isoGapY;
     }
   }
 
@@ -2301,8 +4228,11 @@ export function solveLayout(
   for (const n of sortedNodes) nodeBaseSizes.set(n.id, baseNodeSize(n, measurer));
 
   // Stage C–F iterative escalation loop: start compact, scale up only if needed
-  // to guarantee H1/H1-X/H2/H3 satisfaction for the algorithmic layout!
-  const scaleLadder = [1.0, 1.3, 1.75, 2.35, 3.2, 4.4];
+  // to guarantee H1/H2/H3 satisfaction for the algorithmic layout!
+  // NOTE: uniform scaling cannot fix SHALLOW_CROSSING_ANGLE (angles are
+  // scale-invariant) — escalating for angle-only violations just triples
+  // bounding area / edge length for no benefit, so stop compact instead.
+  const scaleLadder = [1.0, 1.18, 1.42, 1.7, 2.05, 2.5];
   let bestResult: LayoutResult | null = null;
 
   for (const stepScale of scaleLadder) {
@@ -2312,58 +4242,120 @@ export function solveLayout(
       return { comp, centers: cl.centers, crossingChains: cl.crossingChains };
     });
 
-    const packed = packComponents(compLayouts, nodeBaseSizes, 95 * effScale);
+    const packed = packComponents(compLayouts, nodeBaseSizes, Math.min(48, 32 * effScale));
 
-    const { placedNodes, bundles, sourcePorts, targetPorts } = allocateSizingAndPorts(
-      normalizedInput,
+    // Placement-only: angularly separate targets sharing a source so their
+    // parallel edges stop running collinear (fixes EDGE_EDGE_OVERLAP without
+    // touching any routing code).
+    separateSharedSourceTargets(
       packed.centers,
       packed.crossingChains,
-      measurer,
-    );
-    const routedEdges = routeAllEdges(
-      placedNodes,
-      bundles,
-      sourcePorts,
-      targetPorts,
-      showEdgeLabels,
-      measurer,
-    );
-
-    // Stage F local repair sub-loop before escalating scale
-    let validation = validateScene(
       normalizedInput,
-      analysis,
-      { nodes: placedNodes, edges: routedEdges },
-      { runLocalRerouteCheck: options.runLocalRerouteCheck ?? sortedEdges.length <= 80 },
+      nodeBaseSizes,
+      effScale,
     );
 
-    for (let rep = 0; rep < 4 && !validation.valid; rep++) {
-      // Don't bother repairing if there are node-node overlaps (scale up handles those)
-      if (validation.violations.some((v) => v.code === "NODE_NODE_OVERLAP")) break;
-      const didChange = repairRoutedEdgesInPlace(placedNodes, routedEdges, validation.violations);
-      if (!didChange) break;
-      validation = validateScene(
+    // Placement-only: align heavy parallel pairs (E<->W shares y, N<->S
+    // shares x) so the orthogonal router can use 0-bend straight lines
+    // instead of needless Z-jogs; low-degree leaves move most.
+    alignHeavyPairs(
+      packed.centers,
+      packed.crossingChains,
+      normalizedInput,
+      nodeBaseSizes,
+      effScale,
+    );
+
+    const evaluateCenters = (
+      candCenters: Map<string, Point2D>,
+      candChains: Map<string, CrossingPointSpec[]>,
+    ): LayoutResult => {
+      const { placedNodes, bundles, sourcePorts, targetPorts } = allocateSizingAndPorts(
+        normalizedInput,
+        candCenters,
+        candChains,
+        measurer,
+      );
+      const routedEdges = routeAllEdges(
+        placedNodes,
+        bundles,
+        sourcePorts,
+        targetPorts,
+        showEdgeLabels,
+        measurer,
+      );
+
+      // Stage F local repair sub-loop before escalating scale
+      let validation = validateScene(
         normalizedInput,
         analysis,
         { nodes: placedNodes, edges: routedEdges },
         { runLocalRerouteCheck: options.runLocalRerouteCheck ?? sortedEdges.length <= 80 },
       );
+
+      for (let rep = 0; rep < 4 && !validation.valid; rep++) {
+        // Don't bother repairing if there are node-node overlaps (scale up handles those)
+        if (validation.violations.some((v) => v.code === "NODE_NODE_OVERLAP")) break;
+        const didChange = repairRoutedEdgesInPlace(placedNodes, routedEdges, validation.violations);
+        if (!didChange) break;
+        validation = validateScene(
+          normalizedInput,
+          analysis,
+          { nodes: placedNodes, edges: routedEdges },
+          { runLocalRerouteCheck: options.runLocalRerouteCheck ?? sortedEdges.length <= 80 },
+        );
+      }
+
+      const dt = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+      return {
+        engineVersion: ENGINE_VERSION,
+        graphRevision: normalizedInput.graphRevision,
+        anchorRevision: normalizedInput.anchorRevision,
+        seed: normalizedInput.seed,
+        view: normalizedInput.view,
+        nodes: placedNodes,
+        edges: routedEdges,
+        analysis,
+        validation,
+        bounds: computeSceneBounds(placedNodes, routedEdges),
+        computeTimeMs: dt,
+      };
+    };
+
+    // For planar graphs with biconnected blocks, run topology-preserving 2D
+    // orthogonal compaction first so connected nodes sit tight and face-aligned
+    // (0-bend straight bundles, minimal bounding box) before accepting!
+    const hasCompactablePlanarBlock =
+      packed.crossingChains.size === 0 &&
+      analysis.components.some((c) => c.isPlanar && c.blocks.length > 0);
+
+    let candidate: LayoutResult | null = null;
+    if (hasCompactablePlanarBlock && stepScale <= 1.25) {
+      const compactedCenters = compactPlanarPlacement(
+        normalizedInput,
+        analysis,
+        packed.centers,
+        measurer,
+        showEdgeLabels,
+      );
+      const compactedCand = evaluateCenters(compactedCenters, packed.crossingChains);
+      if (compactedCand.validation.valid) {
+        return anchoredNodes.length > 0
+          ? applyPersistedAnchors(compactedCand, false)
+          : compactedCand;
+      }
+      candidate = compactedCand;
     }
 
-    const dt = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
-    const candidate: LayoutResult = {
-      engineVersion: ENGINE_VERSION,
-      graphRevision: normalizedInput.graphRevision,
-      anchorRevision: normalizedInput.anchorRevision,
-      seed: normalizedInput.seed,
-      view: normalizedInput.view,
-      nodes: placedNodes,
-      edges: routedEdges,
-      analysis,
-      validation,
-      bounds: computeSceneBounds(placedNodes, routedEdges),
-      computeTimeMs: dt,
-    };
+    const baseCand = evaluateCenters(packed.centers, packed.crossingChains);
+    if (
+      !candidate ||
+      (baseCand.validation.valid && !candidate.validation.valid) ||
+      (!candidate.validation.valid &&
+        baseCand.validation.violations.length < candidate.validation.violations.length)
+    ) {
+      candidate = baseCand;
+    }
 
     if (
       !bestResult ||
@@ -2376,6 +4368,20 @@ export function solveLayout(
 
     if (candidate.validation.valid) {
       return anchoredNodes.length > 0 ? applyPersistedAnchors(candidate, false) : candidate;
+    }
+
+    // Compact stop: if every remaining violation is scale-invariant
+    // (crossing angles / crossing-crossing proximity), further uniform
+    // scaling only spreads nodes without fixing lines — keep compact layout
+    // and report honestly instead of needlessly tripling area.
+    const remaining = candidate.validation.violations;
+    const onlyAngleIssues =
+      remaining.length > 0 &&
+      remaining.every(
+        (v) => v.code === "SHALLOW_CROSSING_ANGLE" || v.code === "CROSSINGS_TOO_CLOSE",
+      );
+    if (onlyAngleIssues) {
+      break;
     }
   }
 

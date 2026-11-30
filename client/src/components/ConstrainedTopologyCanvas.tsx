@@ -115,8 +115,8 @@ const SELF_LOOP_INLINE_GAP = 4;
 const SELF_LOOP_ABOVE_GAP = 4;
 /** Minimum margin (world px) kept between the visible icon ink and node borders/corners. */
 const SELF_LOOP_EDGE_MARGIN = 6;
-/** Corner arc factor matching `rounded: true, arcSize: 16` on node vertices. */
-const NODE_ARC_FRACTION = 0.16;
+/** Corner arc factor for node vertices (`0` = sharp 90° rectangle corners). */
+const NODE_ARC_FRACTION = 0;
 /** Maximum number of lines a single node/tag title may split into. */
 const MAX_TITLE_SPLIT_LINES = 5;
 
@@ -130,7 +130,7 @@ function selfLoopIconSize(fontSize: number): number {
 
 /**
  * True when a sub-rectangle `[x0, x1] × [y0, y1]` stays at least `margin` world px
- * inside the rounded rectangle `(0, 0, w, h)` with corner radius `NODE_ARC_FRACTION * min(w, h)`.
+ * inside the node rectangle `(0, 0, w, h)` (and its corner arcs if `NODE_ARC_FRACTION > 0`).
  */
 function rectClearsRoundedNode(
   x0: number,
@@ -145,6 +145,7 @@ function rectClearsRoundedNode(
     return false;
   }
   const r = NODE_ARC_FRACTION * Math.min(w, h);
+  if (r <= 0) return true;
   const safeR = Math.max(0, r - margin);
   const checkCorner = (cx: number, cy: number, px: number, py: number): boolean =>
     Math.hypot(px - cx, py - cy) <= safeR;
@@ -1314,8 +1315,7 @@ export function ConstrainedTopologyCanvas({
             size: [nodeW, nodeH],
             style: {
               ...loopStyle,
-              rounded: true,
-              arcSize: 16,
+              rounded: false,
               fillColor: nodeFill(),
               strokeColor: nodeStroke(),
               strokeWidth: 1.5,

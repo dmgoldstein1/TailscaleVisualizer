@@ -30,6 +30,7 @@ import type {
   RoutedEdge,
   Side,
 } from "./types";
+import { segmentIntersection } from "./geometry";
 
 const EPS = 0.25;
 
@@ -60,7 +61,11 @@ const BEND_PENALTY = 420;
 const CONGESTION_DENSITY = 0.12; // per px of shared corridor (so Stage 2 fans out spacious corridors instead of A* adding extra bends)
 const OVERFLOW_PENALTY = 420;
 const FIXED_OVERLAP_PENALTY = 900;
-const CROSSING_PENALTY = 48;
+// High crossing cost so orthogonal fan-out prefers an extra bend/detour
+// over drawing two lines through each other (observed: my-hardware->
+// limit-test crossing my-hardware->swarm1). Placement-only fixes cannot
+// resolve corridor competition between different pairs; routing must.
+const CROSSING_PENALTY = 400;
 
 interface Rect {
   id: string;
@@ -479,15 +484,15 @@ function safeStubLength(
     if (dx !== 0) {
       if (port.y > r.top - MIN_NODE_CLEARANCE && port.y < r.bottom + MIN_NODE_CLEARANCE) {
         const distToFace = dx > 0 ? r.left - port.x : port.x - r.right;
-        if (distToFace > 0 && distToFace < limit + MIN_NODE_CLEARANCE) {
-          limit = Math.min(limit, Math.max(3, distToFace * 0.45));
+        if (distToFace > 0 && distToFace < limit * 2 + 10) {
+          limit = Math.min(limit, Math.max(3, (distToFace - 10) * 0.45));
         }
       }
     } else {
       if (port.x > r.left - MIN_NODE_CLEARANCE && port.x < r.right + MIN_NODE_CLEARANCE) {
         const distToFace = dy > 0 ? r.top - port.y : port.y - r.bottom;
-        if (distToFace > 0 && distToFace < limit + MIN_NODE_CLEARANCE) {
-          limit = Math.min(limit, Math.max(3, distToFace * 0.45));
+        if (distToFace > 0 && distToFace < limit * 2 + 10) {
+          limit = Math.min(limit, Math.max(3, (distToFace - 10) * 0.45));
         }
       }
     }
@@ -969,10 +974,29 @@ function solveBoundedMonotonePAV(
   return out;
 }
 
-/** Corner pad matching rounded: true, arcSize: 16 so ports sit strictly on the flat face. */
-function flatEdgeCornerPad(node: PlacedNode, sideLen: number): number {
-  const arcRadius = 0.16 * Math.min(node.width, node.height);
-  return round(Math.min(12, Math.max(8, arcRadius + 1.5), sideLen * 0.25));
+/**
+ * Exact corner pad for sharp 90° rectangle nodes: keeps arrowheads cleanly inside
+ * sharp corners (>= 6px) and guarantees H2 diagonal port separation whenever an
+ * adjacent side meeting that corner also carries ports.
+ */
+function sharpCornerPad(
+  port: PortAssignment,
+  strokeW: number,
+  adjPort: PortAssignment | undefined,
+  adjStrokeW: number,
+  sideLen: number,
+): number {
+  const visual = Math.max(6.0, port.paintedHalfWidth + 2.0);
+  let need = visual;
+  if (adjPort) {
+    const h2Req =
+      3 * Math.max(strokeW, adjStrokeW) +
+      port.paintedHalfWidth +
+      adjPort.paintedHalfWidth +
+      1.0;
+    need = Math.max(need, Math.ceil((h2Req / Math.SQRT2) * 10) / 10);
+  }
+  return round(Math.min(need, sideLen * 0.25));
 }
 
 /**
@@ -1017,13 +1041,139 @@ function alignOrthogonalPorts(
   const edgeById = new Map<string, RoutedEdge>();
   for (const e of clonedEdges) edgeById.set(e.id, e);
 
+  // Stage 0.0: Convert pinched opposite-facing single-edge diagonal pairs into
+  // crisp 1-bend L-corners. When a single edge connects opposite faces (e.g. W<->E)
+  // whose facing separation is narrower than 2 * NODE_CLEARANCE (so no valid 2-bend
+  // Z-turn can fit, forcing a 4-bend S-detour), re-attaching one end to an empty
+  // perpendicular face pointing toward the partner creates a clean 1-bend L-route.
+  const pairCounts = new Map<string, number>();
+  for (const e of clonedEdges) {
+    if (e.sourceId === e.targetId) continue;
+    const pk = e.sourceId < e.targetId ? `${e.sourceId}\0${e.targetId}` : `${e.targetId}\0${e.sourceId}`;
+    pairCounts.set(pk, (pairCounts.get(pk) ?? 0) + 1);
+  }
+  const sideNormals: Record<Side, Point2D> = {
+    N: { x: 0, y: -1 },
+    S: { x: 0, y: 1 },
+    E: { x: 1, y: 0 },
+    W: { x: -1, y: 0 },
+  };
+  const sideCount = (node: PlacedNode, s: Side): number =>
+    node.ports.reduce((acc, p) => acc + (p.side === s ? 1 : 0), 0);
+
+  for (const e of clonedEdges) {
+    if (e.sourceId === e.targetId) continue;
+    const pk = e.sourceId < e.targetId ? `${e.sourceId}\0${e.targetId}` : `${e.targetId}\0${e.sourceId}`;
+    if ((pairCounts.get(pk) ?? 0) !== 1) continue;
+
+    const sp = e.sourcePort;
+    const tp = e.targetPort;
+    const dirS = normalToDir(sp.outwardNormal);
+    const dirT = normalToDir(tp.outwardNormal);
+    if (dirS !== oppositeDir(dirT)) continue;
+
+    const facingDist =
+      (tp.point.x - sp.point.x) * DIR_DX[dirS] +
+      (tp.point.y - sp.point.y) * DIR_DY[dirS];
+
+    const srcNode = nodeById.get(e.sourceId);
+    const tgtNode = nodeById.get(e.targetId);
+    if (!srcNode || !tgtNode) continue;
+
+    const isEW = sp.side === "E" || sp.side === "W";
+    const gapPerp = isEW
+      ? Math.max(srcNode.y - (tgtNode.y + tgtNode.height), tgtNode.y - (srcNode.y + srcNode.height))
+      : Math.max(srcNode.x - (tgtNode.x + tgtNode.width), tgtNode.x - (srcNode.x + srcNode.width));
+    const isPinched = facingDist < 2 * NODE_CLEARANCE && gapPerp >= 20;
+    const isCleanDiagonal = facingDist >= 24 && gapPerp >= 24;
+    if (!isPinched && !isCleanDiagonal) continue;
+
+    // Candidate 1: move source port to perpendicular side facing target
+    // Candidate 2: move target port to perpendicular side facing source
+    const makeCandidate = (moveSource: boolean) => {
+      const moveNode = moveSource ? srcNode : tgtNode;
+      const keepNode = moveSource ? tgtNode : srcNode;
+      const movePort = moveSource ? sp : tp;
+      const keepPort = moveSource ? tp : sp;
+      const newSide: Side = isEW
+        ? keepNode.cy < moveNode.cy
+          ? "N"
+          : "S"
+        : keepNode.cx < moveNode.cx
+          ? "W"
+          : "E";
+      if (sideCount(moveNode, newSide) > 0) return null;
+      const newPt: Point2D =
+        newSide === "N"
+          ? { x: moveNode.cx, y: moveNode.y }
+          : newSide === "S"
+            ? { x: moveNode.cx, y: moveNode.y + moveNode.height }
+            : newSide === "W"
+              ? { x: moveNode.x, y: moveNode.cy }
+              : { x: moveNode.x + moveNode.width, y: moveNode.cy };
+      // Corner point of the 1-bend L-route: extend along newSide normal to align with keepPort
+      const corner: Point2D =
+        newSide === "N" || newSide === "S"
+          ? { x: newPt.x, y: keepPort.point.y }
+          : { x: keepPort.point.x, y: newPt.y };
+      // Ensure corner lies strictly in the outward half-plane of BOTH ports
+      const dNew = normalToDir(sideNormals[newSide]);
+      const dKeep = normalToDir(keepPort.outwardNormal);
+      const leg1Len =
+        (corner.x - newPt.x) * DIR_DX[dNew] + (corner.y - newPt.y) * DIR_DY[dNew];
+      const leg2Len =
+        (corner.x - keepPort.point.x) * DIR_DX[dKeep] +
+        (corner.y - keepPort.point.y) * DIR_DY[dKeep];
+      if (leg1Len < MIN_STUB_SRC || leg2Len < MIN_STUB_SRC) return null;
+      if (
+        !segmentClearOfNodes(newPt, corner, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId) ||
+        !segmentClearOfNodes(corner, keepPort.point, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId)
+      ) {
+        return null;
+      }
+      // Ensure neither leg crosses any other edge's chord (preserves planarity!)
+      let crossesOther = false;
+      for (const other of clonedEdges) {
+        if (other.id === e.id || other.sourceId === other.targetId) continue;
+        const oa = other.sourcePort.point;
+        const ob = other.targetPort.point;
+        if (
+          segmentIntersection(newPt, corner, oa, ob).hit ||
+          segmentIntersection(corner, keepPort.point, oa, ob).hit
+        ) {
+          crossesOther = true;
+          break;
+        }
+      }
+      if (crossesOther) return null;
+      // Prefer moving the port off the busier original side
+      const oldSideLoad = sideCount(moveNode, movePort.side);
+      return { movePort, moveNode, newSide, newPt, oldSideLoad };
+    };
+
+    const c1 = makeCandidate(true);
+    const c2 = makeCandidate(false);
+    const chosen =
+      c1 && c2 ? (c1.oldSideLoad >= c2.oldSideLoad ? c1 : c2) : (c1 ?? c2);
+    if (!chosen) continue;
+
+    chosen.movePort.side = chosen.newSide;
+    chosen.movePort.outwardNormal = { ...sideNormals[chosen.newSide] };
+    chosen.movePort.point.x = chosen.newPt.x;
+    chosen.movePort.point.y = chosen.newPt.y;
+    chosen.movePort.normX =
+      chosen.newSide === "W" ? 0 : chosen.newSide === "E" ? 1 : 0.5;
+    chosen.movePort.normY =
+      chosen.newSide === "N" ? 0 : chosen.newSide === "S" ? 1 : 0.5;
+  }
+
   const updatePortCoord = (node: PlacedNode, p: PortAssignment, isNS: boolean, coord: number) => {
     if (isNS) {
       p.point.x = coord;
-      p.normX = Math.max(0.02, Math.min(0.98, (coord - node.x) / Math.max(1, node.width)));
+      p.normX = Math.max(0.005, Math.min(0.995, (coord - node.x) / Math.max(1, node.width)));
     } else {
       p.point.y = coord;
-      p.normY = Math.max(0.02, Math.min(0.98, (coord - node.y) / Math.max(1, node.height)));
+      p.normY = Math.max(0.005, Math.min(0.995, (coord - node.y) / Math.max(1, node.height)));
     }
   };
 
@@ -1037,11 +1187,16 @@ function alignOrthogonalPorts(
     ports: PortAssignment[];
     origPos: number[];
     seps: number[];
+    off: Float64Array;
+    totalOff: number;
     slack: number;
   }
 
-  const groups: SideGroup[] = [];
+  // First pass: Stage 0A bundle de-interleaving & crossing-free facing order per side
+  // so adjacent-corner pad calculations see the final corner-nearest ports.
+  const orderedSidesByNode = new Map<string, Record<Side, PortAssignment[]>>();
   for (const node of clonedNodes) {
+    const rec: Record<Side, PortAssignment[]> = { N: [], S: [], E: [], W: [] };
     for (const side of ["N", "S", "E", "W"] as Side[]) {
       const isNS = side === "N" || side === "S";
       const sortedList = node.ports
@@ -1075,15 +1230,15 @@ function alignOrthogonalPorts(
         const isOpp = Boolean(opp && dirP === oppositeDir(dirOpp) && facingDist > MIN_STUB_SRC);
         const oppCoord = opp ? (isNS ? opp.point.x : opp.point.y) : origSlots[i];
 
-        let rec = bundleMap.get(bKey);
-        if (!rec) {
-          rec = { ports: [], origSum: 0, oppSum: 0, oppFacing: isOpp };
-          bundleMap.set(bKey, rec);
+        let bRec = bundleMap.get(bKey);
+        if (!bRec) {
+          bRec = { ports: [], origSum: 0, oppSum: 0, oppFacing: isOpp };
+          bundleMap.set(bKey, bRec);
         }
-        rec.ports.push(p);
-        rec.origSum += origSlots[i];
-        rec.oppSum += oppCoord;
-        rec.oppFacing = rec.oppFacing && isOpp;
+        bRec.ports.push(p);
+        bRec.origSum += origSlots[i];
+        bRec.oppSum += oppCoord;
+        bRec.oppFacing = bRec.oppFacing && isOpp;
       }
 
       const sideBundles: SideBundle[] = [...bundleMap.entries()].map(([key, r]) => ({
@@ -1095,15 +1250,15 @@ function alignOrthogonalPorts(
       }));
       // Start from smooth planar order (de-interleaving any interleaved rays!)
       sideBundles.sort((a, b) => a.meanOrig - b.meanOrig || a.key.localeCompare(b.key));
-      // Swap adjacent opposite-facing bundles if their target coordinates are inverted
-      // (eliminating avoidable crossings when two destinations lie along a similar ray).
+      // Order bundles along a side by their target coordinates so fan-out
+      // tracks stay nested instead of crossing.
       let swapped = true;
       while (swapped) {
         swapped = false;
         for (let i = 0; i < sideBundles.length - 1; i++) {
           const a = sideBundles[i];
           const b = sideBundles[i + 1];
-          if (a.isOppositeFacing && b.isOppositeFacing && a.meanOppCoord > b.meanOppCoord + EPS) {
+          if (a.meanOppCoord > b.meanOppCoord + EPS) {
             sideBundles[i] = b;
             sideBundles[i + 1] = a;
             swapped = true;
@@ -1118,17 +1273,60 @@ function alignOrthogonalPorts(
           updatePortCoord(node, list[i], isNS, origSlots[i]);
         }
       }
+      rec[side] = list;
+    }
+    orderedSidesByNode.set(node.id, rec);
+  }
 
+  // Second pass: build SideGroups with sharp-corner bounds and cumulative offsets
+  const groups: SideGroup[] = [];
+  const groupByKey = new Map<string, SideGroup>();
+  const portIndexInGroup = new Map<string, number>();
+
+  for (const node of clonedNodes) {
+    const sides = orderedSidesByNode.get(node.id)!;
+    const cornerAdj = (side: Side): { lo?: PortAssignment; hi?: PortAssignment } => {
+      if (side === "N") return { lo: sides.W[0], hi: sides.E[0] };
+      if (side === "S") {
+        return {
+          lo: sides.W[sides.W.length - 1],
+          hi: sides.E[sides.E.length - 1],
+        };
+      }
+      if (side === "E") {
+        return {
+          lo: sides.N[sides.N.length - 1],
+          hi: sides.S[sides.S.length - 1],
+        };
+      }
+      return { lo: sides.N[0], hi: sides.S[0] };
+    };
+
+    for (const side of ["N", "S", "E", "W"] as Side[]) {
+      const list = sides[side];
+      if (list.length === 0) continue;
+      const isNS = side === "N" || side === "S";
       const sideStart = isNS ? node.x : node.y;
       const sideLen = isNS ? node.width : node.height;
       const origPos = list.map((p) => (isNS ? p.point.x : p.point.y));
 
-      const pad = flatEdgeCornerPad(node, sideLen);
+      const adj = cornerAdj(side);
+      const firstP = list[0];
+      const lastP = list[list.length - 1];
+      const swFirst = edgeById.get(firstP.edgeId)?.strokeWidth ?? 1.75;
+      const swLast = edgeById.get(lastP.edgeId)?.strokeWidth ?? 1.75;
+      const swAdjLo = adj.lo ? (edgeById.get(adj.lo.edgeId)?.strokeWidth ?? 1.75) : 1.75;
+      const swAdjHi = adj.hi ? (edgeById.get(adj.hi.edgeId)?.strokeWidth ?? 1.75) : 1.75;
+
+      const padLo = sharpCornerPad(firstP, swFirst, adj.lo, swAdjLo, sideLen);
+      const padHi = sharpCornerPad(lastP, swLast, adj.hi, swAdjHi, sideLen);
+
       // Never tighten bounds inside existing port positions
-      const loBound = Math.min(sideStart + pad, origPos[0]);
-      const hiBound = Math.max(sideStart + sideLen - pad, origPos[origPos.length - 1]);
+      const loBound = Math.min(sideStart + padLo, origPos[0]);
+      const hiBound = Math.max(sideStart + sideLen - padHi, origPos[origPos.length - 1]);
 
       const seps = new Array<number>(list.length).fill(0);
+      const off = new Float64Array(list.length);
       let sumSeps = 0;
       const minComfortSep = list.length >= 6 ? 13.0 : 12.0;
       for (let i = 1; i < list.length; i++) {
@@ -1140,22 +1338,41 @@ function alignOrthogonalPorts(
         const wB = eB?.strokeWidth ?? 1.75;
         const h2Min = Math.max(
           minComfortSep,
-          3 * Math.max(wA, wB) + (pA.paintedHalfWidth + pB.paintedHalfWidth) * 0.85,
+          3 * Math.max(wA, wB) + pA.paintedHalfWidth + pB.paintedHalfWidth + 0.6,
         );
         const existingGap = origPos[i] - origPos[i - 1];
         seps[i] = Math.min(existingGap, h2Min);
         sumSeps += seps[i];
+        off[i] = sumSeps;
       }
 
       const slack = Math.max(0, hiBound - loBound - sumSeps);
-      groups.push({ node, side, isNS, loBound, hiBound, ports: list, origPos, seps, slack });
+      const grp: SideGroup = {
+        node,
+        side,
+        isNS,
+        loBound,
+        hiBound,
+        ports: list,
+        origPos,
+        seps,
+        off,
+        totalOff: sumSeps,
+        slack,
+      };
+      groups.push(grp);
+      groupByKey.set(`${node.id}\0${side}`, grp);
+      for (let i = 0; i < list.length; i++) {
+        portIndexInGroup.set(`${list[i].edgeId}\0${list[i].end}`, i);
+      }
     }
   }
 
-  // Process freer sides after tighter sides, over 4 sweeps so tight sides anchor freer sides
+  // Process freer sides after tighter sides, over 6 sweeps so coupled chains
+  // converge onto exact 0-bend straight-line alignments without micro-jogs.
   groups.sort((a, b) => a.slack - b.slack || a.node.id.localeCompare(b.node.id));
 
-  for (let sweep = 0; sweep < 4; sweep++) {
+  for (let sweep = 0; sweep < 6; sweep++) {
     for (const grp of groups) {
       if (grp.slack < 0.5) continue;
       const k = grp.ports.length;
@@ -1163,13 +1380,11 @@ function alignOrthogonalPorts(
       const weights = new Array<number>(k);
       const loCaps = new Array<number>(k).fill(grp.loBound);
       const hiCaps = new Array<number>(k).fill(grp.hiBound);
+      const shadowLoCaps = new Array<number>(k).fill(grp.loBound);
+      const shadowHiCaps = new Array<number>(k).fill(grp.hiBound);
       let anyAdjustment = false;
 
-      // Cumulative offsets for checking obstacle-shadow bound feasibility
-      const off = new Float64Array(k);
-      for (let i = 1; i < k; i++) off[i] = off[i - 1] + grp.seps[i];
-      const totalOff = off[k - 1];
-
+      const { off, totalOff } = grp;
       const anchorWeight = grp.slack < 20 ? 6 : 1;
 
       for (let i = 0; i < k; i++) {
@@ -1225,37 +1440,78 @@ function alignOrthogonalPorts(
           if (canFitLeft && (!canFitRight || oppCenter <= obsCenter || grp.origPos[i] <= obsCenter)) {
             if (leftClear < hiCaps[i]) {
               hiCaps[i] = leftClear;
+              shadowHiCaps[i] = leftClear;
               anyAdjustment = true;
             }
           } else if (canFitRight) {
             if (rightClear > loCaps[i]) {
               loCaps[i] = rightClear;
+              shadowLoCaps[i] = rightClear;
               anyAdjustment = true;
             }
           }
         }
 
-        // Stage 0C: Direct 0-bend straight-line alignment when unobstructed
-        const clamped = Math.max(loCaps[i], Math.min(hiCaps[i], oppCoord));
-        if (Math.abs(clamped - oppCoord) > 0.5) continue;
+        // Stage 0C: Joint opposite-side feasible range + direct 0-bend straight-line alignment.
+        // Keep each port inside the opposite side's reachable [oppMin, oppMax] band whenever
+        // the two bands overlap, so a wider-pitch side (e.g. target arrowheads) never drifts
+        // outside a tighter-pitch side's corner bounds and creates tiny 1-3px micro-jogs!
+        const oppGrp = groupByKey.get(`${opp.nodeId}\0${opp.side}`);
+        const oppIdx = portIndexInGroup.get(`${opp.edgeId}\0${opp.end}`);
+        let desiredCoord = oppCoord;
+        let jointlyReachable = false;
 
-        const testA: Point2D = grp.isNS
-          ? { x: oppCoord, y: p.point.y }
-          : { x: p.point.x, y: oppCoord };
-        const testB: Point2D = grp.isNS
-          ? { x: oppCoord, y: opp.point.y }
-          : { x: opp.point.x, y: oppCoord };
-        if (!segmentClearOfNodes(testA, testB, rects, MIN_NODE_CLEARANCE, edge.sourceId, edge.targetId)) {
-          continue;
+        if (oppGrp && oppIdx !== undefined) {
+          const myMin = Math.max(loCaps[i], grp.loBound + off[i]);
+          const myMax = Math.min(hiCaps[i], grp.hiBound - (totalOff - off[i]));
+          const oppMin = oppGrp.loBound + oppGrp.off[oppIdx];
+          const oppMax = oppGrp.hiBound - (oppGrp.totalOff - oppGrp.off[oppIdx]);
+          const jointLo = Math.max(myMin, oppMin);
+          const jointHi = Math.min(myMax, oppMax);
+
+          if (jointLo <= jointHi + 1e-3) {
+            const clampedJoint = Math.max(jointLo, Math.min(jointHi, oppCoord));
+            const testA: Point2D = grp.isNS
+              ? { x: clampedJoint, y: p.point.y }
+              : { x: p.point.x, y: clampedJoint };
+            const testB: Point2D = grp.isNS
+              ? { x: clampedJoint, y: opp.point.y }
+              : { x: opp.point.x, y: clampedJoint };
+            if (segmentClearOfNodes(testA, testB, rects, MIN_NODE_CLEARANCE, edge.sourceId, edge.targetId)) {
+              if (oppMin > loCaps[i]) loCaps[i] = oppMin;
+              if (oppMax < hiCaps[i]) hiCaps[i] = oppMax;
+              desiredCoord = clampedJoint;
+              jointlyReachable = true;
+            }
+          }
         }
 
-        targets[i] = oppCoord;
-        weights[i] = 25;
+        if (!jointlyReachable) {
+          const clamped = Math.max(loCaps[i], Math.min(hiCaps[i], oppCoord));
+          if (Math.abs(clamped - oppCoord) > 0.5) continue;
+          const testA: Point2D = grp.isNS
+            ? { x: oppCoord, y: p.point.y }
+            : { x: p.point.x, y: oppCoord };
+          const testB: Point2D = grp.isNS
+            ? { x: oppCoord, y: opp.point.y }
+            : { x: opp.point.x, y: oppCoord };
+          if (!segmentClearOfNodes(testA, testB, rects, MIN_NODE_CLEARANCE, edge.sourceId, edge.targetId)) {
+            continue;
+          }
+          desiredCoord = oppCoord;
+        }
+
+        targets[i] = desiredCoord;
+        weights[i] = 40;
         anyAdjustment = true;
       }
 
       if (!anyAdjustment) continue;
       let solved = solveBoundedMonotonePAV(targets, weights, grp.seps, loCaps, hiCaps);
+      if (!solved) {
+        // Fallback to shadow-only caps if joint opposite caps over-constrained the side
+        solved = solveBoundedMonotonePAV(targets, weights, grp.seps, shadowLoCaps, shadowHiCaps);
+      }
       if (!solved) {
         // Fallback without shadow caps if competing shadows over-constrained the side
         solved = solveBoundedMonotonePAV(
@@ -1271,6 +1527,120 @@ function alignOrthogonalPorts(
       for (let i = 0; i < k; i++) {
         updatePortCoord(grp.node, grp.ports[i], grp.isNS, solved[i]);
       }
+    }
+  }
+
+  // Stage 0D: Evenly redistribute interior ports of any contiguous 3+ edge 0-bend
+  // straight bundle so clamping against a tighter partner face never leaves outer
+  // pairs bunched with a wide gap in the middle.
+  const evenedBundles = new Set<string>();
+  for (const grp of groups) {
+    const k = grp.ports.length;
+    if (k < 3) continue;
+    let i = 0;
+    while (i < k) {
+      const p0 = grp.ports[i];
+      const e0 = edgeById.get(p0.edgeId);
+      if (!e0 || e0.sourceId === e0.targetId) {
+        i++;
+        continue;
+      }
+      const opp0 = p0.end === "source" ? e0.targetPort : e0.sourcePort;
+      const bKey = `${opp0.nodeId}\0${opp0.side}`;
+      let j = i + 1;
+      while (j < k) {
+        const pj = grp.ports[j];
+        const ej = edgeById.get(pj.edgeId);
+        if (!ej || ej.sourceId === ej.targetId) break;
+        const oppJ = pj.end === "source" ? ej.targetPort : ej.sourcePort;
+        if (`${oppJ.nodeId}\0${oppJ.side}` !== bKey) break;
+        j++;
+      }
+      const m = j - i;
+      if (m >= 3) {
+        const oppGrp = groupByKey.get(bKey);
+        const pairCanon =
+          `${grp.node.id}\0${grp.side}` < bKey
+            ? `${grp.node.id}\0${grp.side}|${bKey}`
+            : `${bKey}|${grp.node.id}\0${grp.side}`;
+        if (oppGrp && !evenedBundles.has(pairCanon)) {
+          evenedBundles.add(pairCanon);
+          // Verify all `m` edges are aligned 0-bend straight and contiguous in oppGrp
+          let allAligned = true;
+          const oppIndices: number[] = [];
+          const coords: number[] = [];
+          for (let t = 0; t < m; t++) {
+            const p = grp.ports[i + t];
+            const e = edgeById.get(p.edgeId)!;
+            const opp = p.end === "source" ? e.targetPort : e.sourcePort;
+            const cA = grp.isNS ? p.point.x : p.point.y;
+            const cB = grp.isNS ? opp.point.x : opp.point.y;
+            const oIdx = portIndexInGroup.get(`${opp.edgeId}\0${opp.end}`);
+            if (oIdx === undefined || Math.abs(cA - cB) > 0.35) {
+              allAligned = false;
+              break;
+            }
+            if (t > 0 && oIdx !== oppIndices[t - 1] + 1) {
+              allAligned = false;
+              break;
+            }
+            oppIndices.push(oIdx);
+            coords.push(cA);
+          }
+
+          if (allAligned) {
+            let minGap = Infinity;
+            let maxGap = -Infinity;
+            for (let t = 1; t < m; t++) {
+              const g = coords[t] - coords[t - 1];
+              if (g < minGap) minGap = g;
+              if (g > maxGap) maxGap = g;
+            }
+            if (maxGap - minGap > 1.5) {
+              const spanLo = coords[0];
+              const spanHi = coords[m - 1];
+              const step = (spanHi - spanLo) / (m - 1);
+              let valid = true;
+              for (let t = 1; t < m; t++) {
+                const reqSep = Math.max(grp.seps[i + t], oppGrp.seps[oppIndices[t]]);
+                if (step + 1e-3 < reqSep) {
+                  valid = false;
+                  break;
+                }
+              }
+              if (valid) {
+                for (let t = 1; t < m - 1; t++) {
+                  const newC = round(spanLo + t * step);
+                  const p = grp.ports[i + t];
+                  const e = edgeById.get(p.edgeId)!;
+                  const opp = p.end === "source" ? e.targetPort : e.sourcePort;
+                  const testA: Point2D = grp.isNS
+                    ? { x: newC, y: p.point.y }
+                    : { x: p.point.x, y: newC };
+                  const testB: Point2D = grp.isNS
+                    ? { x: newC, y: opp.point.y }
+                    : { x: opp.point.x, y: newC };
+                  if (!segmentClearOfNodes(testA, testB, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId)) {
+                    valid = false;
+                    break;
+                  }
+                }
+              }
+              if (valid) {
+                for (let t = 1; t < m - 1; t++) {
+                  const newC = round(spanLo + t * step);
+                  const p = grp.ports[i + t];
+                  const e = edgeById.get(p.edgeId)!;
+                  const opp = p.end === "source" ? e.targetPort : e.sourcePort;
+                  updatePortCoord(grp.node, p, grp.isNS, newC);
+                  updatePortCoord(oppGrp.node, opp, oppGrp.isNS, newC);
+                }
+              }
+            }
+          }
+        }
+      }
+      i = j;
     }
   }
 
@@ -1865,12 +2235,14 @@ function placeOrderedCluster(
   };
 
   const availSpan = Math.max(4, commonMax - commonMin);
-  const tightStep = Math.max(3, availSpan / Math.max(1, numTracks));
+  const tightStep = Math.max(3, availSpan / Math.max(1, numTracks - 1));
   const stepCandidates = [
     [prefStep, MIN_TRACK_GAP],
     [10, MIN_TRACK_GAP],
     [MIN_TRACK_GAP, MIN_TRACK_GAP],
-    [Math.min(8, tightStep), 7.5],
+    [8.2, 8.0],
+    [7.5, 7.2],
+    [Math.min(7.2, tightStep), 7.0],
     [Math.min(6, tightStep), 6],
     [Math.max(2.5, tightStep * 0.8), 4],
     [Math.max(1.5, tightStep * 0.5), 2.5],
@@ -2268,7 +2640,9 @@ export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
             const hi = Math.max(a.x, b.x);
             for (const vs of stage1State.vSegs) {
               if (vs.x > lo + EPS && vs.x < hi - EPS && y > vs.lo + EPS && y < vs.hi - EPS) {
-                cost += 80;
+                // Crossing another track is far worse than a detour: prefer
+                // an extra bend over drawing through an existing line.
+                cost += 400;
               }
             }
             if (isFixedSeg) {
@@ -2288,7 +2662,7 @@ export function applyOrthogonalRouting(result: LayoutResult): LayoutResult {
             const hi = Math.max(a.y, b.y);
             for (const hs of stage1State.hSegs) {
               if (hs.y > lo + EPS && hs.y < hi - EPS && x > hs.lo + EPS && x < hs.hi - EPS) {
-                cost += 80;
+                cost += 400;
               }
             }
             if (isFixedSeg) {
