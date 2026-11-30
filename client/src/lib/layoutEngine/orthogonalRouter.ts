@@ -1041,11 +1041,10 @@ function alignOrthogonalPorts(
   const edgeById = new Map<string, RoutedEdge>();
   for (const e of clonedEdges) edgeById.set(e.id, e);
 
-  // Stage 0.0: Convert pinched opposite-facing single-edge diagonal pairs into
-  // crisp 1-bend L-corners. When a single edge connects opposite faces (e.g. W<->E)
-  // whose facing separation is narrower than 2 * NODE_CLEARANCE (so no valid 2-bend
-  // Z-turn can fit, forcing a 4-bend S-detour), re-attaching one end to an empty
-  // perpendicular face pointing toward the partner creates a clean 1-bend L-route.
+  // Stage 0.0: Optimize single-edge orthogonal port sides so pinched, backwards
+  // (facingDist <= 0), broken-perpendicular, or clean-diagonal pairs attach onto
+  // faces that yield crisp 0-bend straight lines or 1-bend L-corners instead of
+  // multi-bend U-loops around boxes or 4-bend S-detours.
   const pairCounts = new Map<string, number>();
   for (const e of clonedEdges) {
     if (e.sourceId === e.targetId) continue;
@@ -1058,8 +1057,53 @@ function alignOrthogonalPorts(
     E: { x: 1, y: 0 },
     W: { x: -1, y: 0 },
   };
+  const ALL_SIDES: Side[] = ["N", "S", "E", "W"];
   const sideCount = (node: PlacedNode, s: Side): number =>
     node.ports.reduce((acc, p) => acc + (p.side === s ? 1 : 0), 0);
+
+  const countChordCrossings = (
+    edgeId: string,
+    a: Point2D,
+    b: Point2D,
+    c?: Point2D,
+  ): number => {
+    let hits = 0;
+    for (const other of clonedEdges) {
+      if (other.id === edgeId || other.sourceId === other.targetId) continue;
+      const oa = other.sourcePort.point;
+      const ob = other.targetPort.point;
+      if (segmentIntersection(a, b, oa, ob).hit) {
+        hits++;
+      } else if (c && segmentIntersection(b, c, oa, ob).hit) {
+        hits++;
+      }
+    }
+    return hits;
+  };
+
+  const applyPortPlacement = (
+    node: PlacedNode,
+    port: PortAssignment,
+    side: Side,
+    pt: Point2D,
+  ) => {
+    port.side = side;
+    port.outwardNormal = { ...sideNormals[side] };
+    port.point.x = round(pt.x);
+    port.point.y = round(pt.y);
+    port.normX =
+      side === "W"
+        ? 0
+        : side === "E"
+          ? 1
+          : Math.max(0.005, Math.min(0.995, (pt.x - node.x) / Math.max(1, node.width)));
+    port.normY =
+      side === "N"
+        ? 0
+        : side === "S"
+          ? 1
+          : Math.max(0.005, Math.min(0.995, (pt.y - node.y) / Math.max(1, node.height)));
+  };
 
   for (const e of clonedEdges) {
     if (e.sourceId === e.targetId) continue;
@@ -1068,103 +1112,207 @@ function alignOrthogonalPorts(
 
     const sp = e.sourcePort;
     const tp = e.targetPort;
-    const dirS = normalToDir(sp.outwardNormal);
-    const dirT = normalToDir(tp.outwardNormal);
-    if (dirS !== oppositeDir(dirT)) continue;
-
-    const facingDist =
-      (tp.point.x - sp.point.x) * DIR_DX[dirS] +
-      (tp.point.y - sp.point.y) * DIR_DY[dirS];
-
     const srcNode = nodeById.get(e.sourceId);
     const tgtNode = nodeById.get(e.targetId);
     if (!srcNode || !tgtNode) continue;
 
+    const dirS = normalToDir(sp.outwardNormal);
+    const dirT = normalToDir(tp.outwardNormal);
+    const isOpposite = dirS === oppositeDir(dirT);
+    const isSameDir = dirS === dirT;
+    const isPerp = !isOpposite && !isSameDir;
+
+    // Check if the current ports ALREADY yield a clean 0-bend straight or 1-bend L-corner
+    if (isOpposite) {
+      const fDist =
+        (tp.point.x - sp.point.x) * DIR_DX[dirS] +
+        (tp.point.y - sp.point.y) * DIR_DY[dirS];
+      const isEW = sp.side === "E" || sp.side === "W";
+      const perpOff = isEW
+        ? Math.abs(sp.point.y - tp.point.y)
+        : Math.abs(sp.point.x - tp.point.x);
+      if (
+        fDist > MIN_STUB_SRC &&
+        perpOff <= 0.5 &&
+        segmentClearOfNodes(sp.point, tp.point, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId) &&
+        countChordCrossings(e.id, sp.point, tp.point) === 0
+      ) {
+        continue;
+      }
+    } else if (isPerp) {
+      const curCorner: Point2D =
+        sp.side === "N" || sp.side === "S"
+          ? { x: sp.point.x, y: tp.point.y }
+          : { x: tp.point.x, y: sp.point.y };
+      const l1 =
+        (curCorner.x - sp.point.x) * DIR_DX[dirS] +
+        (curCorner.y - sp.point.y) * DIR_DY[dirS];
+      const l2 =
+        (curCorner.x - tp.point.x) * DIR_DX[dirT] +
+        (curCorner.y - tp.point.y) * DIR_DY[dirT];
+      if (
+        l1 >= MIN_STUB_SRC &&
+        l2 >= MIN_STUB_TGT &&
+        segmentClearOfNodes(sp.point, curCorner, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId) &&
+        segmentClearOfNodes(curCorner, tp.point, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId) &&
+        countChordCrossings(e.id, sp.point, curCorner, tp.point) === 0
+      ) {
+        continue;
+      }
+    }
+
+    const facingDist =
+      (tp.point.x - sp.point.x) * DIR_DX[dirS] +
+      (tp.point.y - sp.point.y) * DIR_DY[dirS];
     const isEW = sp.side === "E" || sp.side === "W";
     const gapPerp = isEW
       ? Math.max(srcNode.y - (tgtNode.y + tgtNode.height), tgtNode.y - (srcNode.y + srcNode.height))
       : Math.max(srcNode.x - (tgtNode.x + tgtNode.width), tgtNode.x - (srcNode.x + srcNode.width));
-    const isPinched = facingDist < 2 * NODE_CLEARANCE && gapPerp >= 20;
-    const isCleanDiagonal = facingDist >= 24 && gapPerp >= 24;
-    if (!isPinched && !isCleanDiagonal) continue;
 
-    // Candidate 1: move source port to perpendicular side facing target
-    // Candidate 2: move target port to perpendicular side facing source
-    const makeCandidate = (moveSource: boolean) => {
-      const moveNode = moveSource ? srcNode : tgtNode;
-      const keepNode = moveSource ? tgtNode : srcNode;
-      const movePort = moveSource ? sp : tp;
-      const keepPort = moveSource ? tp : sp;
-      const newSide: Side = isEW
-        ? keepNode.cy < moveNode.cy
-          ? "N"
-          : "S"
-        : keepNode.cx < moveNode.cx
-          ? "W"
-          : "E";
-      if (sideCount(moveNode, newSide) > 0) return null;
-      const newPt: Point2D =
-        newSide === "N"
-          ? { x: moveNode.cx, y: moveNode.y }
-          : newSide === "S"
-            ? { x: moveNode.cx, y: moveNode.y + moveNode.height }
-            : newSide === "W"
-              ? { x: moveNode.x, y: moveNode.cy }
-              : { x: moveNode.x + moveNode.width, y: moveNode.cy };
-      // Corner point of the 1-bend L-route: extend along newSide normal to align with keepPort
-      const corner: Point2D =
-        newSide === "N" || newSide === "S"
-          ? { x: newPt.x, y: keepPort.point.y }
-          : { x: keepPort.point.x, y: newPt.y };
-      // Ensure corner lies strictly in the outward half-plane of BOTH ports
-      const dNew = normalToDir(sideNormals[newSide]);
-      const dKeep = normalToDir(keepPort.outwardNormal);
-      const leg1Len =
-        (corner.x - newPt.x) * DIR_DX[dNew] + (corner.y - newPt.y) * DIR_DY[dNew];
-      const leg2Len =
-        (corner.x - keepPort.point.x) * DIR_DX[dKeep] +
-        (corner.y - keepPort.point.y) * DIR_DY[dKeep];
-      if (leg1Len < MIN_STUB_SRC || leg2Len < MIN_STUB_SRC) return null;
-      if (
-        !segmentClearOfNodes(newPt, corner, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId) ||
-        !segmentClearOfNodes(corner, keepPort.point, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId)
-      ) {
-        return null;
+    const isBackwards = isOpposite && facingDist <= 0;
+    const isPinched = isOpposite && facingDist < 2 * NODE_CLEARANCE;
+    const isCleanDiagonal = isOpposite && facingDist >= 24 && gapPerp >= 24;
+    if (!isPinched && !isCleanDiagonal && !isSameDir && !isPerp) continue;
+
+    // Evaluate all candidate (sideS, sideT) pairs where each side is either its
+    // current side or an empty side (never disturbing other bundles).
+    const candSrcSides = ALL_SIDES.filter((s) => s === sp.side || sideCount(srcNode, s) === 0);
+    const candTgtSides = ALL_SIDES.filter((s) => s === tp.side || sideCount(tgtNode, s) === 0);
+
+    interface PortCandidate {
+      sideS: Side;
+      sideT: Side;
+      ptS: Point2D;
+      ptT: Point2D;
+      score: number;
+    }
+    let best: PortCandidate | null = null;
+    const minStub = isBackwards ? 8 : MIN_STUB_SRC;
+    const pad = 6;
+
+    const freeRange = (node: PlacedNode, port: PortAssignment, side: Side): [number, number] => {
+      const isNS = side === "N" || side === "S";
+      // If keeping a side that already hosts other ports, keep this port's current coordinate
+      if (side === port.side && sideCount(node, side) > 1) {
+        const cur = isNS ? port.point.x : port.point.y;
+        return [cur, cur];
       }
-      // Ensure neither leg crosses any other edge's chord (preserves planarity!)
-      let crossesOther = false;
-      for (const other of clonedEdges) {
-        if (other.id === e.id || other.sourceId === other.targetId) continue;
-        const oa = other.sourcePort.point;
-        const ob = other.targetPort.point;
-        if (
-          segmentIntersection(newPt, corner, oa, ob).hit ||
-          segmentIntersection(corner, keepPort.point, oa, ob).hit
-        ) {
-          crossesOther = true;
-          break;
-        }
-      }
-      if (crossesOther) return null;
-      // Prefer moving the port off the busier original side
-      const oldSideLoad = sideCount(moveNode, movePort.side);
-      return { movePort, moveNode, newSide, newPt, oldSideLoad };
+      const start = isNS ? node.x : node.y;
+      const len = isNS ? node.width : node.height;
+      const p = Math.min(pad, len * 0.25);
+      return [start + p, start + len - p];
     };
 
-    const c1 = makeCandidate(true);
-    const c2 = makeCandidate(false);
-    const chosen =
-      c1 && c2 ? (c1.oldSideLoad >= c2.oldSideLoad ? c1 : c2) : (c1 ?? c2);
-    if (!chosen) continue;
+    const faceCoord = (node: PlacedNode, side: Side): number =>
+      side === "N"
+        ? node.y
+        : side === "S"
+          ? node.y + node.height
+          : side === "W"
+            ? node.x
+            : node.x + node.width;
 
-    chosen.movePort.side = chosen.newSide;
-    chosen.movePort.outwardNormal = { ...sideNormals[chosen.newSide] };
-    chosen.movePort.point.x = chosen.newPt.x;
-    chosen.movePort.point.y = chosen.newPt.y;
-    chosen.movePort.normX =
-      chosen.newSide === "W" ? 0 : chosen.newSide === "E" ? 1 : 0.5;
-    chosen.movePort.normY =
-      chosen.newSide === "N" ? 0 : chosen.newSide === "S" ? 1 : 0.5;
+    for (const sS of candSrcSides) {
+      const dS = normalToDir(sideNormals[sS]);
+      for (const sT of candTgtSides) {
+        if (sS === sp.side && sT === tp.side) continue;
+        const dT = normalToDir(sideNormals[sT]);
+        if (dS === dT) continue;
+
+        const movedS = sS !== sp.side;
+        const movedT = sT !== tp.side;
+        const freedLoad =
+          (movedS ? sideCount(srcNode, sp.side) : 0) +
+          (movedT ? sideCount(tgtNode, tp.side) : 0);
+        const movedCount = (movedS ? 1 : 0) + (movedT ? 1 : 0);
+
+        if (dS === oppositeDir(dT)) {
+          // 0-bend straight candidate
+          const sIsNS = sS === "N" || sS === "S";
+          const fS = faceCoord(srcNode, sS);
+          const fT = faceCoord(tgtNode, sT);
+          const distBetween = sIsNS
+            ? (fT - fS) * DIR_DY[dS]
+            : (fT - fS) * DIR_DX[dS];
+          if (distBetween < minStub) continue;
+          const [loS, hiS] = freeRange(srcNode, sp, sS);
+          const [loT, hiT] = freeRange(tgtNode, tp, sT);
+          const lo = Math.max(loS, loT);
+          const hi = Math.min(hiS, hiT);
+          if (lo > hi) continue;
+          const midTarget = sIsNS ? 0.5 * (srcNode.cx + tgtNode.cx) : 0.5 * (srcNode.cy + tgtNode.cy);
+          const c = Math.max(lo, Math.min(hi, midTarget));
+          const ptS: Point2D = sIsNS ? { x: c, y: fS } : { x: fS, y: c };
+          const ptT: Point2D = sIsNS ? { x: c, y: fT } : { x: fT, y: c };
+          if (!segmentClearOfNodes(ptS, ptT, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId)) {
+            continue;
+          }
+          if (countChordCrossings(e.id, ptS, ptT) > 0) continue;
+          const score = distBetween - freedLoad * 40 + movedCount * 10;
+          if (!best || score < best.score) {
+            best = { sideS: sS, sideT: sT, ptS, ptT, score };
+          }
+        } else {
+          // 1-bend L-corner candidate (one side N/S, the other E/W)
+          const srcIsNS = sS === "N" || sS === "S";
+          const nsNode = srcIsNS ? srcNode : tgtNode;
+          const ewNode = srcIsNS ? tgtNode : srcNode;
+          const nsPort = srcIsNS ? sp : tp;
+          const ewPort = srcIsNS ? tp : sp;
+          const nsSide = srcIsNS ? sS : sT;
+          const ewSide = srcIsNS ? sT : sS;
+
+          const nsY = faceCoord(nsNode, nsSide);
+          const ewX = faceCoord(ewNode, ewSide);
+
+          // Valid X on nsSide must sit strictly outward of ewSide by >= minStub
+          const [xLo0, xHi0] = freeRange(nsNode, nsPort, nsSide);
+          const xLo = ewSide === "E" ? Math.max(xLo0, ewX + minStub) : xLo0;
+          const xHi = ewSide === "W" ? Math.min(xHi0, ewX - minStub) : xHi0;
+          if (xLo > xHi) continue;
+
+          // Valid Y on ewSide must sit strictly outward of nsSide by >= minStub
+          const [yLo0, yHi0] = freeRange(ewNode, ewPort, ewSide);
+          const yLo = nsSide === "S" ? Math.max(yLo0, nsY + minStub) : yLo0;
+          const yHi = nsSide === "N" ? Math.min(yHi0, nsY - minStub) : yHi0;
+          if (yLo > yHi) continue;
+
+          // Prefer centered attachment while keeping a comfortable >= NODE_CLEARANCE+4 stub when possible
+          const prefXLo = ewSide === "E" ? Math.max(xLo, Math.min(xHi, ewX + NODE_CLEARANCE + 4)) : xLo;
+          const prefXHi = ewSide === "W" ? Math.min(xHi, Math.max(xLo, ewX - NODE_CLEARANCE - 4)) : xHi;
+          const x = Math.max(prefXLo, Math.min(prefXHi, nsNode.cx));
+
+          const prefYLo = nsSide === "S" ? Math.max(yLo, Math.min(yHi, nsY + NODE_CLEARANCE + 4)) : yLo;
+          const prefYHi = nsSide === "N" ? Math.min(yHi, Math.max(yLo, nsY - NODE_CLEARANCE - 4)) : yHi;
+          const y = Math.max(prefYLo, Math.min(prefYHi, ewNode.cy));
+
+          const nsPt: Point2D = { x, y: nsY };
+          const ewPt: Point2D = { x: ewX, y };
+          const corner: Point2D = { x, y };
+          const ptS = srcIsNS ? nsPt : ewPt;
+          const ptT = srcIsNS ? ewPt : nsPt;
+
+          if (
+            !segmentClearOfNodes(ptS, corner, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId) ||
+            !segmentClearOfNodes(corner, ptT, rects, MIN_NODE_CLEARANCE, e.sourceId, e.targetId)
+          ) {
+            continue;
+          }
+          if (countChordCrossings(e.id, ptS, corner, ptT) > 0) continue;
+
+          const wireLen = Math.abs(y - nsY) + Math.abs(x - ewX);
+          const score = 1000 + wireLen - freedLoad * 40 + movedCount * 10;
+          if (!best || score < best.score) {
+            best = { sideS: sS, sideT: sT, ptS, ptT, score };
+          }
+        }
+      }
+    }
+
+    if (best) {
+      applyPortPlacement(srcNode, sp, best.sideS, best.ptS);
+      applyPortPlacement(tgtNode, tp, best.sideT, best.ptT);
+    }
   }
 
   const updatePortCoord = (node: PlacedNode, p: PortAssignment, isNS: boolean, coord: number) => {
