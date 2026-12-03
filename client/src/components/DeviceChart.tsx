@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import {
   BarChart,
   Bar,
@@ -34,7 +34,7 @@ const tagConfig = {
 
 const TYPE_ORDER = ["desktop", "mobile", "server", "other"] as const;
 
-export function DeviceChart({ devices }: DeviceChartProps) {
+export const DeviceChart = memo(function DeviceChart({ devices }: DeviceChartProps) {
   const tagData = useMemo(() => {
     const counts = new Map<string, number>();
     for (const d of devices) {
@@ -144,4 +144,4 @@ export function DeviceChart({ devices }: DeviceChartProps) {
       </Card>
     </div>
   );
-}
+});

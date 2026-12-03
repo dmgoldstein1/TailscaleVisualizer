@@ -7,6 +7,12 @@
 
 import { solveLayout } from "../../client/src/lib/layoutEngine/solver";
 import { applyOrthogonalRouting } from "../../client/src/lib/layoutEngine/orthogonalRouter";
+import {
+  SPECIFIC_ACL_PALETTE,
+  UNRESTRICTED_ACL_COLOR,
+  SSH_ACL_COLOR,
+  buildAclSpecVisuals,
+} from "../../client/src/lib/aclSpecStyles";
 import { buildAllFixtures, loadLiveSnapshotFixtures } from "./fixtures";
 
 const all = [...buildAllFixtures(), ...loadLiveSnapshotFixtures()];
@@ -69,5 +75,42 @@ for (const fx of all) {
   }
 }
 
-console.log(`\nHard invariant failures: ${hardErrors}/${all.length}`);
+// Verify categorical palette CIE76 perceptual separation & protocol-wide dash styling
+const hexToLab = (hex: string): [number, number, number] => {
+  const s = hex.slice(1);
+  const f = (v: number) => {
+    const n = v / 255;
+    return n > 0.04045 ? Math.pow((n + 0.055) / 1.055, 2.4) : n / 12.92;
+  };
+  const R = f(parseInt(s.slice(0, 2), 16));
+  const G = f(parseInt(s.slice(2, 4), 16));
+  const B = f(parseInt(s.slice(4, 6), 16));
+  const t = (v: number) => (v > 0.008856 ? Math.cbrt(v) : 7.787 * v + 16 / 116);
+  const fx = t((R * 0.4124 + G * 0.3576 + B * 0.1805) / 0.95047);
+  const fy = t((R * 0.2126 + G * 0.7152 + B * 0.0722) / 1.0);
+  const fz = t((R * 0.0193 + G * 0.1192 + B * 0.9505) / 1.08883);
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+};
+const topColors = [UNRESTRICTED_ACL_COLOR, SSH_ACL_COLOR, ...SPECIFIC_ACL_PALETTE.slice(0, 5)];
+let minTopDeltaE = Infinity;
+for (let i = 0; i < topColors.length; i++) {
+  for (let j = i + 1; j < topColors.length; j++) {
+    const [l1, a1, b1] = hexToLab(topColors[i]);
+    const [l2, a2, b2] = hexToLab(topColors[j]);
+    const de = Math.hypot(l1 - l2, a1 - a2, b1 - b2);
+    if (de < minTopDeltaE) minTopDeltaE = de;
+  }
+}
+const sampleVisuals = buildAclSpecVisuals(["*|*", "ssh|*", "tcp|443", "icmp|*", "udp|*", "sctp|*"]);
+const protoAllDashed = ["icmp|*", "udp|*", "sctp|*"].every(
+  (k) => sampleVisuals.byKey.get(k)?.dashed === true && Boolean(sampleVisuals.byKey.get(k)?.dashPattern),
+);
+console.log(
+  `\nPalette top-7 min CIE76 ΔE: ${minTopDeltaE.toFixed(1)} (req >= 45) | Protocol-wide dashed: ${protoAllDashed}`,
+);
+if (minTopDeltaE < 45 || !protoAllDashed) {
+  hardErrors++;
+}
+
+console.log(`Hard invariant failures: ${hardErrors}/${all.length}`);
 if (hardErrors > 0) process.exit(1);

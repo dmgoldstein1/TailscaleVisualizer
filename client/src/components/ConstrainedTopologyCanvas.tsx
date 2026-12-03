@@ -11,7 +11,7 @@
  *  - Stage H DOM tagging (data-layout-obj) & window.__LAYOUT_DIAGNOSTICS__
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -36,6 +36,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { useTheme } from "@/components/ThemeProvider";
 import { shortDeviceName } from "@/lib/networkUtils";
 import { aclSpecKey } from "@/lib/graphLayouts";
@@ -52,16 +57,15 @@ import {
 import {
   ENGINE_VERSION,
   applyOrthogonalRouting,
-  applyUserNodeMove,
   clearPersistedAnchors,
   computeAnchorRevision,
   computeGraphRevision,
   createBrowserTextMeasurer,
   loadPersistedAnchors,
   migrateLegacyLayoutSettings,
+  reapplyOrthogonalEdgeLabels,
   replacePersistedAnchors,
   savePersistedAnchor,
-  solveLayout,
   type LayoutInputEdge,
   type LayoutInputGraph,
   type LayoutInputNode,
@@ -70,6 +74,12 @@ import {
   type StoredAnchorEntry,
   type ViewKind,
 } from "@/lib/layoutEngine";
+import {
+  applyUserNodeMoveAsync,
+  getCachedScene,
+  putCachedScene,
+  solveLayoutAsync,
+} from "@/lib/layoutEngine/layoutWorkerClient";
 import type { AclLink, Connection, Device } from "@shared/schema";
 import type { NodeLoopLine } from "./NetworkTopology";
 
@@ -428,7 +438,7 @@ function computeNodeLabelAndLoop(
   measurer: ReturnType<typeof createBrowserTextMeasurer>,
 ): NodeLabelAndLoopLayout {
   const MIN_FONT = 11;
-  const MAX_FONT = 17;
+  const MAX_FONT = 13;
   const textMarginX =
     nodeW <= 140 ? 6 : Math.min(18, Math.round(6 + (nodeW - 140) * 0.08));
   const textMarginY =
@@ -654,8 +664,8 @@ function computeNodeLabelAndLoop(
     const titleWs12 = part.lines.map((ln) => measurer.measureWidth(ln, 12, true));
     const maxW12 = Math.max(...titleWs12, 1);
     const minW12 = Math.min(...titleWs12, maxW12);
-    // Require a meaningful font-size gain (>1px per extra line break) and prefer balanced widths
-    const lineBreakCost = (part.lines.length - 1) * 1.15;
+    // Prefer unbroken single-line hostnames unless wrapping yields a clear readability gain
+    const lineBreakCost = (part.lines.length - 1) * 1.6;
     const colonCost = part.colonSplit ? 1.5 : 0;
     const balanceCost = (maxW12 - minW12) * 0.01 + maxW12 * 0.002;
     const score = evalRes.fontSize - lineBreakCost - colonCost - balanceCost;
@@ -826,7 +836,388 @@ function stableNodeIdFor(device: Device): string {
   return device.tailscaleId || `dev-${device.id}`;
 }
 
-export function ConstrainedTopologyCanvas({
+interface CachedResolvedCrossing {
+  hEdgeId: string;
+  vEdgeId: string;
+  hColor: string;
+  hStrokeWidth: number;
+  vStrokeWidth: number;
+  hDashed: boolean;
+  hDashPattern: string | undefined;
+  worldX: number;
+  worldY: number;
+  minDxWorld: number;
+  minDyWorld: number;
+  nodeIds: [string, string, string, string];
+  specKeys: string[];
+}
+
+function resolveCrossingsForScene(res: LayoutResult): CachedResolvedCrossing[] {
+  if (res.validation.crossings.length === 0) return [];
+  const edgeById = new Map(res.edges.map((e) => [e.id, e]));
+
+  const isHorizontalAt = (edge: (typeof res.edges)[number], pt: Point2D): boolean => {
+    const pts = [edge.sourcePort.point, ...edge.waypoints, edge.targetPort.point];
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      if (Math.abs(a.y - b.y) <= 0.6 && Math.abs((a.y + b.y) * 0.5 - pt.y) <= 1.2) {
+        const lo = Math.min(a.x, b.x);
+        const hi = Math.max(a.x, b.x);
+        if (pt.x >= lo - 0.5 && pt.x <= hi + 0.5) return true;
+      }
+    }
+    return false;
+  };
+
+  interface RawCross {
+    e1: (typeof res.edges)[number];
+    e2: (typeof res.edges)[number];
+    hEdge: (typeof res.edges)[number];
+    vEdge: (typeof res.edges)[number];
+    pt: Point2D;
+  }
+  const raw: RawCross[] = [];
+  const hCrossXs = new Map<string, number[]>();
+  const vCrossYs = new Map<string, number[]>();
+
+  for (const x of res.validation.crossings) {
+    const e1 = edgeById.get(x.edgeIds[0]);
+    const e2 = edgeById.get(x.edgeIds[1]);
+    if (!e1 || !e2) continue;
+    const hEdge = isHorizontalAt(e1, x.point) ? e1 : isHorizontalAt(e2, x.point) ? e2 : null;
+    if (!hEdge) continue;
+    const vEdge = hEdge === e1 ? e2 : e1;
+    raw.push({ e1, e2, hEdge, vEdge, pt: x.point });
+    let xs = hCrossXs.get(hEdge.id);
+    if (!xs) {
+      xs = [];
+      hCrossXs.set(hEdge.id, xs);
+    }
+    xs.push(x.point.x);
+    let ys = vCrossYs.get(vEdge.id);
+    if (!ys) {
+      ys = [];
+      vCrossYs.set(vEdge.id, ys);
+    }
+    ys.push(x.point.y);
+  }
+
+  for (const xs of hCrossXs.values()) xs.sort((a, b) => a - b);
+  for (const ys of vCrossYs.values()) ys.sort((a, b) => a - b);
+
+  const nearestSpacing = (sorted: number[], val: number): number => {
+    let best = Infinity;
+    for (const v of sorted) {
+      const d = Math.abs(v - val);
+      if (d > 0.5 && d < best) best = d;
+    }
+    return best;
+  };
+
+  return raw.map(({ e1, e2, hEdge, vEdge, pt }) => {
+    const specKeys = [
+      ...(e1.bundleSpecKeys ?? [e1.specKey ?? e1.kind]),
+      ...(e2.bundleSpecKeys ?? [e2.specKey ?? e2.kind]),
+    ];
+    return {
+      hEdgeId: hEdge.id,
+      vEdgeId: vEdge.id,
+      hColor: hEdge.color,
+      hStrokeWidth: hEdge.strokeWidth,
+      vStrokeWidth: vEdge.strokeWidth,
+      hDashed: Boolean(hEdge.dashed && hEdge.dashPattern),
+      hDashPattern: hEdge.dashPattern,
+      worldX: pt.x,
+      worldY: pt.y,
+      minDxWorld: nearestSpacing(hCrossXs.get(hEdge.id) ?? [], pt.x),
+      minDyWorld: nearestSpacing(vCrossYs.get(vEdge.id) ?? [], pt.y),
+      nodeIds: [e1.sourceId, e1.targetId, e2.sourceId, e2.targetId],
+      specKeys,
+    };
+  });
+}
+
+interface HaloRenderFilter {
+  excludeNodeIds?: Set<string> | null;
+  activeEdgeIds?: Set<string> | null;
+  activeLegendSpec?: string | null;
+  hidden?: boolean;
+}
+
+/**
+ * Render crossing overpass cutouts and horizontal bridges using compound SVG
+ * `<path>` batches (cutting ~2,800 DOM elements down to ~10–60 elements) while
+ * preserving exact pitch-adaptive sizing, solid/dashed parity, hover/legend
+ * dimming, and live node-drag hiding.
+ */
+function renderBatchedCrossingHalos(
+  container: HTMLElement,
+  graph: Graph,
+  crossings: CachedResolvedCrossing[],
+  canvasBg: string,
+  showGaps: boolean,
+  isOrthoScene: boolean,
+  filter: HaloRenderFilter = {},
+): void {
+  const svgRoot = container.querySelector("svg");
+  if (!svgRoot) return;
+  let haloLayer = svgRoot.querySelector<SVGGElement>('g[data-layout-kind="crossing-halos"]');
+
+  if (filter.hidden || !showGaps || !isOrthoScene || crossings.length === 0) {
+    if (haloLayer) haloLayer.remove();
+    return;
+  }
+
+  const view = graph.getView();
+  const scale = view.scale || 1;
+  const tr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  const svgOriginX = svgRoot.getBoundingClientRect().left;
+  // Match maxGraph SvgCanvas2D.format() & getCurrentStrokeWidth() (>= 1px clamp)
+  // so horizontal bridge strokes match the original wire thickness at every zoom.
+  const formatSvg = (v: number): number => Number.parseFloat(v.toFixed(2));
+  const maxGraphStrokeWidth = (worldSw: number): number =>
+    Math.max(1, Math.max(0.01, formatSvg(worldSw * scale)));
+  // Snap cutout X boundaries to exact physical device pixels so `under` (bg)
+  // and `over` (colored bridge) never conflate/anti-alias black seams into
+  // the horizontal wire on 1x, Retina 2x, or zoomed displays.
+  const snapDevFloor = (svgX: number): number =>
+    Math.floor((svgOriginX + svgX) * dpr) / dpr - svgOriginX;
+  const snapDevCeil = (svgX: number): number =>
+    Math.ceil((svgOriginX + svgX) * dpr) / dpr - svgOriginX;
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  if (!haloLayer) {
+    const firstNodeEl = svgRoot.querySelector('g[data-layout-kind="node"]');
+    const drawLayer = firstNodeEl?.parentNode ?? svgRoot.querySelector("g");
+    if (!drawLayer) return;
+    haloLayer = document.createElementNS(SVG_NS, "g");
+    haloLayer.setAttribute("data-layout-kind", "crossing-halos");
+    haloLayer.setAttribute("pointer-events", "none");
+
+    const edgeEls = svgRoot.querySelectorAll('g[data-layout-kind="edge"]');
+    const lastEdgeEl = edgeEls.length > 0 ? edgeEls[edgeEls.length - 1] : null;
+    if (lastEdgeEl && lastEdgeEl.parentNode === drawLayer) {
+      drawLayer.insertBefore(haloLayer, lastEdgeEl.nextSibling);
+    } else if (firstNodeEl && firstNodeEl.parentNode === drawLayer) {
+      drawLayer.insertBefore(haloLayer, firstNodeEl);
+    } else {
+      drawLayer.appendChild(haloLayer);
+    }
+  }
+
+  haloLayer.setAttribute("data-halo-tx", String(tr.x));
+  haloLayer.setAttribute("data-halo-ty", String(tr.y));
+  haloLayer.setAttribute("data-halo-scale", String(scale));
+  haloLayer.setAttribute("transform", "translate(0.5,0.5)");
+
+  const baseBreakGap = Math.max(1.5, 2.2 * scale);
+  const { excludeNodeIds, activeEdgeIds, activeLegendSpec } = filter;
+  const hasHighlight = Boolean(activeLegendSpec || (activeEdgeIds && activeEdgeIds.size > 0));
+
+  interface CrossingSpan {
+    x0: number;
+    x1: number;
+    sy: number;
+    underHalfH: number;
+    hSw: number;
+    hColor: string;
+    hDashed: boolean;
+    hDashPattern: string | undefined;
+  }
+
+  const activeSpansByRow = new Map<string, CrossingSpan[]>();
+  const dimmedSpansByRow = hasHighlight ? new Map<string, CrossingSpan[]>() : null;
+
+  for (let i = 0; i < crossings.length; i++) {
+    const c = crossings[i];
+    if (
+      excludeNodeIds &&
+      (excludeNodeIds.has(c.nodeIds[0]) ||
+        excludeNodeIds.has(c.nodeIds[1]) ||
+        excludeNodeIds.has(c.nodeIds[2]) ||
+        excludeNodeIds.has(c.nodeIds[3]))
+    ) {
+      continue;
+    }
+
+    const sx = (c.worldX + tr.x) * scale;
+    const sy = formatSvg((c.worldY + tr.y) * scale);
+    const hSw = maxGraphStrokeWidth(c.hStrokeWidth);
+    const vSw = maxGraphStrokeWidth(c.vStrokeWidth);
+    const minDxCss = c.minDxWorld * scale;
+    const minDyCss = c.minDyWorld * scale;
+
+    const pitchBreakLimit = Number.isFinite(minDyCss)
+      ? Math.max(0.75, minDyCss * 0.30 - hSw * 0.5)
+      : baseBreakGap;
+    const breakGap = Math.min(baseBreakGap, pitchBreakLimit);
+    const underHalfH = hSw * 0.5 + breakGap;
+
+    const rawHalfCutW = vSw * 0.5 + 1;
+    const pitchCutLimit = Number.isFinite(minDxCss)
+      ? Math.max(vSw * 0.5 + 0.25, minDxCss * 0.36)
+      : rawHalfCutW;
+    const halfCutW = Math.min(rawHalfCutW, pitchCutLimit);
+    const cutX0 = snapDevFloor(sx + 0.5 - halfCutW);
+    const cutX1 = snapDevCeil(sx + 0.5 + halfCutW);
+
+    let targetMap = activeSpansByRow;
+    if (dimmedSpansByRow) {
+      const isHighlighted = activeLegendSpec
+        ? c.specKeys.includes(activeLegendSpec)
+        : Boolean(activeEdgeIds?.has(c.hEdgeId));
+      if (!isHighlighted) targetMap = dimmedSpansByRow;
+    }
+
+    const rowKey = `${c.hEdgeId}\0${sy.toFixed(2)}`;
+    let row = targetMap.get(rowKey);
+    if (!row) {
+      row = [];
+      targetMap.set(rowKey, row);
+    }
+    row.push({
+      x0: cutX0,
+      x1: Math.max(cutX0 + 1 / dpr, cutX1),
+      sy,
+      underHalfH,
+      hSw,
+      hColor: c.hColor,
+      hDashed: c.hDashed,
+      hDashPattern: c.hDashPattern,
+    });
+  }
+
+  const emitBucket = (
+    rowsMap: Map<string, CrossingSpan[]>,
+    opacity: string | null,
+  ): SVGGElement | null => {
+    if (rowsMap.size === 0) return null;
+
+    const underParts: string[] = [];
+    const solidByStyle = new Map<string, { color: string; sw: string; parts: string[] }>();
+    const dashedByStyle = new Map<
+      string,
+      { color: string; sw: string; dash: string; lines: Array<[number, number, number]> }
+    >();
+
+    for (const row of rowsMap.values()) {
+      // Merge touching/overlapping device-pixel spans on the same horizontal wire
+      // so stroked bridges never double-blend anti-aliased top/bottom rows.
+      if (row.length > 1) row.sort((a, b) => a.x0 - b.x0);
+      const merged: CrossingSpan[] = [];
+      for (let k = 0; k < row.length; k++) {
+        const cur = row[k];
+        const prev = merged.length > 0 ? merged[merged.length - 1] : null;
+        if (prev && cur.x0 <= prev.x1 + 1e-4) {
+          prev.x1 = Math.max(prev.x1, cur.x1);
+          prev.underHalfH = Math.max(prev.underHalfH, cur.underHalfH);
+        } else {
+          merged.push({ ...cur });
+        }
+      }
+
+      for (let k = 0; k < merged.length; k++) {
+        const span = merged[k];
+        const localX0 = span.x0 - 0.5;
+        const localX1 = span.x1 - 0.5;
+        const localW = localX1 - localX0;
+
+        const lxStr = localX0.toFixed(3);
+        const lx1Str = localX1.toFixed(3);
+        const lwStr = localW.toFixed(3);
+        const uyStr = (span.sy - span.underHalfH).toFixed(2);
+        const uhStr = (span.underHalfH * 2).toFixed(2);
+        underParts.push(`M${lxStr} ${uyStr}h${lwStr}v${uhStr}h-${lwStr}Z`);
+
+        const swStr = String(span.hSw);
+        if (span.hDashed && span.hDashPattern) {
+          const dashStr = span.hDashPattern
+            .split(" ")
+            .map((v) => formatSvg(Number(v) * scale).toString())
+            .join(" ");
+          const key = `${span.hColor}\0${swStr}\0${dashStr}`;
+          let grp = dashedByStyle.get(key);
+          if (!grp) {
+            grp = { color: span.hColor, sw: swStr, dash: dashStr, lines: [] };
+            dashedByStyle.set(key, grp);
+          }
+          grp.lines.push([localX0, localX1, span.sy]);
+        } else {
+          // Paint solid overpass bridges with stroked horizontal segments matching
+          // maxGraph's exact stroke rasterizer (same stroke-width and y) so wire
+          // thickness stays completely uniform across every crossing.
+          const key = `${span.hColor}\0${swStr}`;
+          let grp = solidByStyle.get(key);
+          if (!grp) {
+            grp = { color: span.hColor, sw: swStr, parts: [] };
+            solidByStyle.set(key, grp);
+          }
+          grp.parts.push(`M${lxStr} ${span.sy}L${lx1Str} ${span.sy}`);
+        }
+      }
+    }
+
+    if (underParts.length === 0) return null;
+    const g = document.createElementNS(SVG_NS, "g");
+    if (opacity !== null) g.setAttribute("opacity", opacity);
+
+    const underPath = document.createElementNS(SVG_NS, "path");
+    underPath.setAttribute("d", underParts.join(""));
+    underPath.setAttribute("fill", canvasBg);
+    underPath.setAttribute("stroke", "none");
+    g.appendChild(underPath);
+
+    for (const grp of solidByStyle.values()) {
+      const overPath = document.createElementNS(SVG_NS, "path");
+      overPath.setAttribute("d", grp.parts.join(""));
+      overPath.setAttribute("fill", "none");
+      overPath.setAttribute("stroke", grp.color);
+      overPath.setAttribute("stroke-width", grp.sw);
+      overPath.setAttribute("stroke-linecap", "butt");
+      g.appendChild(overPath);
+    }
+
+    for (const grp of dashedByStyle.values()) {
+      const dg = document.createElementNS(SVG_NS, "g");
+      dg.setAttribute("stroke", grp.color);
+      dg.setAttribute("stroke-width", grp.sw);
+      dg.setAttribute("stroke-linecap", "butt");
+      dg.setAttribute("stroke-dasharray", grp.dash);
+      dg.setAttribute("fill", "none");
+      for (let k = 0; k < grp.lines.length; k++) {
+        const [x1, x2, y] = grp.lines[k];
+        const line = document.createElementNS(SVG_NS, "line");
+        line.setAttribute("x1", x1.toFixed(3));
+        line.setAttribute("y1", String(y));
+        line.setAttribute("x2", x2.toFixed(3));
+        line.setAttribute("y2", String(y));
+        dg.appendChild(line);
+      }
+      g.appendChild(dg);
+    }
+
+    return g;
+  };
+
+  const frag = document.createDocumentFragment();
+  // Paint dimmed crossings first so highlighted bridges always sit cleanly on top
+  if (dimmedSpansByRow) {
+    const dimG = emitBucket(dimmedSpansByRow, "0.08");
+    if (dimG) frag.appendChild(dimG);
+    const activeOpacity = activeLegendSpec ? "0.85" : "1";
+    const actG = emitBucket(activeSpansByRow, activeOpacity);
+    if (actG) frag.appendChild(actG);
+  } else {
+    const normG = emitBucket(activeSpansByRow, null);
+    if (normG) frag.appendChild(normG);
+  }
+
+  haloLayer.replaceChildren(frag);
+}
+
+function ConstrainedTopologyCanvasInner({
   viewKind,
   devices,
   connections,
@@ -856,10 +1247,32 @@ export function ConstrainedTopologyCanvas({
   const [committedResult, setCommittedResult] = useState<LayoutResult | null>(null);
   const [displayedScene, setDisplayedScene] = useState<LayoutResult | null>(null);
   const [orthoCrossingCount, setOrthoCrossingCount] = useState<number | null>(null);
-  const [hoveredCellId, setHoveredCellId] = useState<string | null>(null);
-  const [hoveredLegendSpec, setHoveredLegendSpec] = useState<string | null>(null);
   const [pinnedLegendSpec, setPinnedLegendSpec] = useState<string | null>(null);
+  const [isSolving, setIsSolving] = useState(false);
   const cellTooltipsRef = useRef<Map<string, string>>(new Map());
+
+  // Imperative hover/highlight state & pre-indexed SVG lookup maps (zero React re-renders on hover)
+  const hoveredCellIdRef = useRef<string | null>(null);
+  const hoveredLegendSpecRef = useRef<string | null>(null);
+  const pinnedLegendSpecRef = useRef<string | null>(null);
+  pinnedLegendSpecRef.current = pinnedLegendSpec;
+  const nodeElByIdRef = useRef<Map<string, SVGElement>>(new Map());
+  const edgeElByIdRef = useRef<Map<string, SVGElement>>(new Map());
+  const incidentEdgesByNodeRef = useRef<Map<string, string[]>>(new Map());
+  const edgeEndpointsByIdRef = useRef<Map<string, [string, string]>>(new Map());
+  const edgesBySpecRef = useRef<Map<string, string[]>>(new Map());
+  const highlightedElsRef = useRef<Set<SVGElement>>(new Set());
+
+  // Cached crossing geometry & canvas background for sub-millisecond halo updates
+  const cachedCrossingsSceneRef = useRef<LayoutResult | null>(null);
+  const cachedCrossingsRef = useRef<CachedResolvedCrossing[]>([]);
+  const canvasBgRef = useRef<string>("#020817");
+  const dragHaloFilterRef = useRef<{ excludeNodeIds?: Set<string> | null; hidden?: boolean }>({});
+
+  // Pre-routed orthogonal scene from worker/cache + monotonic worker request ID + zoom preview flush hook
+  const preRoutedOrthoRef = useRef<LayoutResult | null>(null);
+  const solveSeqRef = useRef<number>(0);
+  const flushPreviewTransformRef = useRef<(() => void) | null>(null);
 
   // Bounded Undo/Redo stacks covering node drags, manual edge waypoints, Redraft, and .drawio imports
   interface HistorySnapshot {
@@ -1103,13 +1516,15 @@ export function ConstrainedTopologyCanvas({
             targetId: first.toTailscaleId,
             directed: true,
             kind: "acl",
-            specKey: hasAll ? "*|*" : "bundle",
-            bundleSpecKeys: specKeys,
+            specKey: "bundle",
+            // Include "bundle" alongside every constituent rule key so hovering either
+            // "Multiple rules" OR any specific rule in the legend highlights this edge.
+            bundleSpecKeys: ["bundle", ...specKeys],
             bundleRuleCount: ordered.length,
             label,
             tooltip: `${sName} → ${tName} (${ordered.length} rules): ${specLabels.join(", ")}`,
-            color: hasAll ? UNRESTRICTED_ACL_COLOR : BUNDLED_MULTI_RULE_COLOR,
-            strokeWidth: 2.25,
+            color: BUNDLED_MULTI_RULE_COLOR,
+            strokeWidth: 2.4,
             dashed: false,
             arrowWidth: 9,
             arrowLength: 10,
@@ -1230,12 +1645,14 @@ export function ConstrainedTopologyCanvas({
     });
   }, []);
 
-  // Solve layout deterministically whenever input content, anchors, fontsReady,
-  // redraftSeq, or showEdgeLabels actually changes.
+  // Solve layout deterministically (via LRU cache or background Web Worker) whenever
+  // input content, anchors, fontsReady, redraftSeq, or showEdgeLabels changes.
   useEffect(() => {
     if (!fontsReady) return;
     if (inputGraph.nodes.length === 0) {
       lastSolvedKeyRef.current = null;
+      preRoutedOrthoRef.current = null;
+      setIsSolving(false);
       setCommittedResult(null);
       return;
     }
@@ -1249,14 +1666,40 @@ export function ConstrainedTopologyCanvas({
     );
     if (lastSolvedKeyRef.current === solveKey) return;
     lastSolvedKeyRef.current = solveKey;
-    const measurer = createBrowserTextMeasurer();
-    const res = solveLayout(inputGraph, {
-      measurer,
+
+    // Fast path: LRU scene cache hit (instant tab switch / mode toggle)
+    const cached = getCachedScene(solveKey);
+    if (cached) {
+      preRoutedOrthoRef.current = cached.routedBase;
+      setIsSolving(false);
+      setCommittedResult(cached.solved);
+      return;
+    }
+
+    const seq = ++solveSeqRef.current;
+    setIsSolving(true);
+    const cwEst = containerRef.current?.clientWidth || 1170;
+    const chEst = containerRef.current?.clientHeight || 860;
+    const wantOrthoLabels = showEdgeLabelsRef.current;
+
+    void solveLayoutAsync({
+      input: inputGraph,
       showEdgeLabels: solverLabels,
       runLocalRerouteCheck: inputGraph.edges.length <= 60,
       routingMode,
+      orthoShowEdgeLabels: wantOrthoLabels,
+      orthoLabelFontSize: 9.5,
+      viewportWidth: cwEst,
+      viewportHeight: chEst,
+      fontFamily: NODE_FONT_FAMILY,
+    }).then(({ solved, routed }) => {
+      if (solveSeqRef.current !== seq) return;
+      const labelKey = routed ? `${wantOrthoLabels ? 1 : 0}` : undefined;
+      putCachedScene(solveKey, solved, routed, labelKey);
+      preRoutedOrthoRef.current = routed;
+      setIsSolving(false);
+      setCommittedResult(solved);
     });
-    setCommittedResult(res);
   }, [inputGraph, fontsReady, showEdgeLabels, redraftSeq, routingMode, computeSolveKey]);
 
   // Reframe helper: centers bounds cleanly inside the visible viewport container
@@ -1284,6 +1727,137 @@ export function ConstrainedTopologyCanvas({
     [],
   );
 
+  // Imperative hover/legend path-isolation controller (zero React re-renders,
+  // zero querySelectorAll scans, zero Gecko-slow SVG filter blur surfaces).
+  const applyHighlightState = useCallback(() => {
+    const container = containerRef.current;
+    const graph = graphRef.current;
+    if (!container || !graph) return;
+    const svgRoot = container.querySelector("svg");
+    if (!svgRoot) return;
+
+    const activeLegendSpec = pinnedLegendSpecRef.current ?? hoveredLegendSpecRef.current;
+    const hoveredId = hoveredCellIdRef.current;
+
+    // Update diagnostics interactionState in place without rebuilding the DOM
+    const diag = (window as unknown as Record<string, unknown>).__LAYOUT_DIAGNOSTICS__ as
+      | { viewport?: { interactionState?: string } }
+      | undefined;
+    if (diag?.viewport) {
+      diag.viewport.interactionState = hoveredId ? `hover:${hoveredId}` : "idle";
+    }
+
+    // Clear previous highlighted classes in O(highlighted count)
+    const prevHighlighted = highlightedElsRef.current;
+    if (prevHighlighted.size > 0) {
+      prevHighlighted.forEach((el) => el.classList.remove("is-highlighted"));
+      prevHighlighted.clear();
+    }
+
+    const activeScene = displayedSceneRef.current ?? committedResultRef.current;
+    const isOrthoScene =
+      (activeScene?.routingMode ?? routingModeRef.current) === "orthogonal";
+    const dragFilter = dragHaloFilterRef.current;
+
+    if (!activeLegendSpec && !hoveredId) {
+      svgRoot.removeAttribute("data-highlight-mode");
+      renderBatchedCrossingHalos(
+        container,
+        graph,
+        cachedCrossingsRef.current,
+        canvasBgRef.current,
+        showCrossingGapsRef.current,
+        isOrthoScene,
+        dragFilter,
+      );
+      return;
+    }
+
+    const markEl = (el: SVGElement | undefined) => {
+      if (!el) return;
+      el.classList.add("is-highlighted");
+      prevHighlighted.add(el);
+    };
+
+    if (activeLegendSpec) {
+      svgRoot.setAttribute("data-highlight-mode", "legend");
+      const matchingEdges = edgesBySpecRef.current.get(activeLegendSpec) ?? [];
+      for (let i = 0; i < matchingEdges.length; i++) {
+        const eid = matchingEdges[i];
+        markEl(edgeElByIdRef.current.get(eid));
+        const ends = edgeEndpointsByIdRef.current.get(eid);
+        if (ends) {
+          markEl(nodeElByIdRef.current.get(ends[0]));
+          markEl(nodeElByIdRef.current.get(ends[1]));
+        }
+      }
+      renderBatchedCrossingHalos(
+        container,
+        graph,
+        cachedCrossingsRef.current,
+        canvasBgRef.current,
+        showCrossingGapsRef.current,
+        isOrthoScene,
+        { ...dragFilter, activeLegendSpec },
+      );
+      return;
+    }
+
+    // Hover-path isolation (node or edge hovered)
+    const isNodeHover = Boolean(hoveredId && nodeElByIdRef.current.has(hoveredId));
+    const hoveredEdgeEndpoints = !isNodeHover && hoveredId
+      ? edgeEndpointsByIdRef.current.get(hoveredId)
+      : undefined;
+
+    if (!isNodeHover && !hoveredEdgeEndpoints) {
+      svgRoot.removeAttribute("data-highlight-mode");
+      renderBatchedCrossingHalos(
+        container,
+        graph,
+        cachedCrossingsRef.current,
+        canvasBgRef.current,
+        showCrossingGapsRef.current,
+        isOrthoScene,
+        dragFilter,
+      );
+      return;
+    }
+
+    svgRoot.setAttribute("data-highlight-mode", "hover");
+    const activeEdgeIds = new Set<string>();
+    if (isNodeHover && hoveredId) {
+      markEl(nodeElByIdRef.current.get(hoveredId));
+      const incEdges = incidentEdgesByNodeRef.current.get(hoveredId) ?? [];
+      for (let i = 0; i < incEdges.length; i++) {
+        const eid = incEdges[i];
+        activeEdgeIds.add(eid);
+        markEl(edgeElByIdRef.current.get(eid));
+        const ends = edgeEndpointsByIdRef.current.get(eid);
+        if (ends) {
+          markEl(nodeElByIdRef.current.get(ends[0]));
+          markEl(nodeElByIdRef.current.get(ends[1]));
+        }
+      }
+    } else if (hoveredId && hoveredEdgeEndpoints) {
+      activeEdgeIds.add(hoveredId);
+      markEl(edgeElByIdRef.current.get(hoveredId));
+      markEl(nodeElByIdRef.current.get(hoveredEdgeEndpoints[0]));
+      markEl(nodeElByIdRef.current.get(hoveredEdgeEndpoints[1]));
+    }
+
+    renderBatchedCrossingHalos(
+      container,
+      graph,
+      cachedCrossingsRef.current,
+      canvasBgRef.current,
+      showCrossingGapsRef.current,
+      isOrthoScene,
+      { ...dragFilter, activeEdgeIds },
+    );
+  }, []);
+  const applyHighlightStateRef = useRef(applyHighlightState);
+  applyHighlightStateRef.current = applyHighlightState;
+
   // Publish Stage H diagnostics & stamp SVG DOM attributes (`data-layout-obj`)
   const publishDiagnostics = useCallback(
     (graph: Graph, res: LayoutResult) => {
@@ -1299,7 +1873,19 @@ export function ConstrainedTopologyCanvas({
         y: (p.y + tr.y) * scale,
       });
 
+      const svgRoot = container?.querySelector("svg") ?? null;
+      if (svgRoot && !svgRoot.classList.contains("topology-canvas-svg")) {
+        svgRoot.classList.add("topology-canvas-svg");
+      }
+
       // Stamp data-layout-obj on every rendered SVG cell group for the independent raster validator
+      // and build pre-indexed maps for O(degree) hover/legend highlighting.
+      const nodeElMap = new Map<string, SVGElement>();
+      const edgeElMap = new Map<string, SVGElement>();
+      const incidentMap = new Map<string, string[]>();
+      const endpointsMap = new Map<string, [string, string]>();
+      const specMap = new Map<string, string[]>();
+
       for (const n of res.nodes) {
         const cell = model.getCell(`node-${n.id}`);
         const st = cell ? view.getState(cell) : null;
@@ -1307,24 +1893,48 @@ export function ConstrainedTopologyCanvas({
         if (gEl) {
           gEl.setAttribute("data-layout-obj", n.id);
           gEl.setAttribute("data-layout-kind", "node");
+          nodeElMap.set(n.id, gEl);
         }
       }
       for (const e of res.edges) {
         const cell = model.getCell(`edge-${e.id}`);
         const st = cell ? view.getState(cell) : null;
         const gEl = st?.shape?.node as SVGElement | undefined;
+        const specs =
+          e.bundleSpecKeys && e.bundleSpecKeys.length > 0
+            ? e.bundleSpecKeys
+            : [e.specKey ?? e.kind];
         if (gEl) {
           gEl.setAttribute("data-layout-obj", e.id);
           gEl.setAttribute("data-layout-kind", "edge");
           gEl.setAttribute("data-source-id", e.sourceId);
           gEl.setAttribute("data-target-id", e.targetId);
           gEl.setAttribute("data-spec-key", e.specKey ?? e.kind);
-          gEl.setAttribute(
-            "data-bundle-specs",
-            e.bundleSpecKeys && e.bundleSpecKeys.length > 0
-              ? e.bundleSpecKeys.join(",")
-              : (e.specKey ?? e.kind),
-          );
+          gEl.setAttribute("data-bundle-specs", specs.join(","));
+          edgeElMap.set(e.id, gEl);
+        }
+        endpointsMap.set(e.id, [e.sourceId, e.targetId]);
+        let srcInc = incidentMap.get(e.sourceId);
+        if (!srcInc) {
+          srcInc = [];
+          incidentMap.set(e.sourceId, srcInc);
+        }
+        srcInc.push(e.id);
+        if (e.targetId !== e.sourceId) {
+          let tgtInc = incidentMap.get(e.targetId);
+          if (!tgtInc) {
+            tgtInc = [];
+            incidentMap.set(e.targetId, tgtInc);
+          }
+          tgtInc.push(e.id);
+        }
+        for (const sk of specs) {
+          let list = specMap.get(sk);
+          if (!list) {
+            list = [];
+            specMap.set(sk, list);
+          }
+          list.push(e.id);
         }
       }
       for (const x of res.validation.crossings) {
@@ -1337,136 +1947,29 @@ export function ConstrainedTopologyCanvas({
         }
       }
 
-      // Render crisp PCB-style overpass halos at 90° orthogonal crossings so
-      // horizontal wires visibly bridge over vertical wires (and scale with zoom).
+      nodeElByIdRef.current = nodeElMap;
+      edgeElByIdRef.current = edgeElMap;
+      incidentEdgesByNodeRef.current = incidentMap;
+      edgeEndpointsByIdRef.current = endpointsMap;
+      edgesBySpecRef.current = specMap;
+
+      // Resolve crossing geometry ONCE per routed scene, then render batched compound <path> halos
       if (container) {
-        const svgRoot = container.querySelector("svg");
-        const existingHaloGroup = svgRoot?.querySelector('g[data-layout-kind="crossing-halos"]');
-        if (existingHaloGroup) existingHaloGroup.remove();
-
         const isOrthoScene = (res.routingMode ?? routingModeRef.current) === "orthogonal";
-        if (svgRoot && isOrthoScene && showCrossingGapsRef.current && res.validation.crossings.length > 0) {
-          const edgeById = new Map(res.edges.map((e) => [e.id, e]));
-          const firstNodeEl = svgRoot.querySelector('g[data-layout-kind="node"]');
-          const drawLayer = firstNodeEl?.parentNode ?? svgRoot.querySelector("g");
-          if (drawLayer) {
-            const SVG_NS = "http://www.w3.org/2000/svg";
-            const haloLayer = document.createElementNS(SVG_NS, "g");
-            haloLayer.setAttribute("data-layout-kind", "crossing-halos");
-            haloLayer.setAttribute("pointer-events", "none");
-            // Match maxGraph's SvgCanvas2D translate(0.5,0.5) offset on edge <g>s
-            // so crossing bridge strokes align to the exact sub-pixel with edges.
-            haloLayer.setAttribute("transform", "translate(0.5,0.5)");
-
-            const bgRaw = getComputedStyle(container).backgroundColor;
-            const canvasBg =
-              bgRaw && bgRaw !== "rgba(0, 0, 0, 0)" && bgRaw !== "transparent"
-                ? bgRaw
-                : document.documentElement.classList.contains("dark")
-                  ? "#020817"
-                  : "#ffffff";
-
-            const isHorizontalAt = (edge: (typeof res.edges)[number], pt: Point2D): boolean => {
-              const pts = [edge.sourcePort.point, ...edge.waypoints, edge.targetPort.point];
-              for (let i = 1; i < pts.length; i++) {
-                const a = pts[i - 1];
-                const b = pts[i];
-                if (Math.abs(a.y - b.y) <= 0.6 && Math.abs((a.y + b.y) * 0.5 - pt.y) <= 1.2) {
-                  const lo = Math.min(a.x, b.x);
-                  const hi = Math.max(a.x, b.x);
-                  if (pt.x >= lo - 0.5 && pt.x <= hi + 0.5) return true;
-                }
-              }
-              return false;
-            };
-
-            const breakGap = Math.max(1.8, 2.2 * scale);
-
-            for (const x of res.validation.crossings) {
-              const e1 = edgeById.get(x.edgeIds[0]);
-              const e2 = edgeById.get(x.edgeIds[1]);
-              if (!e1 || !e2) continue;
-              const hEdge = isHorizontalAt(e1, x.point) ? e1 : isHorizontalAt(e2, x.point) ? e2 : null;
-              if (!hEdge) continue;
-              const vEdge = hEdge === e1 ? e2 : e1;
-
-              const sp = worldToSvg(x.point);
-              const hSw = hEdge.strokeWidth * scale;
-              const vSw = vEdge.strokeWidth * scale;
-              const underHalfH = hSw * 0.5 + breakGap;
-              // Snap cut/bridge X bounds to exact integer CSS pixels (accounting for
-              // translate(0.5,0.5)) so neither `under` nor `over` has fractional left/right
-              // anti-aliasing seams inside the horizontal line.
-              const cutX0 = Math.floor(sp.x + 0.5 - vSw * 0.5 - 1);
-              const cutX1 = Math.ceil(sp.x + 0.5 + vSw * 0.5 + 1);
-              const localX = cutX0 - 0.5;
-              const localW = Math.max(1, cutX1 - cutX0);
-
-              const g = document.createElementNS(SVG_NS, "g");
-              g.setAttribute("data-halo-edges", `${e1.id},${e2.id}`);
-              g.setAttribute("data-halo-h-edge", hEdge.id);
-              g.setAttribute("data-halo-nodes", `${e1.sourceId},${e1.targetId},${e2.sourceId},${e2.targetId}`);
-              const specList = [
-                ...(e1.bundleSpecKeys ?? [e1.specKey ?? e1.kind]),
-                ...(e2.bundleSpecKeys ?? [e2.specKey ?? e2.kind]),
-              ];
-              g.setAttribute("data-halo-specs", specList.join(","));
-
-              // Pixel-aligned vertical mask cleanly erasing only the vertical wire
-              // column with 100% coverage inside [cutX0, cutX1) and 0% outside.
-              const under = document.createElementNS(SVG_NS, "rect");
-              under.setAttribute("x", localX.toFixed(2));
-              under.setAttribute("y", (sp.y - underHalfH).toFixed(2));
-              under.setAttribute("width", localW.toFixed(2));
-              under.setAttribute("height", (underHalfH * 2).toFixed(2));
-              under.setAttribute("fill", canvasBg);
-              under.setAttribute("stroke", "none");
-
-              // Repaint horizontal wire inside the exact same integer X column
-              // [cutX0, cutX1) so adjacent pixels match the unbroken <path> seamlessly.
-              let over: SVGElement;
-              if (hEdge.dashed && hEdge.dashPattern) {
-                const overLine = document.createElementNS(SVG_NS, "line");
-                overLine.setAttribute("x1", localX.toFixed(2));
-                overLine.setAttribute("y1", sp.y.toFixed(2));
-                overLine.setAttribute("x2", (localX + localW).toFixed(2));
-                overLine.setAttribute("y2", sp.y.toFixed(2));
-                overLine.setAttribute("stroke", hEdge.color);
-                overLine.setAttribute("stroke-width", hSw.toFixed(2));
-                overLine.setAttribute("stroke-linecap", "butt");
-                const scaledDash = hEdge.dashPattern
-                  .split(" ")
-                  .map((v) => (Number(v) * scale).toFixed(2))
-                  .join(" ");
-                overLine.setAttribute("stroke-dasharray", scaledDash);
-                over = overLine;
-              } else {
-                const overRect = document.createElementNS(SVG_NS, "rect");
-                overRect.setAttribute("x", localX.toFixed(2));
-                overRect.setAttribute("y", (sp.y - hSw * 0.5).toFixed(2));
-                overRect.setAttribute("width", localW.toFixed(2));
-                overRect.setAttribute("height", hSw.toFixed(2));
-                overRect.setAttribute("fill", hEdge.color);
-                overRect.setAttribute("stroke", "none");
-                over = overRect;
-              }
-
-              g.appendChild(under);
-              g.appendChild(over);
-              haloLayer.appendChild(g);
-            }
-
-            const edgeEls = svgRoot.querySelectorAll('g[data-layout-kind="edge"]');
-            const lastEdgeEl = edgeEls.length > 0 ? edgeEls[edgeEls.length - 1] : null;
-            if (lastEdgeEl && lastEdgeEl.parentNode === drawLayer) {
-              drawLayer.insertBefore(haloLayer, lastEdgeEl.nextSibling);
-            } else if (firstNodeEl && firstNodeEl.parentNode === drawLayer) {
-              drawLayer.insertBefore(haloLayer, firstNodeEl);
-            } else {
-              drawLayer.appendChild(haloLayer);
-            }
-          }
+        if (cachedCrossingsSceneRef.current !== res) {
+          cachedCrossingsSceneRef.current = res;
+          cachedCrossingsRef.current = isOrthoScene ? resolveCrossingsForScene(res) : [];
         }
+        const bgRaw = getComputedStyle(container).backgroundColor;
+        canvasBgRef.current =
+          bgRaw && bgRaw !== "rgba(0, 0, 0, 0)" && bgRaw !== "transparent"
+            ? bgRaw
+            : document.documentElement.classList.contains("dark")
+              ? "#020817"
+              : "#ffffff";
+
+        // Re-apply active hover/legend/drag state (which renders batched crossing halos)
+        applyHighlightStateRef.current();
       }
 
       const crossingsScreen = res.validation.crossings.map((c) => {
@@ -1534,7 +2037,7 @@ export function ConstrainedTopologyCanvas({
           dpr,
           analyticZoomMin: zoomMin,
           validatedZoom: scale >= zoomMin,
-          interactionState: hoveredCellId ? `hover:${hoveredCellId}` : "idle",
+          interactionState: hoveredCellIdRef.current ? `hover:${hoveredCellIdRef.current}` : "idle",
         },
         nodeCount: res.nodes.length,
         edgeCount: res.edges.length,
@@ -1561,24 +2064,63 @@ export function ConstrainedTopologyCanvas({
         })),
       };
     },
-    [viewKind, hoveredCellId],
+    [viewKind],
   );
 
   // Render a LayoutResult atomically into maxGraph
   const renderResultToGraph = useCallback(
-    (graph: Graph, res: LayoutResult, reframe: boolean) => {
+    (graph: Graph, res: LayoutResult, reframe: boolean, preRoutedOrtho?: LayoutResult | null) => {
+      flushPreviewTransformRef.current?.();
       const parent = graph.getDefaultParent();
       const savedWaypoints = loadViewWaypoints(viewKind);
       const orthogonal = routingModeRef.current === "orthogonal";
+      const wantLabels = showEdgeLabelsRef.current;
       const labelMeasurer = createBrowserTextMeasurer(NODE_FONT_FAMILY);
-      // Orthogonal mode is a pure routing pass over the existing solved nodes
-      // and ports. The automatic solver output is never mutated.
-      const scene = orthogonal
-        ? applyOrthogonalRouting(res, {
-            showEdgeLabels,
+      // Estimate fit zoom so orthogonal edge labels scale cleanly above ~9 CSS px
+      // even when large graphs zoom out to fit the viewport.
+      const cwEst = containerRef.current?.clientWidth || 1170;
+      const chEst = containerRef.current?.clientHeight || 860;
+      const estZoom = Math.min(
+        1,
+        (cwEst - 48) / Math.max(1, res.bounds.width + 64),
+        (chEst - 48) / Math.max(1, res.bounds.height + 64),
+      );
+      const orthoLabelFont = orthogonal
+        ? Math.round(Math.min(12.5, Math.max(9.5, 9.5 / Math.max(0.74, estZoom))) * 2) / 2
+        : 9.5;
+      // Reuse pre-routed orthogonal geometry from worker/cache when available;
+      // toggling Labels only re-runs label placement instead of Stages 0–2E routing.
+      let scene: LayoutResult = res;
+      if (orthogonal) {
+        const candidate =
+          preRoutedOrtho &&
+          preRoutedOrtho.graphRevision === res.graphRevision &&
+          preRoutedOrtho.anchorRevision === res.anchorRevision
+            ? preRoutedOrtho
+            : preRoutedOrthoRef.current &&
+                preRoutedOrthoRef.current.graphRevision === res.graphRevision &&
+                preRoutedOrthoRef.current.anchorRevision === res.anchorRevision
+              ? preRoutedOrthoRef.current
+              : null;
+        if (candidate && candidate.routingMode === "orthogonal") {
+          const hasLabels = candidate.edges.some((e) => e.labelPlacement != null);
+          const needsLabelPass = wantLabels !== hasLabels;
+          scene = needsLabelPass
+            ? reapplyOrthogonalEdgeLabels(candidate, {
+                showEdgeLabels: wantLabels,
+                measureTextWidth: (text, fontSize) => labelMeasurer.measureWidth(text, fontSize, false),
+                labelFontSize: orthoLabelFont,
+              })
+            : candidate;
+        } else {
+          scene = applyOrthogonalRouting(res, {
+            showEdgeLabels: wantLabels,
             measureTextWidth: (text, fontSize) => labelMeasurer.measureWidth(text, fontSize, false),
-          })
-        : res;
+            labelFontSize: orthoLabelFont,
+          });
+        }
+        preRoutedOrthoRef.current = scene;
+      }
       displayedSceneRef.current = scene;
       setDisplayedScene(scene);
       if (orthogonal) {
@@ -1687,7 +2229,7 @@ export function ConstrainedTopologyCanvas({
               fontColor: isDarkTheme ? "#f1f5f9" : "#0f172a",
               labelBackgroundColor: isDarkTheme ? "#0f172a" : "#ffffff",
               labelBorderColor: orthogonal ? e.color : isDarkTheme ? "#334155" : "#cbd5e1",
-              fontSize: 9.5,
+              fontSize: orthogonal ? orthoLabelFont : 9.5,
             } as never,
           });
 
@@ -1711,6 +2253,11 @@ export function ConstrainedTopologyCanvas({
                 geo.relative = true;
                 geo.x = e.labelPlacement.relativePos;
                 geo.y = 0;
+                const ox = e.labelPlacement.offsetX ?? 0;
+                const oy = e.labelPlacement.offsetY ?? 0;
+                if (ox !== 0 || oy !== 0) {
+                  geo.offset = new Point(ox, oy);
+                }
               }
               graph.getDataModel().setGeometry(edgeCell, geo);
             }
@@ -1818,29 +2365,135 @@ export function ConstrainedTopologyCanvas({
     const MIN_ZOOM = 0.05;
     const MAX_ZOOM = 6.0;
 
-    // Shared atomic pointer-anchored zoom helper (used by wheel, trackpad
-    // pinch, touch pinch, and Safari gesture events).
-    const applyZoomAt = (factor: number, localX: number, localY: number) => {
-      if (!Number.isFinite(factor) || factor <= 0) return;
-      const view = graph.getView();
-      const s0 = view.scale || 1;
-      const s1 = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, s0 * factor));
-      if (Math.abs(s1 - s0) < 1e-6) return;
-      const tr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
-      const wx = localX / s0 - tr.x;
-      const wy = localY / s0 - tr.y;
-      view.scaleAndTranslate(s1, localX / s1 - wx, localY / s1 - wy);
-      setCurrentZoom(s1);
-      const cur = displayedSceneRef.current ?? committedResultRef.current;
-      if (cur) publishDiagnostics(graph, cur);
+    // Unified GPU-composited CSS transform preview for pan, wheel zoom, pinch zoom,
+    // and Safari gestures. Avoids per-frame maxGraph revalidate() & SVG path mutations;
+    // commits crisp vector coordinates once on pointerup / zoom idle / next pointerdown.
+    let previewState: {
+      active: boolean;
+      ratio: number;
+      tx: number;
+      ty: number;
+      baseScale: number;
+      baseTx: number;
+      baseTy: number;
+    } | null = null;
+    let previewRafId = 0;
+    let zoomCommitTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const getSvgRoot = () => container.querySelector<SVGSVGElement>("svg");
+
+    const applyPreviewCssNow = () => {
+      previewRafId = 0;
+      if (!previewState || !previewState.active) return;
+      const svgRoot = getSvgRoot();
+      if (!svgRoot) return;
+      svgRoot.style.overflow = "visible";
+      svgRoot.style.transformOrigin = "0 0";
+      svgRoot.style.willChange = "transform";
+      const { ratio, tx, ty } = previewState;
+      if (Math.abs(ratio - 1) < 1e-6) {
+        svgRoot.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`;
+      } else {
+        svgRoot.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${ratio.toFixed(6)})`;
+      }
     };
 
+    const schedulePreviewPaint = () => {
+      if (!previewRafId) {
+        previewRafId = requestAnimationFrame(applyPreviewCssNow);
+      }
+    };
+
+    const ensurePreviewStarted = () => {
+      if (previewState?.active) return previewState;
+      const view = graph.getView();
+      const tr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
+      previewState = {
+        active: true,
+        ratio: 1,
+        tx: 0,
+        ty: 0,
+        baseScale: view.scale || 1,
+        baseTx: tr.x,
+        baseTy: tr.y,
+      };
+      return previewState;
+    };
+
+    const commitPreviewTransform = (publishAfter = true): boolean => {
+      if (zoomCommitTimer !== null) {
+        clearTimeout(zoomCommitTimer);
+        zoomCommitTimer = null;
+      }
+      if (previewRafId) {
+        cancelAnimationFrame(previewRafId);
+        previewRafId = 0;
+      }
+      const st = previewState;
+      previewState = null;
+      const svgRoot = getSvgRoot();
+      if (svgRoot) {
+        svgRoot.style.transform = "";
+        svgRoot.style.willChange = "";
+        svgRoot.style.transformOrigin = "";
+      }
+      if (!st || !st.active) return false;
+      const moved =
+        Math.abs(st.ratio - 1) > 1e-5 || Math.abs(st.tx) > 0.25 || Math.abs(st.ty) > 0.25;
+      if (!moved) return false;
+
+      const view = graph.getView();
+      const s1 = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, st.baseScale * st.ratio));
+      const tx1 = st.baseTx + st.tx / s1;
+      const ty1 = st.baseTy + st.ty / s1;
+      if (Math.abs(s1 - st.baseScale) < 1e-6) {
+        view.setTranslate(tx1, ty1);
+      } else {
+        view.scaleAndTranslate(s1, tx1, ty1);
+        setCurrentZoom(s1);
+      }
+      if (publishAfter) {
+        const cur = displayedSceneRef.current ?? committedResultRef.current;
+        if (cur) publishDiagnostics(graph, cur);
+      }
+      return true;
+    };
+
+    flushPreviewTransformRef.current = () => {
+      commitPreviewTransform(true);
+    };
+
+    // Shared atomic pointer-anchored zoom helper (used by wheel, trackpad
+    // pinch, and Safari gesture events) using GPU preview + debounced vector commit.
+    const applyZoomAt = (factor: number, localX: number, localY: number) => {
+      if (!Number.isFinite(factor) || factor <= 0) return;
+      const st = ensurePreviewStarted();
+      const curScale = st.baseScale * st.ratio;
+      const nextScale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, curScale * factor));
+      if (Math.abs(nextScale - curScale) < 1e-6) return;
+      const actualFactor = nextScale / curScale;
+      st.tx = st.tx * actualFactor + localX * (1 - actualFactor);
+      st.ty = st.ty * actualFactor + localY * (1 - actualFactor);
+      st.ratio *= actualFactor;
+      schedulePreviewPaint();
+      if (zoomCommitTimer !== null) clearTimeout(zoomCommitTimer);
+      zoomCommitTimer = setTimeout(() => {
+        commitPreviewTransform(true);
+      }, 120);
+    };
+
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const ro =
       typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(() => {
-            graph.refresh();
-            const cur = displayedSceneRef.current ?? committedResultRef.current;
-            if (cur) publishDiagnostics(graph, cur);
+            if (resizeTimer !== null) clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(() => {
+              resizeTimer = null;
+              commitPreviewTransform(false);
+              graph.refresh();
+              const cur = displayedSceneRef.current ?? committedResultRef.current;
+              if (cur) publishDiagnostics(graph, cur);
+            }, 80);
           })
         : null;
     ro?.observe(container);
@@ -1866,14 +2519,121 @@ export function ConstrainedTopologyCanvas({
     };
     graph.addListener(InternalEvent.CLICK, clickHandler as never);
 
-    // Track hover for D6 interaction-state reporting & path isolation
+    // Keep crossing-gap overpass halos synced if anything calls view.setTranslate
+    // or view.scaleAndTranslate directly outside the GPU preview path.
+    const syncCrossingHalosTransform = () => {
+      const haloLayer = container.querySelector<SVGGElement>(
+        'g[data-layout-kind="crossing-halos"]',
+      );
+      if (!haloLayer) return;
+      const baseTx = Number(haloLayer.getAttribute("data-halo-tx"));
+      const baseTy = Number(haloLayer.getAttribute("data-halo-ty"));
+      const baseScale = Number(haloLayer.getAttribute("data-halo-scale"));
+      if (
+        !Number.isFinite(baseTx) ||
+        !Number.isFinite(baseTy) ||
+        !Number.isFinite(baseScale) ||
+        baseScale <= 0
+      ) {
+        return;
+      }
+      const view = graph.getView();
+      const curScale = view.scale || 1;
+      const curTr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
+      if (Math.abs(curScale - baseScale) < 1e-6) {
+        const shiftX = (curTr.x - baseTx) * baseScale;
+        const shiftY = (curTr.y - baseTy) * baseScale;
+        haloLayer.setAttribute(
+          "transform",
+          `translate(${(0.5 + shiftX).toFixed(2)},${(0.5 + shiftY).toFixed(2)})`,
+        );
+      } else {
+        const ratio = curScale / baseScale;
+        const txCss = 0.5 + (curTr.x - baseTx) * curScale;
+        const tyCss = 0.5 + (curTr.y - baseTy) * curScale;
+        haloLayer.setAttribute(
+          "transform",
+          `translate(${txCss.toFixed(2)},${tyCss.toFixed(2)}) scale(${ratio.toFixed(6)})`,
+        );
+      }
+    };
+    const graphView = graph.getView();
+    graphView.addListener(InternalEvent.TRANSLATE, syncCrossingHalosTransform);
+    graphView.addListener(InternalEvent.SCALE, syncCrossingHalosTransform);
+    graphView.addListener(InternalEvent.SCALE_AND_TRANSLATE, syncCrossingHalosTransform);
+
+    // Track dragged cell IDs during a pointer gesture & canvas panning state
+    let pointerDown = false;
+    let pointerDownX = 0;
+    let pointerDownY = 0;
+    let pointerDownHitId = "";
+    let halosHiddenForDrag = false;
+    let draggedNodeId: string | null = null;
+    let draggedEdgeIds = new Set<string>();
+    let panState: {
+      pointerId: number;
+      startX: number;
+      startY: number;
+      moved: boolean;
+    } | null = null;
+
+    const hideCrossingHalosForDrag = () => {
+      if (halosHiddenForDrag) return;
+      const movingNodeIds = new Set<string>();
+      if (pointerDownHitId.startsWith("node-")) {
+        movingNodeIds.add(pointerDownHitId.slice("node-".length));
+      }
+      for (const sel of graph.getSelectionCells() as Array<{ getId?: () => string | null }>) {
+        const sid = sel?.getId?.() ?? "";
+        if (sid.startsWith("node-")) {
+          movingNodeIds.add(sid.slice("node-".length));
+        }
+      }
+      if (movingNodeIds.size > 0 && !pointerDownHitId.startsWith("edge-")) {
+        dragHaloFilterRef.current = { excludeNodeIds: movingNodeIds };
+      } else {
+        dragHaloFilterRef.current = { hidden: true };
+      }
+      halosHiddenForDrag = true;
+      applyHighlightStateRef.current();
+    };
+
+    const restoreCrossingHalosAfterDrag = () => {
+      if (!halosHiddenForDrag) return;
+      halosHiddenForDrag = false;
+      dragHaloFilterRef.current = {};
+      applyHighlightStateRef.current();
+    };
+
+    // Imperative rAF-coalesced hover handler (zero React re-renders, zero halo rebuilds)
+    let hoverRafId = 0;
+    let pendingHoverTarget: Element | null = null;
+    const flushHover = () => {
+      hoverRafId = 0;
+      if (panState || pointerDown) return;
+      const obj =
+        pendingHoverTarget?.closest?.("[data-layout-obj]")?.getAttribute("data-layout-obj") ?? null;
+      if (hoveredCellIdRef.current === obj) return;
+      hoveredCellIdRef.current = obj;
+      applyHighlightStateRef.current();
+    };
     const onMouseMove = (e: MouseEvent) => {
-      const target = e.target as Element | null;
-      const obj = target?.closest?.("[data-layout-obj]")?.getAttribute("data-layout-obj") ?? null;
-      setHoveredCellId((prev) => (prev === obj ? prev : obj));
+      if (panState || pointerDown) return;
+      pendingHoverTarget = e.target as Element | null;
+      if (!hoverRafId) {
+        hoverRafId = requestAnimationFrame(flushHover);
+      }
     };
     const onMouseLeave = () => {
-      setHoveredCellId(null);
+      pendingHoverTarget = null;
+      if (hoverRafId) {
+        cancelAnimationFrame(hoverRafId);
+        hoverRafId = 0;
+      }
+      if (hoveredCellIdRef.current !== null) {
+        hoveredCellIdRef.current = null;
+        applyHighlightStateRef.current();
+      }
     };
     container.addEventListener("mousemove", onMouseMove);
     container.addEventListener("mouseleave", onMouseLeave);
@@ -1884,6 +2644,8 @@ export function ConstrainedTopologyCanvas({
       if (e.code === "Space" && !e.repeat) {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag !== "INPUT" && tag !== "TEXTAREA") spaceHeld = true;
+      } else if (e.key === "Escape") {
+        restoreCrossingHalosAfterDrag();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1891,22 +2653,6 @@ export function ConstrainedTopologyCanvas({
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-
-    // Track dragged cell IDs during a pointer gesture & canvas panning state
-    let pointerDown = false;
-    let pointerDownX = 0;
-    let pointerDownY = 0;
-    let draggedNodeId: string | null = null;
-    let draggedEdgeIds = new Set<string>();
-    let panState: {
-      pointerId: number;
-      startX: number;
-      startY: number;
-      startTx: number;
-      startTy: number;
-      scale: number;
-      moved: boolean;
-    } | null = null;
 
     const modelListener = (_s: unknown, evt: { getProperty: (k: string) => unknown }) => {
       if (!pointerDown || panState) return;
@@ -1937,6 +2683,10 @@ export function ConstrainedTopologyCanvas({
       // Multi-touch is handled by touchstart/touchmove
       if (e.pointerType === "touch" && !e.isPrimary) return;
 
+      // Flush any uncommitted wheel/pinch zoom preview synchronously before hit-testing
+      // so clicks, tooltips, node drags, and waypoint drags are always pixel-accurate.
+      commitPreviewTransform(true);
+
       const rect = container.getBoundingClientRect();
       const lx = e.clientX - rect.left;
       const ly = e.clientY - rect.top;
@@ -1962,15 +2712,11 @@ export function ConstrainedTopologyCanvas({
         (e.button === 0 && !isInteractiveCell && !isEdgeHandle);
 
       if (shouldPan) {
-        const view = graph.getView();
-        const tr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
+        ensurePreviewStarted();
         panState = {
           pointerId: e.pointerId,
           startX: e.clientX,
           startY: e.clientY,
-          startTx: tr.x,
-          startTy: tr.y,
-          scale: view.scale || 1,
           moved: false,
         };
         container.style.cursor = "grabbing";
@@ -1983,13 +2729,20 @@ export function ConstrainedTopologyCanvas({
       pointerDown = true;
       pointerDownX = e.clientX;
       pointerDownY = e.clientY;
+      pointerDownHitId = hitId;
+      halosHiddenForDrag = false;
+      dragHaloFilterRef.current = {};
       draggedNodeId = null;
       draggedEdgeIds = new Set();
     };
 
     const onPointerMove = (e: PointerEvent) => {
       if (pointerDown && !panState) {
-        if (Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY) > 4) {
+        const moveDist = Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY);
+        if (moveDist > 2) {
+          hideCrossingHalosForDrag();
+        }
+        if (moveDist > 4) {
           lastDragEndedAt = Date.now();
         }
         return;
@@ -1998,11 +2751,10 @@ export function ConstrainedTopologyCanvas({
       const dx = e.clientX - panState.startX;
       const dy = e.clientY - panState.startY;
       if (Math.hypot(dx, dy) > 2) panState.moved = true;
-      const view = graph.getView();
-      view.setTranslate(
-        panState.startTx + dx / panState.scale,
-        panState.startTy + dy / panState.scale,
-      );
+      const st = ensurePreviewStarted();
+      st.tx = dx;
+      st.ty = dy;
+      schedulePreviewPaint();
       e.preventDefault();
     };
 
@@ -2011,22 +2763,29 @@ export function ConstrainedTopologyCanvas({
         const didMove = panState.moved;
         panState = null;
         container.style.cursor = "grab";
-        if (didMove) {
+        const committed = commitPreviewTransform(true);
+        if (didMove || committed) {
           lastPanEndedAt = Date.now();
-          const cur = displayedSceneRef.current ?? committedResultRef.current;
-          if (cur) publishDiagnostics(graph, cur);
         }
         return;
       }
       if (!pointerDown) return;
       pointerDown = false;
+      const isCancel = e.type === "pointercancel";
       const movedNode = draggedNodeId;
       const movedEdges = new Set(draggedEdgeIds);
+      if (isCancel) {
+        restoreCrossingHalosAfterDrag();
+        return;
+      }
 
       setTimeout(() => {
         const g = graphRef.current;
         const curRes = committedResultRef.current;
-        if (!g || !curRes) return;
+        if (!g || !curRes) {
+          restoreCrossingHalosAfterDrag();
+          return;
+        }
 
         // Case A: Human dragged manual edge waypoints -> persist waypoints!
         if (movedEdges.size > 0 && !movedNode) {
@@ -2049,7 +2808,11 @@ export function ConstrainedTopologyCanvas({
             pushUndoSnapshotRef.current(curRes, "edge waypoint edit");
             saveViewWaypoints(viewKind, store);
             setStatusMessage("Saved custom edge waypoints.");
+            halosHiddenForDrag = false;
+            dragHaloFilterRef.current = {};
             publishDiagnostics(g, displayedSceneRef.current ?? curRes);
+          } else {
+            restoreCrossingHalosAfterDrag();
           }
           return;
         }
@@ -2059,28 +2822,21 @@ export function ConstrainedTopologyCanvas({
           const cell = g.getDataModel().getCell(`node-${movedNode}`);
           const geo = cell?.getGeometry();
           const prevNode = curRes.nodes.find((n) => n.id === movedNode);
-          if (!geo || !prevNode) return;
+          if (!geo || !prevNode) {
+            restoreCrossingHalosAfterDrag();
+            return;
+          }
           const dropCenter: Point2D = {
             x: geo.x + geo.width * 0.5,
             y: geo.y + geo.height * 0.5,
           };
           // Ignore trivial clicks (< 3px move)
           if (Math.hypot(dropCenter.x - prevNode.cx, dropCenter.y - prevNode.cy) < 3) {
+            restoreCrossingHalosAfterDrag();
             return;
           }
 
-          const nextResult = applyUserNodeMove(
-            inputGraphRef.current,
-            curRes,
-            movedNode,
-            dropCenter,
-            {
-              measurer: createBrowserTextMeasurer(),
-              showEdgeLabels,
-              routingMode: routingModeRef.current,
-            },
-          );
-
+          // Persist anchor immediately so reloads or rapid checks see it without delay
           pushUndoSnapshotRef.current(curRes, `move ${prevNode.label}`);
           const presentIds = new Set(inputGraphRef.current.nodes.map((n) => n.id));
           const saveRes = savePersistedAnchor(
@@ -2093,17 +2849,49 @@ export function ConstrainedTopologyCanvas({
             setStorageWarning(saveRes.warning);
           }
           const updatedAnchorRev = computeAnchorRevision(loadPersistedAnchors(viewKind).anchors);
-          lastSolvedKeyRef.current = computeSolveKey(
+          const activeMode = routingModeRef.current;
+          const activeLabels = showEdgeLabelsRef.current;
+          const solverLabels = activeMode === "orthogonal" ? false : activeLabels;
+          const nextSolveKey = computeSolveKey(
             inputGraphRef.current,
             updatedAnchorRev,
             redraftSeqRef.current,
-            showEdgeLabelsRef.current,
-            routingModeRef.current,
+            solverLabels,
+            activeMode,
           );
-          setStatusMessage(null);
-          setCommittedResult(nextResult);
-          renderResultToGraph(g, nextResult, false);
+          lastSolvedKeyRef.current = nextSolveKey;
+          const seq = ++solveSeqRef.current;
+          const cwEst = containerRef.current?.clientWidth || 1170;
+          const chEst = containerRef.current?.clientHeight || 860;
+
+          void applyUserNodeMoveAsync({
+            input: inputGraphRef.current,
+            currentResult: curRes,
+            movedNodeId: movedNode,
+            dropCenter,
+            showEdgeLabels: solverLabels,
+            routingMode: activeMode,
+            orthoShowEdgeLabels: activeLabels,
+            orthoLabelFontSize: 9.5,
+            viewportWidth: cwEst,
+            viewportHeight: chEst,
+            fontFamily: NODE_FONT_FAMILY,
+          }).then(({ solved, routed }) => {
+            if (solveSeqRef.current !== seq) return;
+            const liveGraph = graphRef.current;
+            if (!liveGraph) return;
+            putCachedScene(nextSolveKey, solved, routed, routed ? `${activeLabels ? 1 : 0}` : undefined);
+            preRoutedOrthoRef.current = routed;
+            setStatusMessage(null);
+            halosHiddenForDrag = false;
+            dragHaloFilterRef.current = {};
+            setCommittedResult(solved);
+            renderResultToGraph(liveGraph, solved, false, routed);
+          });
+          return;
         }
+
+        restoreCrossingHalosAfterDrag();
       }, 45);
     };
 
@@ -2129,7 +2917,7 @@ export function ConstrainedTopologyCanvas({
     };
     container.addEventListener("wheel", onWheel, { passive: false });
 
-    // Multitouch pinch-zoom & two-finger pan
+    // Multitouch pinch-zoom & two-finger pan (GPU-composited during gesture, committed on touchend)
     let pinch: { dist: number; cx: number; cy: number } | null = null;
     const localPt = (t: Touch): Point2D => {
       const r = container.getBoundingClientRect();
@@ -2147,6 +2935,7 @@ export function ConstrainedTopologyCanvas({
         cx: (a.x + b.x) / 2,
         cy: (a.y + b.y) / 2,
       };
+      ensurePreviewStarted();
     };
     const onTouchMove = (e: TouchEvent) => {
       if (e.touches.length !== 2) return;
@@ -2161,21 +2950,21 @@ export function ConstrainedTopologyCanvas({
         pinch = { dist: d, cx, cy };
         return;
       }
-      const view = graph.getView();
-      const s0 = view.scale || 1;
-      const t0 = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
-      const s1 = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, s0 * (d / pinch.dist)));
-      // Keep the world point under the old midpoint anchored under the new midpoint
-      const wx = pinch.cx / s0 - t0.x;
-      const wy = pinch.cy / s0 - t0.y;
-      view.scaleAndTranslate(s1, cx / s1 - wx, cy / s1 - wy);
-      setCurrentZoom(s1);
-      const cur = displayedSceneRef.current ?? committedResultRef.current;
-      if (cur) publishDiagnostics(graph, cur);
+      const st = ensurePreviewStarted();
+      const curScale = st.baseScale * st.ratio;
+      const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, curScale * (d / pinch.dist)));
+      const actualFactor = nextScale / curScale;
+      st.tx = (st.tx - pinch.cx) * actualFactor + cx;
+      st.ty = (st.ty - pinch.cy) * actualFactor + cy;
+      st.ratio *= actualFactor;
+      schedulePreviewPaint();
       pinch = { dist: d, cx, cy };
     };
     const onTouchEnd = (e: TouchEvent) => {
-      if (e.touches.length < 2) pinch = null;
+      if (e.touches.length < 2) {
+        pinch = null;
+        commitPreviewTransform(true);
+      }
     };
     container.addEventListener("touchstart", onTouchStart, { passive: false });
     container.addEventListener("touchmove", onTouchMove, { passive: false });
@@ -2202,12 +2991,18 @@ export function ConstrainedTopologyCanvas({
     const onGestureEnd = (e: Event) => {
       e.preventDefault();
       lastGestureScale = 1;
+      commitPreviewTransform(true);
     };
     container.addEventListener("gesturestart", onGestureStart, { passive: false } as AddEventListenerOptions);
     container.addEventListener("gesturechange", onGestureChange, { passive: false } as AddEventListenerOptions);
     container.addEventListener("gestureend", onGestureEnd, { passive: false } as AddEventListenerOptions);
 
     return () => {
+      flushPreviewTransformRef.current = null;
+      if (zoomCommitTimer !== null) clearTimeout(zoomCommitTimer);
+      if (resizeTimer !== null) clearTimeout(resizeTimer);
+      if (previewRafId) cancelAnimationFrame(previewRafId);
+      if (hoverRafId) cancelAnimationFrame(hoverRafId);
       container.removeEventListener("mousemove", onMouseMove);
       container.removeEventListener("mouseleave", onMouseLeave);
       window.removeEventListener("keydown", onKeyDown);
@@ -2224,6 +3019,7 @@ export function ConstrainedTopologyCanvas({
       container.removeEventListener("gesturestart", onGestureStart);
       container.removeEventListener("gesturechange", onGestureChange);
       container.removeEventListener("gestureend", onGestureEnd);
+      graphView.removeListener(syncCrossingHalosTransform);
       ro?.disconnect();
       graph.destroy();
       graphRef.current = null;
@@ -2231,24 +3027,28 @@ export function ConstrainedTopologyCanvas({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewKind]);
 
-  // Render committedResult into maxGraph whenever it updates
+  // Unified render effect: renders committedResult into maxGraph without duplicate
+  // passes when committedResult, routingMode, showEdgeLabels, or theme change.
   const lastFramedRevRef = useRef<string | null>(null);
+  const lastRenderedSigRef = useRef<string | null>(null);
   useEffect(() => {
     const graph = graphRef.current;
     if (!graph || !committedResult) return;
+    // If routingMode changed and the worker is still solving for the new mode, wait
+    // for the matching committedResult rather than double-rendering the stale one.
+    if (isSolving && committedResult.routingMode && committedResult.routingMode !== routingMode) {
+      return;
+    }
     const frameKey = `${committedResult.graphRevision}:${redraftSeq}`;
     const shouldReframe = lastFramedRevRef.current !== frameKey;
+    const renderSig = `${committedResult.graphRevision}|${committedResult.anchorRevision}|${redraftSeq}|${routingMode}|${showEdgeLabels ? 1 : 0}|${theme}`;
+    if (!shouldReframe && lastRenderedSigRef.current === renderSig && displayedSceneRef.current) {
+      return;
+    }
     lastFramedRevRef.current = frameKey;
-    renderResultToGraph(graph, committedResult, shouldReframe);
-  }, [committedResult, redraftSeq, renderResultToGraph]);
-
-  // Switching line style, toggling orthogonal edge labels, or changing theme
-  // only changes edge geometry/styling: re-render without re-solving or refitting.
-  useEffect(() => {
-    const graph = graphRef.current;
-    const result = committedResultRef.current;
-    if (graph && result) renderResultToGraph(graph, result, false);
-  }, [routingMode, showEdgeLabels, theme, renderResultToGraph]);
+    lastRenderedSigRef.current = renderSig;
+    renderResultToGraph(graph, committedResult, shouldReframe, preRoutedOrthoRef.current);
+  }, [committedResult, redraftSeq, routingMode, showEdgeLabels, theme, isSolving, renderResultToGraph]);
 
   // Keep both topology views in sync when they are mounted together.
   useEffect(() => {
@@ -2274,146 +3074,45 @@ export function ConstrainedTopologyCanvas({
     };
   }, []);
 
-  // Re-publish diagnostics & crossing-gap overlay on hover or crossing-gap toggle
+  // Re-render batched crossing halos when the Gaps toggle changes (no hover dependency!)
   useEffect(() => {
     const graph = graphRef.current;
     const active = displayedSceneRef.current ?? committedResult;
     if (graph && active) {
-      publishDiagnostics(graph, active);
+      applyHighlightState();
+      const diag = (window as unknown as Record<string, unknown>).__LAYOUT_DIAGNOSTICS__ as
+        | { showCrossingGaps?: boolean }
+        | undefined;
+      if (diag) diag.showCrossingGaps = showCrossingGaps;
     }
-  }, [hoveredCellId, showCrossingGaps, committedResult, publishDiagnostics]);
+  }, [showCrossingGaps, committedResult, applyHighlightState]);
 
   // Clear pinned legend filter if that spec disappears from the current view
   useEffect(() => {
     if (!pinnedLegendSpec) return;
-    if (!aclLegend.some((item) => item.specKey === pinnedLegendSpec)) {
+    if (pinnedLegendSpec !== "bundle" && !aclLegend.some((item) => item.specKey === pinnedLegendSpec)) {
       setPinnedLegendSpec(null);
     }
   }, [aclLegend, pinnedLegendSpec]);
 
-  // Highlight matching protocol/port edges when hovering or pinning a legend item,
-  // or isolate incident paths when hovering a node or edge.
-  const activeLegendSpec = pinnedLegendSpec ?? hoveredLegendSpec;
+  // Apply pinned legend highlight changes via the imperative controller
   useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-    const edgeGroups = container.querySelectorAll<SVGElement>('[data-layout-kind="edge"]');
-    const nodeGroups = container.querySelectorAll<SVGElement>('[data-layout-kind="node"]');
-    const haloGroups = container.querySelectorAll<SVGElement>('[data-halo-edges]');
+    pinnedLegendSpecRef.current = pinnedLegendSpec;
+    applyHighlightState();
+  }, [pinnedLegendSpec, applyHighlightState]);
 
-    // Reset all elements when nothing is highlighted
-    if (!activeLegendSpec && !hoveredCellId) {
-      edgeGroups.forEach((gEl) => {
-        gEl.style.opacity = "";
-        gEl.style.filter = "";
-      });
-      nodeGroups.forEach((gEl) => {
-        gEl.style.opacity = "";
-      });
-      haloGroups.forEach((gEl) => {
-        gEl.style.opacity = "";
-      });
-      return;
-    }
-
-    if (activeLegendSpec) {
-      const activeNodes = new Set<string>();
-      edgeGroups.forEach((gEl) => {
-        const bundleSpecs = (gEl.getAttribute("data-bundle-specs") ?? gEl.getAttribute("data-spec-key") ?? "").split(",");
-        if (bundleSpecs.includes(activeLegendSpec)) {
-          gEl.style.opacity = "1";
-          gEl.style.filter = "drop-shadow(0 0 2px currentColor)";
-          const sId = gEl.getAttribute("data-source-id");
-          const tId = gEl.getAttribute("data-target-id");
-          if (sId) activeNodes.add(sId);
-          if (tId) activeNodes.add(tId);
-        } else {
-          gEl.style.opacity = "0.14";
-          gEl.style.filter = "";
-        }
-      });
-      nodeGroups.forEach((gEl) => {
-        const nid = gEl.getAttribute("data-layout-obj") ?? "";
-        gEl.style.opacity = activeNodes.has(nid) ? "1" : "0.55";
-      });
-      haloGroups.forEach((gEl) => {
-        const specs = (gEl.getAttribute("data-halo-specs") ?? "").split(",");
-        gEl.style.opacity = specs.includes(activeLegendSpec) ? "0.85" : "0.08";
-      });
-      return;
-    }
-
-    // Hover-path isolation (node or edge hovered)
-    const activeScene = displayedSceneRef.current ?? committedResult;
-    const isNodeHover = Boolean(
-      hoveredCellId && activeScene?.nodes.some((n) => n.id === hoveredCellId),
-    );
-    const hoveredEdge = !isNodeHover && hoveredCellId
-      ? activeScene?.edges.find((e) => e.id === hoveredCellId) ?? null
-      : null;
-
-    if (!isNodeHover && !hoveredEdge) {
-      edgeGroups.forEach((gEl) => {
-        gEl.style.opacity = "";
-        gEl.style.filter = "";
-      });
-      nodeGroups.forEach((gEl) => {
-        gEl.style.opacity = "";
-      });
-      haloGroups.forEach((gEl) => {
-        gEl.style.opacity = "";
-      });
-      return;
-    }
-
-    const activeNodeIds = new Set<string>();
-    const activeEdgeIds = new Set<string>();
-
-    if (isNodeHover && hoveredCellId) {
-      activeNodeIds.add(hoveredCellId);
-      edgeGroups.forEach((gEl) => {
-        const eid = gEl.getAttribute("data-layout-obj") ?? "";
-        const sId = gEl.getAttribute("data-source-id") ?? "";
-        const tId = gEl.getAttribute("data-target-id") ?? "";
-        if (sId === hoveredCellId || tId === hoveredCellId) {
-          activeEdgeIds.add(eid);
-          if (sId) activeNodeIds.add(sId);
-          if (tId) activeNodeIds.add(tId);
-          gEl.style.opacity = "1";
-          gEl.style.filter = "drop-shadow(0 0 2px currentColor)";
-        } else {
-          gEl.style.opacity = "0.12";
-          gEl.style.filter = "";
-        }
-      });
-    } else if (hoveredEdge) {
-      activeEdgeIds.add(hoveredEdge.id);
-      activeNodeIds.add(hoveredEdge.sourceId);
-      activeNodeIds.add(hoveredEdge.targetId);
-      edgeGroups.forEach((gEl) => {
-        const eid = gEl.getAttribute("data-layout-obj") ?? "";
-        if (eid === hoveredEdge.id) {
-          gEl.style.opacity = "1";
-          gEl.style.filter = "drop-shadow(0 0 2.5px currentColor)";
-        } else {
-          gEl.style.opacity = "0.12";
-          gEl.style.filter = "";
-        }
-      });
-    }
-
-    nodeGroups.forEach((gEl) => {
-      const nid = gEl.getAttribute("data-layout-obj") ?? "";
-      gEl.style.opacity = activeNodeIds.has(nid) ? "1" : "0.45";
-    });
-    haloGroups.forEach((gEl) => {
-      const hEdge = gEl.getAttribute("data-halo-h-edge") ?? "";
-      gEl.style.opacity = activeEdgeIds.has(hEdge) ? "1" : "0.08";
-    });
-  }, [activeLegendSpec, hoveredCellId, displayedScene, committedResult]);
+  const setLegendHoverSpec = useCallback(
+    (specKey: string | null) => {
+      if (hoveredLegendSpecRef.current === specKey) return;
+      hoveredLegendSpecRef.current = specKey;
+      applyHighlightState();
+    },
+    [applyHighlightState],
+  );
 
   const zoomBy = useCallback(
     (factor: number) => {
+      flushPreviewTransformRef.current?.();
       const g = graphRef.current;
       const c = containerRef.current;
       if (!g || !c) return;
@@ -2438,6 +3137,7 @@ export function ConstrainedTopologyCanvas({
   const zoomOut = () => zoomBy(1 / 1.25);
 
   const fit = useCallback(() => {
+    flushPreviewTransformRef.current?.();
     const g = graphRef.current;
     const c = containerRef.current;
     if (g && c && committedResult) {
@@ -2455,6 +3155,7 @@ export function ConstrainedTopologyCanvas({
     pushUndoSnapshot(committedResultRef.current, "redraft");
     clearPersistedAnchors(viewKind);
     clearViewWaypoints(viewKind);
+    preRoutedOrthoRef.current = null;
     setStatusMessage("Layout redrafted from topology.");
     setStorageWarning(null);
     setAnchorVersion((v) => v + 1);
@@ -2478,9 +3179,10 @@ export function ConstrainedTopologyCanvas({
         routingModeRef.current,
       );
       setCommittedResult(snap.result);
+      preRoutedOrthoRef.current = null;
       const g = graphRef.current;
       if (g) {
-        renderResultToGraph(g, snap.result, false);
+        renderResultToGraph(g, snap.result, false, null);
       }
     },
     [viewKind, renderResultToGraph],
@@ -2597,15 +3299,27 @@ export function ConstrainedTopologyCanvas({
       : val.analyticZoomMinDpr1
     : 0.25;
   const isOverviewZoom = currentZoom + 1e-3 < zoomMin;
-  const isPending = !committedResult || committedResult.graphRevision !== inputGraph.graphRevision;
+  const isPending =
+    isSolving || !committedResult || committedResult.graphRevision !== inputGraph.graphRevision;
   const allCertified = val?.components.every((c) => c.certifiedMinimal) ?? false;
+  const hasNonPlanarComp = activeScene?.analysis.components.some((c) => !c.isPlanar) ?? false;
+  const bundledMultiRuleCount =
+    groupingMode === "bundled"
+      ? (activeScene?.edges.filter((e) => (e.bundleRuleCount ?? 1) >= 2).length ?? 0)
+      : 0;
+  const hasSelfLoopBadges = activeScene?.nodes.some((n) => n.selfLoopBadge != null) ?? false;
   const orthoHardViolationCount =
     routingMode === "orthogonal" && activeScene?.orthogonalMetrics
       ? activeScene.orthogonalMetrics.nonOrthoSegs +
         activeScene.orthogonalMetrics.selfIntersections +
         activeScene.orthogonalMetrics.hairpins +
         activeScene.orthogonalMetrics.collinearOverlaps +
-        activeScene.orthogonalMetrics.nodePenetrations
+        activeScene.orthogonalMetrics.nodePenetrations +
+        activeScene.orthogonalMetrics.samePairCrossings
+      : 0;
+  const orthoClearanceViolationCount =
+    routingMode === "orthogonal" && val
+      ? val.violations.filter((v) => v.rule === "H2" || v.rule === "H3").length
       : 0;
 
   return (
@@ -2641,16 +3355,38 @@ export function ConstrainedTopologyCanvas({
           value={groupingMode}
           onValueChange={(value) => changeGroupingMode(value as EdgeGroupingMode)}
         >
-          <SelectTrigger
-            className="h-8 w-[118px] text-xs"
-            aria-label="Edge grouping mode"
-            title="Show each protocol/port rule as a separate line, or bundle rules per device pair"
-          >
-            <SelectValue />
-          </SelectTrigger>
+          <Tooltip delayDuration={250}>
+            <TooltipTrigger asChild>
+              <SelectTrigger
+                className="h-8 w-[118px] text-xs"
+                aria-label="Edge grouping mode"
+              >
+                <SelectValue />
+              </SelectTrigger>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="z-[60] max-w-xs text-xs leading-snug">
+              {groupingMode === "bundled"
+                ? "Bundled pairs: collapse multiple rules between the same pair of nodes into a single summary line to reduce clutter."
+                : "All rules: show each permitted protocol/port rule as its own colored line between pairs."}
+            </TooltipContent>
+          </Tooltip>
           <SelectContent>
-            <SelectItem value="expanded">All rules</SelectItem>
-            <SelectItem value="bundled">Bundled pairs</SelectItem>
+            <Tooltip delayDuration={250}>
+              <TooltipTrigger asChild>
+                <SelectItem value="expanded">All rules</SelectItem>
+              </TooltipTrigger>
+              <TooltipContent side="right" className="z-[60] max-w-xs text-xs leading-snug">
+                Show each permitted protocol/port rule as its own colored line between pairs.
+              </TooltipContent>
+            </Tooltip>
+            <Tooltip delayDuration={250}>
+              <TooltipTrigger asChild>
+                <SelectItem value="bundled">Bundled pairs</SelectItem>
+              </TooltipTrigger>
+              <TooltipContent side="right" className="z-[60] max-w-xs text-xs leading-snug">
+                Collapse multiple rules between the same pair of nodes into a single summary line to reduce clutter.
+              </TooltipContent>
+            </Tooltip>
           </SelectContent>
         </Select>
         <Button
@@ -2682,44 +3418,68 @@ export function ConstrainedTopologyCanvas({
         <Button variant="outline" size="sm" className="px-2" onClick={fit} title="Fit diagram to view">
           <Maximize2 className="h-4 w-4" />
         </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          className="px-2"
-          onClick={exportDrawio}
-          title="Download as .drawio XML (opens in draw.io / diagrams.net)"
-        >
-          <Download className="h-4 w-4 mr-1" /> .drawio
-        </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          className="px-2"
-          onClick={() => fileRef.current?.click()}
-          title="Import a .drawio file"
-        >
-          <Upload className="h-4 w-4 mr-1" /> Import
-        </Button>
-        <Button
-          variant={showEdgeLabels ? "default" : "outline"}
-          size="sm"
-          className="px-2.5"
-          onClick={() => setShowEdgeLabels((v) => !v)}
-          title="Toggle non-overlapping per-edge rule labels (proto:ports)"
-        >
-          Labels
-        </Button>
+        <Tooltip delayDuration={250}>
+          <TooltipTrigger asChild>
+            <Button
+              variant="outline"
+              size="sm"
+              className="px-2"
+              onClick={exportDrawio}
+            >
+              <Download className="h-4 w-4 mr-1" /> .drawio
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="z-[60] max-w-xs text-xs leading-snug">
+            Export this diagram as a .drawio XML file you can open and edit in draw.io / diagrams.net.
+          </TooltipContent>
+        </Tooltip>
+        <Tooltip delayDuration={250}>
+          <TooltipTrigger asChild>
+            <Button
+              variant="outline"
+              size="sm"
+              className="px-2"
+              onClick={() => fileRef.current?.click()}
+            >
+              <Upload className="h-4 w-4 mr-1" /> Import
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="z-[60] max-w-xs text-xs leading-snug">
+            Import a .drawio or .xml diagram file to load its layout onto the canvas.
+          </TooltipContent>
+        </Tooltip>
+        <Tooltip delayDuration={250}>
+          <TooltipTrigger asChild>
+            <Button
+              variant={showEdgeLabels ? "default" : "outline"}
+              size="sm"
+              className="px-2.5"
+              onClick={() => setShowEdgeLabels((v) => !v)}
+            >
+              Labels
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="z-[60] max-w-xs text-xs leading-snug">
+            Show or hide non-overlapping rule labels (protocol and ports) along connection lines.
+          </TooltipContent>
+        </Tooltip>
         {routingMode === "orthogonal" && (
-          <Button
-            variant={showCrossingGaps ? "default" : "outline"}
-            size="sm"
-            className="px-2.5"
-            aria-pressed={showCrossingGaps}
-            onClick={toggleCrossingGaps}
-            title="Toggle background overpass gaps at 90° line crossings"
-          >
-            Gaps
-          </Button>
+          <Tooltip delayDuration={250}>
+            <TooltipTrigger asChild>
+              <Button
+                variant={showCrossingGaps ? "default" : "outline"}
+                size="sm"
+                className="px-2.5"
+                aria-pressed={showCrossingGaps}
+                onClick={toggleCrossingGaps}
+              >
+                Gaps
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="z-[60] max-w-xs text-xs leading-snug">
+              Show or hide overpass cutout gaps where 90° orthogonal lines cross each other.
+            </TooltipContent>
+          </Tooltip>
         )}
         <input
           ref={fileRef}
@@ -2752,9 +3512,14 @@ export function ConstrainedTopologyCanvas({
             <Badge variant="outline" className="gap-1.5 border-amber-500/50 text-amber-700 dark:text-amber-300 font-normal">
               <Info className="h-3.5 w-3.5" />
               <span>
-                Non-planar · {val.crossings.length} crossing
+                {hasNonPlanarComp ? "Non-planar" : "Planar"} · {val.crossings.length} crossing
                 {val.crossings.length === 1 ? "" : "s"} (
-                {allCertified ? "certified minimal" : "locally minimal"})
+                {allCertified
+                  ? "certified minimal"
+                  : hasNonPlanarComp
+                    ? "locally minimal"
+                    : "avoidable"}
+                )
                 {isOverviewZoom ? " · Overview (not pixel-validated)" : ""}
               </span>
             </Badge>
@@ -2774,13 +3539,24 @@ export function ConstrainedTopologyCanvas({
             </Badge>
           ) : routingMode === "orthogonal" &&
             orthoHardViolationCount === 0 &&
-            committedResult?.analysis.components.some((c) => !c.isPlanar) ? (
-            <Badge variant="outline" className="gap-1.5 border-amber-500/50 text-amber-700 dark:text-amber-300 font-normal">
+            hasNonPlanarComp ? (
+            <Badge
+              variant="outline"
+              className="gap-1.5 border-amber-500/50 text-amber-700 dark:text-amber-300 font-normal"
+              title={
+                orthoClearanceViolationCount > 0
+                  ? `${orthoClearanceViolationCount} parallel/node clearance warning(s) below H2/H3 threshold`
+                  : undefined
+              }
+            >
               <Info className="h-3.5 w-3.5" />
               <span>
                 Non-planar
                 {orthoCrossingCount !== null
                   ? ` · ${orthoCrossingCount} crossing${orthoCrossingCount === 1 ? "" : "s"}`
+                  : ""}
+                {orthoClearanceViolationCount > 0
+                  ? ` · ${orthoClearanceViolationCount} tight`
                   : ""}
               </span>
             </Badge>
@@ -2843,8 +3619,8 @@ export function ConstrainedTopologyCanvas({
                   key={spec.specKey}
                   type="button"
                   data-legend-spec={spec.specKey}
-                  onMouseEnter={() => setHoveredLegendSpec(spec.specKey)}
-                  onMouseLeave={() => setHoveredLegendSpec(null)}
+                  onMouseEnter={() => setLegendHoverSpec(spec.specKey)}
+                  onMouseLeave={() => setLegendHoverSpec(null)}
                   onClick={() =>
                     setPinnedLegendSpec((prev) => (prev === spec.specKey ? null : spec.specKey))
                   }
@@ -2869,6 +3645,34 @@ export function ConstrainedTopologyCanvas({
                 </button>
               );
             })}
+            {bundledMultiRuleCount > 0 && (
+              <button
+                type="button"
+                data-legend-spec="bundle"
+                onMouseEnter={() => setLegendHoverSpec("bundle")}
+                onMouseLeave={() => setLegendHoverSpec(null)}
+                onClick={() =>
+                  setPinnedLegendSpec((prev) => (prev === "bundle" ? null : "bundle"))
+                }
+                className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 transition-colors hover:bg-muted/60 ${
+                  pinnedLegendSpec === "bundle" ? "bg-muted text-foreground ring-1 ring-border font-medium" : ""
+                }`}
+                title={`Hover or click to highlight bundled multi-rule connections (${bundledMultiRuleCount})`}
+              >
+                <svg width="26" height="10" viewBox="0 0 26 10" aria-hidden="true" className="shrink-0">
+                  <line
+                    x1="1"
+                    y1="5"
+                    x2="19"
+                    y2="5"
+                    stroke={BUNDLED_MULTI_RULE_COLOR}
+                    strokeWidth={2.6}
+                  />
+                  <polygon points="25,5 18,2 18,8" fill={BUNDLED_MULTI_RULE_COLOR} />
+                </svg>
+                <span>Multiple rules ({bundledMultiRuleCount})</span>
+              </button>
+            )}
             {pinnedLegendSpec && (
               <button
                 type="button"
@@ -2879,6 +3683,15 @@ export function ConstrainedTopologyCanvas({
               </button>
             )}
           </>
+        )}
+        {hasSelfLoopBadges && (
+          <span
+            className="inline-flex items-center gap-1 ml-1 text-muted-foreground"
+            title="In-box circular arrow indicates permitted self-access; icon color matches the rule"
+          >
+            <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>Self-access</span>
+          </span>
         )}
         {routingMode !== "orthogonal" && val && val.crossings.length > 0 && (
           <span className="flex items-center gap-1 ml-1">
@@ -2901,3 +3714,5 @@ export function ConstrainedTopologyCanvas({
     </div>
   );
 }
+
+export const ConstrainedTopologyCanvas = memo(ConstrainedTopologyCanvasInner);

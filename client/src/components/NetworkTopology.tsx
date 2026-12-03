@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { Device, Connection, AclLink } from "@shared/schema";
 import { ConstrainedTopologyCanvas } from "./ConstrainedTopologyCanvas";
 import type { ViewKind } from "@/lib/layoutEngine";
@@ -38,7 +39,7 @@ export interface NetworkTopologyProps {
   nodeLoops?: Map<number, NodeLoopLine[]>;
 }
 
-export function NetworkTopology({
+export const NetworkTopology = memo(function NetworkTopology({
   viewKind = "network",
   devices,
   connections,
@@ -62,4 +63,4 @@ export function NetworkTopology({
       nodeLoops={nodeLoops}
     />
   );
-}
+});

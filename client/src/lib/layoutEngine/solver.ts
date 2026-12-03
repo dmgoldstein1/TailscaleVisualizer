@@ -73,16 +73,87 @@ export const fallbackTextMeasurer: TextMeasurer = {
   },
 };
 
-/** Create a browser font-loaded Canvas2D measurer (falls back cleanly in SSR/Node). */
+let sharedMeasureCtx: CanvasRenderingContext2D | null = null;
+let sharedMeasureLastFont = "";
+const sharedMeasureCache = new Map<string, number>();
+const SHARED_MEASURE_CACHE_LIMIT = 8192;
+
+function getSharedMeasureContext(): CanvasRenderingContext2D | null {
+  if (typeof document === "undefined") return null;
+  if (!sharedMeasureCtx) {
+    const canvas = document.createElement("canvas");
+    sharedMeasureCtx = canvas.getContext("2d");
+  }
+  return sharedMeasureCtx;
+}
+
+/** Create a browser font-loaded Canvas2D measurer with singleton context & width cache. */
 export function createBrowserTextMeasurer(fontFamily = "Inter, system-ui, sans-serif"): TextMeasurer {
-  if (typeof document === "undefined") return fallbackTextMeasurer;
-  const canvas = document.createElement("canvas");
-  const ctx = canvas.getContext("2d");
+  const ctx = getSharedMeasureContext();
   if (!ctx) return fallbackTextMeasurer;
   return {
     measureWidth(text: string, fontPx: number, bold = false): number {
-      ctx.font = `${bold ? "600 " : ""}${fontPx}px ${fontFamily}`;
-      return Math.ceil(ctx.measureText(text).width);
+      const fontSpec = `${bold ? "600 " : ""}${fontPx}px ${fontFamily}`;
+      const cacheKey = `${fontSpec}\0${text}`;
+      const cached = sharedMeasureCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+      if (sharedMeasureLastFont !== fontSpec) {
+        ctx.font = fontSpec;
+        sharedMeasureLastFont = fontSpec;
+      }
+      const w = Math.ceil(ctx.measureText(text).width);
+      if (sharedMeasureCache.size >= SHARED_MEASURE_CACHE_LIMIT) {
+        sharedMeasureCache.clear();
+      }
+      sharedMeasureCache.set(cacheKey, w);
+      return w;
+    },
+  };
+}
+
+/**
+ * Pre-measure all unique node/edge strings on the main thread (where web fonts
+ * like Inter are loaded) so a Web Worker can reuse exact browser font metrics.
+ */
+export function premeasureGraphTexts(
+  input: LayoutInputGraph,
+  fontFamily = "Inter, system-ui, sans-serif",
+  extraFontSizes: number[] = [],
+): Record<string, number> {
+  const measurer = createBrowserTextMeasurer(fontFamily);
+  const widths: Record<string, number> = {};
+  const uniqueStrings = new Set<string>();
+  for (const n of input.nodes) {
+    if (n.label) uniqueStrings.add(n.label);
+    if (n.sublabel) uniqueStrings.add(n.sublabel);
+  }
+  for (const e of input.edges) {
+    if (e.label) uniqueStrings.add(e.label);
+  }
+  // Measure at standard solver/label sizes plus 12px reference (regular & bold)
+  const sizes = new Set<number>([9.5, 10, 10.5, 11, 11.5, 12, 12.5, 13, ...extraFontSizes]);
+  for (const text of uniqueStrings) {
+    for (const sz of sizes) {
+      widths[`0|${sz}|${text}`] = measurer.measureWidth(text, sz, false);
+      widths[`1|${sz}|${text}`] = measurer.measureWidth(text, sz, true);
+    }
+  }
+  return widths;
+}
+
+/** Build a deterministic TextMeasurer inside a Web Worker from pre-measured widths. */
+export function createSerializedTextMeasurer(widths: Record<string, number>): TextMeasurer {
+  return {
+    measureWidth(text: string, fontPx: number, bold = false): number {
+      const b = bold ? "1" : "0";
+      const exact = widths[`${b}|${fontPx}|${text}`];
+      if (exact !== undefined) return exact;
+      // Scale proportionally from 12px reference if an unlisted intermediate size is requested
+      const ref12 = widths[`${b}|12|${text}`];
+      if (ref12 !== undefined) {
+        return Math.ceil((ref12 * fontPx) / 12);
+      }
+      return fallbackTextMeasurer.measureWidth(text, fontPx, bold);
     },
   };
 }
@@ -1994,11 +2065,14 @@ function allocateSizingAndPorts(
     if (options.orthogonalPortPitch) {
       // Orthogonal edges exit strictly at 90°, so exact H2 separation (without the
       // 1.45x diagonal projection factor) keeps high-degree boxes compact and legible.
-      const ownH2 = 3 * maxSw + prev.paintedHalfWidth + cur.paintedHalfWidth + 1.0;
-      const oppH2 = 3 * maxSw + prev.oppPaintedHalfWidth + cur.oppPaintedHalfWidth + 0.9;
+      const ownH2 = 3 * maxSw + prev.paintedHalfWidth + cur.paintedHalfWidth + 0.8;
+      const oppH2 = 3 * maxSw + prev.oppPaintedHalfWidth + cur.oppPaintedHalfWidth + 0.6;
+      const busyFace = listLen >= 10;
+      const effectiveOpp = busyFace ? Math.min(10.5, oppH2) : oppH2;
+      const baseFloor = busyFace ? 10.0 : 11.5;
       const bundleBonus =
-        listLen >= 4 && prev.otherNodeId !== cur.otherNodeId ? 4.0 : 0;
-      return Math.max(12.0, ownH2, oppH2) + bundleBonus;
+        listLen >= 4 && prev.otherNodeId !== cur.otherNodeId ? (busyFace ? 2.5 : 3.5) : 0;
+      return Math.max(baseFloor, ownH2, effectiveOpp) + bundleBonus;
     }
     const diagSep =
       DIAG_FACTOR * (3 * maxSw + prev.paintedHalfWidth + cur.paintedHalfWidth) +
@@ -3905,7 +3979,7 @@ function compactPlanarPlacement(
       centers.set(id, p);
     }
   }
-  repackIsolatedStrip(centers, sizes, analysis, 26, 16);
+  repackIsolatedStrip(centers, sizes, analysis, 50, 16);
 
   // Normalize top-left origin to (40, 40)
   let minX = Infinity;
@@ -4048,7 +4122,7 @@ function packComponents(
     }
     if (curRow.length > 0) rows.push(curRow);
 
-    let iy = nonIsolated.length > 0 ? curY + rowH + Math.min(32, compMargin) : 40;
+    let iy = nonIsolated.length > 0 ? curY + rowH + Math.max(50, compMargin) : 40;
     for (const row of rows) {
       const rowW =
         row.reduce((s, it) => s + it.w, 0) + isoGapX * Math.max(0, row.length - 1);
@@ -4776,10 +4850,10 @@ function solveCompactOrthogonalNonPlanar(
       dualTierMesh ? 240 : 135,
     ) + lblBonus;
   const brokerGapY =
-    clamp(44 + (eCoreBroker + eCoreBottom * 0.5) * 2.7, 62, coreIds.length >= 3 ? 175 : 145) + lblBonus;
+    clamp(48 + (eCoreBroker + eCoreBottom * 0.55) * 3.0, 68, coreIds.length >= 3 ? 205 : 165) + lblBonus;
   const downGapX = clamp(24 + (eBrokerDown + eCoreBottom) * 0.65, 28, 52) + lblBonus;
   const downGapY =
-    clamp(52 + (eBrokerDown + eCoreBottom) * 3.2, 76, coreIds.length >= 3 ? 185 : 155) + lblBonus;
+    clamp(56 + (eBrokerDown + eCoreBottom) * 3.4, 80, coreIds.length >= 3 ? 205 : 165) + lblBonus;
   const topGapX = clamp(36 + eCoreTop * 3.8, 46, 92) + lblBonus;
   const topGapY = clamp(40 + eCoreTop * 4.5, 52, 112) + lblBonus;
   const sideGapX = clamp(36 + eCoreSide * 5.5, 48, 110) + lblBonus;

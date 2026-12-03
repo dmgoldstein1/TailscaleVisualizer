@@ -32,23 +32,26 @@ export interface AclSpecVisual {
 /**
  * High-contrast 14-color categorical palette for specific port/protocol rules
  * (in addition to dedicated blue for All traffic and purple for Tailscale SSH,
- * yielding 16 distinct solid colors before any color ever repeats).
+ * yielding 16 distinct colors before any color ever repeats).
+ * Ordered via farthest-point CIE-Lab sampling against `#3b82f6` and `#a855f7`
+ * with strong luminance contrast on both dark (`#070d19`) and light (`#ffffff`)
+ * canvases (every pair among the first 7 active specs achieves CIE76 ΔE >= 47.6).
  */
 export const SPECIFIC_ACL_PALETTE = [
-  "#06b6d4", // cyan
-  "#f97316", // orange
-  "#ec4899", // pink / magenta
-  "#10b981", // emerald
-  "#eab308", // amber-gold
-  "#f43f5e", // rose / crimson
-  "#a3e635", // lime
-  "#2dd4bf", // teal / mint
-  "#38bdf8", // sky
-  "#fb923c", // tangerine
-  "#d946ef", // fuchsia
+  "#84cc16", // chartreuse lime
+  "#ef4444", // vivid red
+  "#14b8a6", // deep teal
+  "#f59e0b", // amber-gold
+  "#ec4899", // hot magenta
+  "#15803d", // forest green
+  "#0ea5e9", // sky blue
+  "#b45309", // burnt ochre
+  "#22c55e", // bright green
+  "#fb7185", // coral rose
   "#facc15", // yellow
-  "#fb7185", // coral
-  "#818cf8", // indigo (kept in overflow to avoid confusion with #3b82f6 All traffic)
+  "#d946ef", // fuchsia
+  "#06b6d4", // cyan
+  "#818cf8", // indigo (overflow)
 ] as const;
 
 export const UNRESTRICTED_ACL_COLOR = "#3b82f6";
@@ -201,13 +204,18 @@ export function buildAclSpecVisuals(
       const tierIdx = Math.floor(specificIdx / SPECIFIC_ACL_PALETTE.length);
       const tier = STYLE_TIERS[tierIdx % STYLE_TIERS.length];
       const isPortRule = ports !== "*";
+      // Give protocol-wide rules (e.g. All ICMP, All SCTP, All UDP) a distinct
+      // dashed stroke so they stand apart from numbered-port rules by both hue
+      // and pattern (improves legibility and colorblind accessibility).
+      const isDashed = !isPortRule ? true : tier.dashed;
+      const dashPattern = !isPortRule ? (tier.dashPattern ?? "6 3") : tier.dashPattern;
       visual = {
         specKey: key,
         label: formatAclSpecLabel(key),
         color: SPECIFIC_ACL_PALETTE[paletteIdx],
         strokeWidth: tier.strokeWidth,
-        dashed: tier.dashed,
-        ...(tier.dashPattern ? { dashPattern: tier.dashPattern } : {}),
+        dashed: isDashed,
+        ...(dashPattern ? { dashPattern } : {}),
         category: isPortRule ? "ports" : "protocol",
         count,
       };

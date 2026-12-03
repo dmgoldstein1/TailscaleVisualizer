@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { Suspense, lazy, useState, useEffect, useCallback, useMemo } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Bell, Sun, Moon, Network, RefreshCw, Settings, ChartColumn, ChevronRight, ShieldCheck, Tags, PanelLeftOpen } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
@@ -16,10 +16,6 @@ import {
 import { NetworkTopology } from "@/components/NetworkTopology";
 import { TagTopology } from "@/components/TagTopology";
 import { Sidebar } from "@/components/Sidebar";
-import { DeviceModal } from "@/components/DeviceModal";
-import { DeviceChart } from "@/components/DeviceChart";
-import { TailscaleSettingsDialog } from "@/components/TailscaleSettingsDialog";
-import { PolicyPanel } from "@/components/PolicyPanel";
 import type { TailscaleConfigStatus } from "@/components/TailscaleSettingsDialog";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { useTheme } from "@/components/ThemeProvider";
@@ -35,11 +31,31 @@ import {
   filterConnections,
 } from "@/lib/nodeFilters";
 import type {
+  AclLink,
   Device,
   NetworkTopology as NetworkTopologyType,
   AclState,
   PolicyState,
 } from "@shared/schema";
+
+const DeviceModal = lazy(() =>
+  import("@/components/DeviceModal").then((m) => ({ default: m.DeviceModal })),
+);
+const DeviceChart = lazy(() =>
+  import("@/components/DeviceChart").then((m) => ({ default: m.DeviceChart })),
+);
+const TailscaleSettingsDialog = lazy(() =>
+  import("@/components/TailscaleSettingsDialog").then((m) => ({
+    default: m.TailscaleSettingsDialog,
+  })),
+);
+const PolicyPanel = lazy(() =>
+  import("@/components/PolicyPanel").then((m) => ({ default: m.PolicyPanel })),
+);
+
+const EMPTY_ACL_LINKS: AclLink[] = [];
+const EMPTY_WARNINGS: string[] = [];
+const EMPTY_TAGS: string[] = [];
 
 interface Notification {
   id: string;
@@ -258,7 +274,7 @@ export default function Dashboard() {
       className="h-screen flex flex-col gap-0 overflow-hidden bg-background"
     >
       {/* Header */}
-      <header className="shrink-0 border-b bg-card/50 backdrop-blur supports-[backdrop-filter]:bg-card/50">
+      <header className="shrink-0 border-b bg-card/95">
         <div className="flex h-16 items-center px-6 gap-6">
             <div className="flex items-center space-x-4">
               <h1 className="text-xl font-semibold">Tailscale Network</h1>
@@ -439,11 +455,11 @@ export default function Dashboard() {
         ) : (
           <Sidebar
             devices={topology.devices}
-            aclLinks={aclState?.links ?? []}
+            aclLinks={aclState?.links ?? EMPTY_ACL_LINKS}
             filters={nodeFilters}
             onChange={setNodeFilters}
             visibleIds={visibleIds}
-            definedTags={aclState?.definedTags ?? []}
+            definedTags={aclState?.definedTags ?? EMPTY_TAGS}
             onCollapse={toggleSidebar}
           />
         )}
@@ -456,8 +472,8 @@ export default function Dashboard() {
                 <NetworkTopology
                   devices={visibleDevices}
                   connections={visibleConnections}
-                  aclLinks={aclState?.links ?? []}
-                  aclWarnings={aclState?.warnings ?? []}
+                  aclLinks={aclState?.links ?? EMPTY_ACL_LINKS}
+                  aclWarnings={aclState?.warnings ?? EMPTY_WARNINGS}
                   aclUpdatedAt={aclState?.updatedAt ?? null}
                   globalSpecKeys={globalAclSpecKeys}
                   onDeviceClick={setSelectedDevice}
@@ -470,8 +486,8 @@ export default function Dashboard() {
                 <TagTopology
                   devices={visibleDevices}
                   connections={visibleConnections}
-                  aclLinks={aclState?.links ?? []}
-                  aclWarnings={aclState?.warnings ?? []}
+                  aclLinks={aclState?.links ?? EMPTY_ACL_LINKS}
+                  aclWarnings={aclState?.warnings ?? EMPTY_WARNINGS}
                   aclUpdatedAt={aclState?.updatedAt ?? null}
                   definedTags={visibleDefinedTags}
                   serverTagLinks={aclState?.tagLinks ?? null}
@@ -483,7 +499,15 @@ export default function Dashboard() {
 
             <TabsContent value="chart" className="mt-3 px-6 pb-3 flex-1 min-h-0">
               <div className="p-6 space-y-4 h-full overflow-y-auto">
-                <DeviceChart devices={visibleDevices} />
+                <Suspense
+                  fallback={
+                    <div className="h-[240px] flex items-center justify-center text-sm text-muted-foreground">
+                      Loading charts…
+                    </div>
+                  }
+                >
+                  <DeviceChart devices={visibleDevices} />
+                </Suspense>
 
                 <div className="space-y-2">
                   <h3 className="text-md font-medium">
@@ -537,25 +561,35 @@ export default function Dashboard() {
 
       {/* Device Details Modal */}
       {selectedDevice ? (
-        <DeviceModal
-          device={selectedDevice}
-          isOpen={true}
-          onClose={() => setSelectedDevice(null)}
-        />
+        <Suspense fallback={null}>
+          <DeviceModal
+            device={selectedDevice}
+            isOpen={true}
+            onClose={() => setSelectedDevice(null)}
+          />
+        </Suspense>
       ) : null}
 
       {/* Tailscale connection settings */}
-      <TailscaleSettingsDialog
-        isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-      />
+      {settingsOpen ? (
+        <Suspense fallback={null}>
+          <TailscaleSettingsDialog
+            isOpen={true}
+            onClose={() => setSettingsOpen(false)}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Tailnet policy analysis */}
-      <PolicyPanel
-        isOpen={policyOpen}
-        onClose={() => setPolicyOpen(false)}
-        state={policyState}
-      />
+      {policyOpen ? (
+        <Suspense fallback={null}>
+          <PolicyPanel
+            isOpen={true}
+            onClose={() => setPolicyOpen(false)}
+            state={policyState}
+          />
+        </Suspense>
+      ) : null}
     </Tabs>
   );
 }

@@ -1286,6 +1286,8 @@ export function validateOrthogonalScene(
   let crossingsWithin14pxOfPort = 0;
   let minEdgeGapWorld = Infinity;
   let tightParallelPairsUnder7px = 0;
+  const crossingPairCounts = new Map<string, number>();
+  const compIsPlanar = new Map(analysis.components.map((c) => [c.id, c.isPlanar]));
 
   for (let i = 0; i < nonSelfEdges.length; i++) {
     const e1 = nonSelfEdges[i];
@@ -1332,6 +1334,12 @@ export function validateOrthogonalScene(
 
               const compId = analysis.edgeToComponent.get(e1.id) ?? "comp-0";
               const blockId = analysis.edgeToBlock.get(e1.id) ?? null;
+              const cpKey = e1.id < e2.id ? `${e1.id}\0${e2.id}` : `${e2.id}\0${e1.id}`;
+              crossingPairCounts.set(cpKey, (crossingPairCounts.get(cpKey) ?? 0) + 1);
+              const inPlanarComp = compIsPlanar.get(compId) ?? false;
+              const avoidableReasons: string[] = [];
+              if (samePair) avoidableReasons.push("Same-pair parallel edges cross");
+              if (inPlanarComp) avoidableReasons.push("Crossing in planar component");
               crossings.push({
                 id: `ox-${crossings.length}`,
                 edgeIds: [e1.id, e2.id],
@@ -1341,20 +1349,28 @@ export function validateOrthogonalScene(
                 angleDeg: 90,
                 discRadius: crossingDiscRadius(e1.strokeWidth, e2.strokeWidth, 90),
                 avoidabilityTests: {
-                  sameNonPlanarBlock: blockId !== null && blockId === analysis.edgeToBlock.get(e2.id),
+                  sameNonPlanarBlock: !inPlanarComp && blockId !== null && blockId === analysis.edgeToBlock.get(e2.id),
                   nonAdjacent: !sharesNode,
                   single: true,
                   localReroute: "skipped",
                   bestKnown: "pass",
                 },
-                avoidable: samePair,
-                avoidableReasons: samePair ? ["Same-pair parallel edges cross"] : [],
+                avoidable: samePair || inPlanarComp,
+                avoidableReasons,
               });
               if (samePair) {
                 violations.push({
                   rule: "H1-X",
                   code: "SAME_PAIR_CROSSING",
                   message: `Parallel edges ${e1.id} and ${e2.id} between the same nodes cross`,
+                  objectIds: [e1.id, e2.id],
+                  location: { x: vx, y: hy },
+                });
+              } else if (inPlanarComp) {
+                violations.push({
+                  rule: "H1-X",
+                  code: "PLANAR_COMPONENT_CROSSING",
+                  message: `Avoidable crossing between ${e1.id} and ${e2.id} inside planar component ${compId}`,
                   objectIds: [e1.id, e2.id],
                   location: { x: vx, y: hy },
                 });
@@ -1398,6 +1414,19 @@ export function validateOrthogonalScene(
             }
           }
         }
+      }
+    }
+  }
+
+  // Backfill truthful `single` avoidability test for multi-crossing edge pairs
+  for (const c of crossings) {
+    const [id1, id2] = c.edgeIds;
+    const cpKey = id1 < id2 ? `${id1}\0${id2}` : `${id2}\0${id1}`;
+    if ((crossingPairCounts.get(cpKey) ?? 1) > 1) {
+      c.avoidabilityTests.single = false;
+      c.avoidable = true;
+      if (!c.avoidableReasons.includes("Edge pair crosses multiple times")) {
+        c.avoidableReasons.push("Edge pair crosses multiple times");
       }
     }
   }

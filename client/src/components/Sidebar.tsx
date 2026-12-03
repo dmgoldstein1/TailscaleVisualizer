@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { PanelLeftClose } from "lucide-react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Badge } from "@/components/ui/badge";
@@ -88,7 +88,7 @@ function FacetRow({
   );
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   devices,
   aclLinks,
   filters,
@@ -484,4 +484,4 @@ export function Sidebar({
       </div>
     </div>
   );
-}
+});

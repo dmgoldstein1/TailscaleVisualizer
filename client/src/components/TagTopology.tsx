@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Tags, X } from "lucide-react";
 import { NetworkTopology, type NodeLoopLine } from "@/components/NetworkTopology";
 import { Button } from "@/components/ui/button";
@@ -50,7 +50,7 @@ interface TagTopologyProps {
  * specific ports, and/or Tailscale SSH). Clicking a tag lists its member
  * devices.
  */
-export function TagTopology({
+export const TagTopology = memo(function TagTopology({
   devices,
   connections,
   aclLinks,
@@ -227,4 +227,4 @@ export function TagTopology({
       </Dialog>
     </>
   );
-}
+});

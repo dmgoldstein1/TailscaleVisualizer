@@ -149,6 +149,28 @@
   .text-error-red {
     color: var(--error-red);
   }
+
+  /* High-FPS topology hover/legend isolation (avoids Gecko SVG filter blur surfaces) */
+  .topology-canvas-svg[data-highlight-mode="hover"] g[data-layout-kind="edge"]:not(.is-highlighted) {
+    opacity: 0.12;
+  }
+
+  .topology-canvas-svg[data-highlight-mode="legend"] g[data-layout-kind="edge"]:not(.is-highlighted) {
+    opacity: 0.14;
+  }
+
+  .topology-canvas-svg[data-highlight-mode="hover"] g[data-layout-kind="node"]:not(.is-highlighted) {
+    opacity: 0.45;
+  }
+
+  .topology-canvas-svg[data-highlight-mode="legend"] g[data-layout-kind="node"]:not(.is-highlighted) {
+    opacity: 0.55;
+  }
+
+  .topology-canvas-svg[data-highlight-mode] g[data-layout-kind="edge"].is-highlighted,
+  .topology-canvas-svg[data-highlight-mode] g[data-layout-kind="node"].is-highlighted {
+    opacity: 1;
+  }
 }
 
 @keyframes pulse {
