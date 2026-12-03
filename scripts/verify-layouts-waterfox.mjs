@@ -2,7 +2,7 @@
 /**
  * Headless-Waterfox verification (via geckodriver + W3C WebDriver).
  *
- * Part of the GRAPH_LEGIBILITY.md contract — mirrors
+ * Part of the PlanningArtifacts/research/GRAPH_LEGIBILITY.md contract — mirrors
  * scripts/verify-layouts.mjs. Do not weaken these assertions —
  * fix the layout code instead.
  *

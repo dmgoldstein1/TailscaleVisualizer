@@ -2,7 +2,7 @@
 /**
  * Headless-browser verification for the topology visualizations.
  *
- * Part of the GRAPH_LEGIBILITY.md contract: for every layout it checks
+ * Part of the PlanningArtifacts/research/GRAPH_LEGIBILITY.md contract: for every layout it checks
  * that no visible SVG text overlaps any other visible SVG text or any
  * node body, and that pan/zoom work. Do not weaken these assertions —
  * fix the layout code instead.

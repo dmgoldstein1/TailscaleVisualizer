@@ -25,6 +25,7 @@ prometheus
 attached_assets
 scripts
 .layout-verification
+PlanningArtifacts
 .shots
 .screenshots
 *.env

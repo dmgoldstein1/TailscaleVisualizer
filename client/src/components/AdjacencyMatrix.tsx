@@ -15,7 +15,7 @@ const MAX_SCALE = 3;
 const CLICK_DRAG_THRESHOLD_PX = 5;
 
 /**
- * Adjacency-matrix visualization (§5 of Graph-Drawing-Algorithms.md):
+ * Adjacency-matrix visualization (§5 of PlanningArtifacts/research/Graph-Drawing-Algorithms.md):
  * a grid of senders × receivers that stays legible for dense
  * many-to-many relationships where drawing every line would be spaghetti.
  *

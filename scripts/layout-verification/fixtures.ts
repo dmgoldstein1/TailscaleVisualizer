@@ -511,13 +511,22 @@ export function buildAllFixtures(): FixtureSpec[] {
 
 /** Load the real live emulator snapshots (if present). */
 export function loadLiveSnapshotFixtures(): FixtureSpec[] {
-  const snapDir = path.resolve(
-    import.meta.dirname,
-    "../../.layout-verification/snapshots",
+  const candidateDirs = [
+    path.resolve(import.meta.dirname, "../../.layout-verification/snapshots"),
+    path.resolve(
+      import.meta.dirname,
+      "../../PlanningArtifacts/layout-overhaul/snapshots",
+    ),
+  ];
+  const snapDir = candidateDirs.find(
+    (dir) =>
+      fs.existsSync(path.join(dir, "live-topology.json")) &&
+      fs.existsSync(path.join(dir, "live-acl.json")),
   );
+  if (!snapDir) return [];
+
   const topoPath = path.join(snapDir, "live-topology.json");
   const aclPath = path.join(snapDir, "live-acl.json");
-  if (!fs.existsSync(topoPath) || !fs.existsSync(aclPath)) return [];
 
   const topo = JSON.parse(fs.readFileSync(topoPath, "utf8")) as {
     devices: Array<{

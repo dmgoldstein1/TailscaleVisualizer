@@ -3,7 +3,7 @@ import type { Device, Connection } from "@shared/schema";
 /**
  * Graph-drawing layout engine.
  *
- * Implements the eight layout families from Graph-Drawing-Algorithms.md
+ * Implements the eight layout families from PlanningArtifacts/research/Graph-Drawing-Algorithms.md
  * (§1 table) plus the adjacency-matrix alternative from §5, all as
  * dependency-free pure functions over the app's Device/Connection model:
  *
@@ -28,7 +28,7 @@ import type { Device, Connection } from "@shared/schema";
  *  - stable layout     (§2E) via caller-preserved positions + nodeOffsets
  *
  * LEGIBILITY CONTRACT: every visualization built on this engine must
- * satisfy GRAPH_LEGIBILITY.md (repo root) — no text on text, no text on
+ * satisfy PlanningArtifacts/research/GRAPH_LEGIBILITY.md — no text on text, no text on
  * nodes, verified by scripts/verify-layouts*.mjs. Read that file before
  * changing any layout, placement, badge, label, or node-body code.
  */

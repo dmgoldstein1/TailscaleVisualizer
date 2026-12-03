@@ -118,12 +118,17 @@ Browser-entered credentials live in server memory only — a container restart c
 
 ### Views
 
-- **Network Topology** tab — interactive map of devices and connections. Zoom in/out, reset view, click a node for details.
-- **Device Chart** tab — status donut and per-type bars (live, follows search), plus a compact device list; click a row for details.
+- **Network Topology** tab — interactive constrained topology canvas (`@maxgraph/core`) supporting smooth curved and orthogonal (90°) edge routing, crossing gap indicators, ACL rule color/legend filtering, `.drawio` XML export/import, manual node dragging with persistent anchors, zoom/pan, and device click-through.
+- **Tag Topology** tab — policy-centric view collapsing devices into their assigned and policy-defined tags, with shared protocol color parity and member device inspection on click.
+- **Device Chart** tab — per-tag and per-type device breakdowns (live, follows search/filters), plus a compact device list; click a row for details.
 - **Header** — live connection dot (green = WebSocket connected), tailnet name (coordinator hostname, device domain, or configured tailnet — never the demo fallback with real data), device search (name/hostname/IP), **policy shield button (opens the analyzer)**, refresh button (re-pulls from the Tailscale API), **settings (gear) button for entering Tailscale API key or OAuth client credentials in the browser**, dark/light toggle, notifications bell (static count).
-- **Sidebar** — online/offline/unstable counts, status filters, device-type counts, live recent-activity feed (seeded from current devices, appended on every WebSocket device update).
-- **Device modal** — click any device: status, IP, last seen, OS, hostname, tags. SSH/Ping buttons are stubs (they only log; no connection is opened).
+- **Sidebar** — device-type and tag filters, device visibility toggles, and live recent-activity feed (seeded from current devices, appended on every WebSocket device update).
+- **Device modal** — click any device: hostname, IP, OS, tags, and last seen.
 - **Policy panel** (shield icon) — analyzes the live HuJSON policy with the sibling `tailscale_access_controls` engine: findings by severity, tag reachability, every comment with line numbers, the quarantine guard checked against the live device inventory, and a comment-preserving editor with local analyze / Tailscale validate / optional apply.
+
+## Historical planning & verification artifacts
+
+Historical design specifications, graph-drawing and OAuth research notes, phase reports, verification snapshots, and screenshots are archived under [`PlanningArtifacts/`](PlanningArtifacts/README.md). They are excluded from production Docker builds via `.dockerignore`.
 
 ## Policy analysis
 
