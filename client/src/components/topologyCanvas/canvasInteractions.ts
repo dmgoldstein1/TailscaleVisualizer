@@ -537,7 +537,7 @@ export function initializeConstrainedGraphCanvas(params: CanvasInteractionsParam
     params.applyHighlightStateRef.current();
   };
   const onMouseMove = (e: MouseEvent) => {
-    if (panState || pointerDown) return;
+    if (panState !== null || pointerDown) return;
     pendingHoverTarget = e.target as Element | null;
     if (!hoverRafId) hoverRafId = requestAnimationFrame(flushHover);
   };

@@ -87,7 +87,9 @@ export async function setupVite(app: Express, server: Server) {
         vite.ssrFixStacktrace(e as Error);
         next(e);
       }
-    })().catch(next);
+    })().catch((err: unknown) => {
+      next(err);
+    });
   });
 }
 

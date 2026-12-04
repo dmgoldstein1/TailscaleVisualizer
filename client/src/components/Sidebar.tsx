@@ -457,15 +457,15 @@ export const Sidebar = memo(function Sidebar({
             <div className="flex items-center gap-2 pl-6">
               <Select
                 value={conn.proto}
-                onValueChange={(v) =>
+                onValueChange={(v) => {
                   patch({
                     connection: {
                       kind: "port",
                       proto: v as "tcp" | "udp",
                       port: conn.port,
                     },
-                  })
-                }
+                  });
+                }}
               >
                 <SelectTrigger
                   aria-label="Port protocol"
