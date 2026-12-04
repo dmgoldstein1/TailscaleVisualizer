@@ -26,6 +26,7 @@ attached_assets
 scripts
 .layout-verification
 PlanningArtifacts
+DEPRECATED
 .shots
 .screenshots
 *.env

@@ -10,7 +10,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { buildTagTopology, TAG_NODE_ID_BASE } from "@/lib/tagTopology";
-import { aclSpecLabel } from "@/lib/graphLayouts";
+import { aclSpecLabel } from "@/lib/aclSpecs";
 import { shortDeviceName, shortTagName } from "@/lib/networkUtils";
 import type { AclLink, Connection, Device, TagLink } from "@shared/schema";
 

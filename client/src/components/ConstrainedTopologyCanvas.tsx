@@ -43,7 +43,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useTheme } from "@/components/ThemeProvider";
 import { shortDeviceName } from "@/lib/networkUtils";
-import { aclSpecKey } from "@/lib/graphLayouts";
+import { aclSpecKey } from "@/lib/aclSpecs";
 import {
   buildAclSpecVisuals,
   UNRESTRICTED_ACL_COLOR,

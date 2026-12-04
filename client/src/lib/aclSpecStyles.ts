@@ -8,7 +8,7 @@
  * spec visually unique.
  */
 
-import { aclSpecKey, isSshSpec } from "./graphLayouts";
+import { aclSpecKey, isSshSpec } from "./aclSpecs";
 
 export interface AclSpecVisual {
   /** Canonical key `${proto}|${ports}` (lowercased, trimmed). */

@@ -20,7 +20,7 @@ import type { TailscaleConfigStatus } from "@/components/TailscaleSettingsDialog
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { useTheme } from "@/components/ThemeProvider";
 import { getTailnetDisplay, shortDeviceName, shortTagName } from "@/lib/networkUtils";
-import { aclSpecKey } from "@/lib/graphLayouts";
+import { aclSpecKey } from "@/lib/aclSpecs";
 import { formatDistanceToNow } from "date-fns";
 import {
   activityFromUpdate,
