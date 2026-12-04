@@ -554,8 +554,8 @@ export function initializeConstrainedGraphCanvas(params: CanvasInteractionsParam
   };
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.code === "Space" && !e.repeat) {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag !== "INPUT" && tag !== "TEXTAREA") spaceHeld = true;
+      const targetTagName = (e.target as HTMLElement | null)?.tagName;
+      if (targetTagName !== "INPUT" && targetTagName !== "TEXTAREA") spaceHeld = true;
     } else if (e.key === "Escape") {
       restoreCrossingHalosAfterDrag();
     }

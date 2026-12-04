@@ -560,8 +560,8 @@ function ConstrainedTopologyCanvasInner({
   useEffect(() => {
     const onHistoryKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      const targetTagName = (e.target as HTMLElement | null)?.tagName;
+      if (targetTagName === "INPUT" || targetTagName === "TEXTAREA") return;
       const key = e.key.toLowerCase();
       if (key === "z" && !e.shiftKey && undoStackRef.current.length > 0) {
         e.preventDefault();

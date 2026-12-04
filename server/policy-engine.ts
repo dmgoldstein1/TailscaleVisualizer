@@ -222,8 +222,11 @@ function runProcess(
       });
     });
 
-    child.stdin.on("error", () => {
-      // The child may exit before reading stdin; the close handler reports it.
+    child.stdin.on("error", (err: NodeJS.ErrnoException) => {
+      // The child may exit before reading stdin (EPIPE); the close handler reports it.
+      if (err.code !== "EPIPE" && stderr.length < 200_000) {
+        stderr += err.message;
+      }
     });
     child.stdin.end(input);
   });
