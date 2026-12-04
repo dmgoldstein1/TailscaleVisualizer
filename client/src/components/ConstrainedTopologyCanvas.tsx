@@ -191,14 +191,23 @@ function ConstrainedTopologyCanvasInner({
 
   useEffect(() => {
     let alive = true;
-    if (typeof document !== "undefined" && document.fonts?.ready) {
-      document.fonts.ready.then(() => {
-        if (alive) setFontsReady(true);
-      });
+    const readyPromise = (
+      globalThis as { document?: { fonts?: { ready?: Promise<unknown> } } }
+    ).document?.fonts?.ready;
+    if (readyPromise !== undefined) {
+      void readyPromise
+        .then(() => {
+          if (alive) setFontsReady(true);
+        })
+        .catch(() => {
+          if (alive) setFontsReady(true);
+        });
     } else {
       setFontsReady(true);
     }
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+    };
   }, []);
 
   void connections;
@@ -284,6 +293,8 @@ function ConstrainedTopologyCanvasInner({
     const seq = ++solveSeqRef.current;
     setIsSolving(true);
     const wantOrthoLabels = showEdgeLabelsRef.current;
+    const cw = containerRef.current?.clientWidth;
+    const ch = containerRef.current?.clientHeight;
     void solveLayoutAsync({
       input: inputGraph,
       showEdgeLabels: solverLabels,
@@ -291,8 +302,8 @@ function ConstrainedTopologyCanvasInner({
       routingMode,
       orthoShowEdgeLabels: wantOrthoLabels,
       orthoLabelFontSize: 9.5,
-      viewportWidth: containerRef.current?.clientWidth || 1170,
-      viewportHeight: containerRef.current?.clientHeight || 860,
+      viewportWidth: cw && cw > 0 ? cw : 1170,
+      viewportHeight: ch && ch > 0 ? ch : 860,
       fontFamily: NODE_FONT_FAMILY,
     }).then(({ solved, routed }) => {
       if (solveSeqRef.current !== seq) return;
@@ -326,7 +337,9 @@ function ConstrainedTopologyCanvasInner({
     (graph: Graph, res: LayoutResult) => {
       stampAndPublishDiagnostics({
         container: containerRef.current, graph, res, viewKind, refs: highlightRefs,
-        onApplyHighlight: () => applyHighlightStateRef.current(),
+        onApplyHighlight: () => {
+          applyHighlightStateRef.current();
+        },
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -338,8 +351,10 @@ function ConstrainedTopologyCanvasInner({
       flushPreviewTransformRef.current?.();
       const orthogonal = routingModeRef.current === "orthogonal";
       const wantLabels = showEdgeLabelsRef.current;
-      const cwEst = containerRef.current?.clientWidth || 1170;
-      const chEst = containerRef.current?.clientHeight || 860;
+      const cwRaw = containerRef.current?.clientWidth;
+      const chRaw = containerRef.current?.clientHeight;
+      const cwEst = cwRaw && cwRaw > 0 ? cwRaw : 1170;
+      const chEst = chRaw && chRaw > 0 ? chRaw : 860;
       const estZoom = Math.min(1, (cwEst - 48) / Math.max(1, res.bounds.width + 64), (chEst - 48) / Math.max(1, res.bounds.height + 64));
       const orthoLabelFont = orthogonal ? Math.round(Math.min(12.5, Math.max(9.5, 9.5 / Math.max(0.74, estZoom))) * 2) / 2 : 9.5;
 
@@ -369,7 +384,7 @@ function ConstrainedTopologyCanvasInner({
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container) return undefined;
     return initializeConstrainedGraphCanvas({
       container, viewKind, graphRef, cellTooltipsRef, hoveredCellIdRef, dragHaloFilterRef,
       inputGraphRef, committedResultRef, displayedSceneRef, preRoutedOrthoRef, deviceMapRef,
@@ -398,11 +413,11 @@ function ConstrainedTopologyCanvasInner({
 
   useEffect(() => {
     const onModeChange = (event: Event) => {
-      const mode = (event as CustomEvent<EdgeRoutingMode>).detail;
+      const mode = (event as CustomEvent<unknown>).detail;
       if (mode === "smooth" || mode === "orthogonal") setRoutingMode(mode);
     };
     const onGroupingChange = (event: Event) => {
-      const mode = (event as CustomEvent<EdgeGroupingMode>).detail;
+      const mode = (event as CustomEvent<unknown>).detail;
       if (mode === "expanded" || mode === "bundled") setGroupingMode(mode);
     };
     const onCrossingGapsChange = (event: Event) => {
@@ -458,7 +473,7 @@ function ConstrainedTopologyCanvasInner({
       const view = g.getView();
       const s0 = view.scale || 1;
       const s1 = Math.max(0.05, Math.min(6.0, s0 * factor));
-      const tr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
+      const tr = (view.translate as unknown as { x: number; y: number } | null | undefined) ?? { x: 0, y: 0 };
       const wx = (c.clientWidth * 0.5) / s0 - tr.x;
       const wy = (c.clientHeight * 0.5) / s0 - tr.y;
       view.scaleAndTranslate(s1, (c.clientWidth * 0.5) / s1 - wx, (c.clientHeight * 0.5) / s1 - wy);
@@ -557,7 +572,9 @@ function ConstrainedTopologyCanvasInner({
       }
     };
     window.addEventListener("keydown", onHistoryKey);
-    return () => window.removeEventListener("keydown", onHistoryKey);
+    return () => {
+      window.removeEventListener("keydown", onHistoryKey);
+    };
   }, [undo, redo]);
 
   const exportDrawio = useCallback(() => {
@@ -616,7 +633,12 @@ function ConstrainedTopologyCanvasInner({
         <Button variant="outline" size="sm" className="px-2" onClick={redraft} title="Clear dragged positions and custom waypoints, and recompute topology-aware layout">
           <RotateCcw className="h-4 w-4 mr-1" /> Redraft
         </Button>
-        <Select value={routingMode} onValueChange={(value) => changeRoutingMode(value as EdgeRoutingMode)}>
+        <Select
+          value={routingMode}
+          onValueChange={(value) => {
+            changeRoutingMode(value as EdgeRoutingMode);
+          }}
+        >
           <SelectTrigger className="h-8 w-[132px] text-xs" aria-label="Line routing mode" title="Choose how connection lines are routed">
             <SelectValue />
           </SelectTrigger>
@@ -625,7 +647,12 @@ function ConstrainedTopologyCanvasInner({
             <SelectItem value="orthogonal">Orthogonal (90°)</SelectItem>
           </SelectContent>
         </Select>
-        <Select value={groupingMode} onValueChange={(value) => changeGroupingMode(value as EdgeGroupingMode)}>
+        <Select
+          value={groupingMode}
+          onValueChange={(value) => {
+            changeGroupingMode(value as EdgeGroupingMode);
+          }}
+        >
           <Tooltip delayDuration={250}>
             <TooltipTrigger asChild>
               <SelectTrigger className="h-8 w-[118px] text-xs" aria-label="Edge grouping mode"><SelectValue /></SelectTrigger>
@@ -653,8 +680,8 @@ function ConstrainedTopologyCanvasInner({
         <Button variant="outline" size="sm" className="px-2" onClick={redo} disabled={redoCount === 0} title="Redo layout change (⌘⇧Z / Ctrl+Y)">
           <Redo2 className="h-4 w-4 mr-1" /> Redo
         </Button>
-        <Button variant="outline" size="sm" className="px-2" onClick={() => zoomBy(1.25)} title="Zoom in"><ZoomIn className="h-4 w-4" /></Button>
-        <Button variant="outline" size="sm" className="px-2" onClick={() => zoomBy(1 / 1.25)} title="Zoom out"><ZoomOut className="h-4 w-4" /></Button>
+        <Button variant="outline" size="sm" className="px-2" onClick={() => { zoomBy(1.25); }} title="Zoom in"><ZoomIn className="h-4 w-4" /></Button>
+        <Button variant="outline" size="sm" className="px-2" onClick={() => { zoomBy(1 / 1.25); }} title="Zoom out"><ZoomOut className="h-4 w-4" /></Button>
         <Button variant="outline" size="sm" className="px-2" onClick={fit} title="Fit diagram to view"><Maximize2 className="h-4 w-4" /></Button>
         <Tooltip delayDuration={250}>
           <TooltipTrigger asChild><Button variant="outline" size="sm" className="px-2" onClick={exportDrawio}><Download className="h-4 w-4 mr-1" /> .drawio</Button></TooltipTrigger>
@@ -665,7 +692,7 @@ function ConstrainedTopologyCanvasInner({
           <TooltipContent side="bottom" className="z-[60] max-w-xs text-xs leading-snug">Import a .drawio or .xml diagram file to load its layout onto the canvas.</TooltipContent>
         </Tooltip>
         <Tooltip delayDuration={250}>
-          <TooltipTrigger asChild><Button variant={showEdgeLabels ? "default" : "outline"} size="sm" className="px-2.5" onClick={() => setShowEdgeLabels((v) => !v)}>Labels</Button></TooltipTrigger>
+          <TooltipTrigger asChild><Button variant={showEdgeLabels ? "default" : "outline"} size="sm" className="px-2.5" onClick={() => { setShowEdgeLabels((v) => !v); }}>Labels</Button></TooltipTrigger>
           <TooltipContent side="bottom" className="z-[60] max-w-xs text-xs leading-snug">Show or hide non-overlapping rule labels (protocol and ports) along connection lines.</TooltipContent>
         </Tooltip>
         {routingMode === "orthogonal" && (
@@ -728,8 +755,12 @@ function ConstrainedTopologyCanvasInner({
         aclUpdatedAt={aclUpdatedAt}
         aclWarnings={aclWarnings}
         onHoverSpec={setLegendHoverSpec}
-        onTogglePinSpec={(k) => setPinnedLegendSpec((prev) => (prev === k ? null : k))}
-        onClearPinned={() => setPinnedLegendSpec(null)}
+        onTogglePinSpec={(k) => {
+          setPinnedLegendSpec((prev) => (prev === k ? null : k));
+        }}
+        onClearPinned={() => {
+          setPinnedLegendSpec(null);
+        }}
       />
     </div>
   );

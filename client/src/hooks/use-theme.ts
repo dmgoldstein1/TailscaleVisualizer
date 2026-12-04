@@ -2,11 +2,11 @@ import { createContext, useContext } from "react";
 
 export type Theme = "dark" | "light";
 
-export type ThemeProviderState = {
+export interface ThemeProviderState {
   theme: Theme;
   setTheme: (theme: Theme) => void;
   toggleTheme: () => void;
-};
+}
 
 export const ThemeProviderContext = createContext<
   ThemeProviderState | undefined

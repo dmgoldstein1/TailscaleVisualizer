@@ -106,12 +106,13 @@ export const Sidebar = memo(function Sidebar({
   const toggleId = (list: number[], id: number) =>
     list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
 
-  const toggleTag = (tag: string) =>
+  const toggleTag = (tag: string) => {
     patch({
       hiddenTags: filters.hiddenTags.includes(tag)
         ? filters.hiddenTags.filter((t) => t !== tag)
         : [...filters.hiddenTags, tag],
     });
+  };
 
   const counts = useMemo(() => {
     const type: Record<string, number> = {
@@ -119,7 +120,7 @@ export const Sidebar = memo(function Sidebar({
       mobile: 0,
       server: 0,
     };
-    const tag: Record<string, number> = {};
+    const tag: Partial<Record<string, number>> = {};
     let untagged = 0;
     for (const d of devices) {
       if (d.deviceType in type) type[d.deviceType] += 1;
@@ -130,7 +131,7 @@ export const Sidebar = memo(function Sidebar({
     return { type, tag, untagged };
   }, [devices]);
 
-  const tags = useMemo(() => {
+  const tags = useMemo<string[]>(() => {
     const set = new Set(distinctTags(devices));
     for (const t of definedTags) {
       const tag = t.trim();
@@ -217,7 +218,9 @@ export const Sidebar = memo(function Sidebar({
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => onChange(defaultNodeFilters())}
+              onClick={() => {
+                onChange(defaultNodeFilters());
+              }}
               title="Reset all node filters"
             >
               Reset
@@ -245,7 +248,9 @@ export const Sidebar = memo(function Sidebar({
             <div className="flex gap-1 text-xs">
               <button
                 type="button"
-                onClick={() => patch({ hiddenIds: [] })}
+                onClick={() => {
+                  patch({ hiddenIds: [] });
+                }}
                 className="text-muted-foreground hover:text-foreground"
               >
                 Show all
@@ -253,9 +258,9 @@ export const Sidebar = memo(function Sidebar({
               <span className="text-muted-foreground">·</span>
               <button
                 type="button"
-                onClick={() =>
-                  patch({ hiddenIds: devices.map((d) => d.id) })
-                }
+                onClick={() => {
+                  patch({ hiddenIds: devices.map((d) => d.id) });
+                }}
                 className="text-muted-foreground hover:text-foreground"
               >
                 Hide all
@@ -270,10 +275,12 @@ export const Sidebar = memo(function Sidebar({
                 <div
                   key={d.id}
                   title={`${shortDeviceName(d.name)} (${d.ipAddress})`}
-                  onMouseEnter={() => setHoveredId(d.id)}
-                  onMouseLeave={() =>
-                    setHoveredId((prev) => (prev === d.id ? null : prev))
-                  }
+                  onMouseEnter={() => {
+                    setHoveredId(d.id);
+                  }}
+                  onMouseLeave={() => {
+                    setHoveredId((prev) => (prev === d.id ? null : prev));
+                  }}
                   className={`flex items-center space-x-2 rounded-md px-1 py-1 hover:bg-muted/50 ${
                     visible ? "" : "opacity-50"
                   }`}
@@ -281,9 +288,9 @@ export const Sidebar = memo(function Sidebar({
                   <Checkbox
                     id={`node-filter-node-${d.id}`}
                     checked={included}
-                    onCheckedChange={() =>
-                      patch({ hiddenIds: toggleId(filters.hiddenIds, d.id) })
-                    }
+                    onCheckedChange={() => {
+                      patch({ hiddenIds: toggleId(filters.hiddenIds, d.id) });
+                    }}
                   />
                   <label
                     htmlFor={`node-filter-node-${d.id}`}
@@ -306,7 +313,9 @@ export const Sidebar = memo(function Sidebar({
             <FacetRow
               id="node-filter-desktop"
               checked={filters.showDesktop}
-              onChecked={(c) => patch({ showDesktop: c })}
+              onChecked={(c) => {
+                patch({ showDesktop: c });
+              }}
               label="Desktop"
               count={counts.type.desktop}
               dimmed={!lit(hovered?.deviceType === "desktop")}
@@ -314,7 +323,9 @@ export const Sidebar = memo(function Sidebar({
             <FacetRow
               id="node-filter-mobile"
               checked={filters.showMobile}
-              onChecked={(c) => patch({ showMobile: c })}
+              onChecked={(c) => {
+                patch({ showMobile: c });
+              }}
               label="Mobile"
               count={counts.type.mobile}
               dimmed={!lit(hovered?.deviceType === "mobile")}
@@ -322,7 +333,9 @@ export const Sidebar = memo(function Sidebar({
             <FacetRow
               id="node-filter-server"
               checked={filters.showServer}
-              onChecked={(c) => patch({ showServer: c })}
+              onChecked={(c) => {
+                patch({ showServer: c });
+              }}
               label="Server"
               count={counts.type.server}
               dimmed={!lit(hovered?.deviceType === "server")}
@@ -341,12 +354,14 @@ export const Sidebar = memo(function Sidebar({
             </p>
           ) : (
             <div className="space-y-2">
-              {tags.map((t) => (
+              {tags.map((t: string) => (
                 <FacetRow
                   key={t}
                   id={`node-filter-tag-${t}`}
                   checked={!filters.hiddenTags.includes(t)}
-                  onChecked={() => toggleTag(t)}
+                  onChecked={() => {
+                    toggleTag(t);
+                  }}
                   label={shortTagName(t)}
                   count={counts.tag[t] ?? 0}
                   dimmed={!lit(hoverTags.has(t))}
@@ -356,7 +371,9 @@ export const Sidebar = memo(function Sidebar({
                 <FacetRow
                   id="node-filter-tag-untagged"
                   checked={!filters.hiddenTags.includes(UNTAGGED)}
-                  onChecked={() => toggleTag(UNTAGGED)}
+                  onChecked={() => {
+                    toggleTag(UNTAGGED);
+                  }}
                   label={
                     <span className="italic text-muted-foreground">
                       {UNTAGGED}

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ThemeProviderContext, type Theme } from "@/hooks/use-theme";
 
-type ThemeProviderProps = {
+interface ThemeProviderProps {
   children: React.ReactNode;
   defaultTheme?: Theme;
-};
+}
 
 function readStoredTheme(fallback: Theme): Theme {
   try {

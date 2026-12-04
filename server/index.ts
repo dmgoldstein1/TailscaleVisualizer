@@ -95,6 +95,7 @@ void (async () => {
   // Central error handler — log, do NOT rethrow after responding
   // (throwing here would crash the process on handled errors)
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    void _next;
     const status =
       typeof err === "object" && err !== null && "status" in err
         ? Number((err as { status: unknown }).status) || 500

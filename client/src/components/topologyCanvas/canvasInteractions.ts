@@ -88,7 +88,7 @@ function configureGraphAndPlugins(
   if (tooltipHandler) {
     tooltipHandler.setDelay?.(220);
     tooltipHandler.getTooltipForCell = (cell) => {
-      const cid = cell?.getId?.();
+      const cid = cell.getId?.();
       return cid ? (cellTooltipsRef.current.get(cid) ?? null) : null;
     };
   }
@@ -114,7 +114,7 @@ function syncCrossingHalosTransform(container: HTMLElement, graph: Graph): void 
   }
   const view = graph.getView();
   const curScale = view.scale || 1;
-  const curTr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
+  const curTr = (view.translate as unknown as { x: number; y: number } | null | undefined) ?? { x: 0, y: 0 };
   if (Math.abs(curScale - baseScale) < 1e-6) {
     const shiftX = (curTr.x - baseTx) * baseScale;
     const shiftY = (curTr.y - baseTy) * baseScale;
@@ -161,7 +161,7 @@ function createPreviewController(
   const ensurePreviewStarted = () => {
     if (previewState?.active) return previewState;
     const view = graph.getView();
-    const tr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
+    const tr = (view.translate as unknown as { x: number; y: number } | null | undefined) ?? { x: 0, y: 0 };
     previewState = {
       active: true,
       ratio: 1,
@@ -331,7 +331,8 @@ function isEdgeHandleElement(el: Element | null): boolean {
   if (!el) return false;
   if (el.tagName === "image") return true;
   if (!(el instanceof SVGElement)) return false;
-  const cur = el.style?.cursor || el.getAttribute("cursor") || "";
+  const styleCursor = el.style.cursor;
+  const cur = styleCursor.length > 0 ? styleCursor : (el.getAttribute("cursor") ?? "");
   return cur === "pointer" || cur === "move";
 }
 
@@ -484,7 +485,9 @@ export function initializeConstrainedGraphCanvas(params: CanvasInteractionsParam
   };
   graph.addListener(InternalEvent.CLICK, clickHandler as never);
 
-  const syncHalos = () => syncCrossingHalosTransform(container, graph);
+  const syncHalos = () => {
+    syncCrossingHalosTransform(container, graph);
+  };
   const graphView = graph.getView();
   graphView.addListener(InternalEvent.TRANSLATE, syncHalos);
   graphView.addListener(InternalEvent.SCALE, syncHalos);
@@ -506,8 +509,8 @@ export function initializeConstrainedGraphCanvas(params: CanvasInteractionsParam
     if (halosHiddenForDrag) return;
     const movingNodeIds = new Set<string>();
     if (pointerDownHitId.startsWith("node-")) movingNodeIds.add(pointerDownHitId.slice("node-".length));
-    for (const sel of graph.getSelectionCells() as Array<{ getId?: () => string | null }>) {
-      const sid = sel?.getId?.() ?? "";
+    for (const sel of graph.getSelectionCells() as ({ getId?: () => string | null })[]) {
+      const sid = sel.getId?.() ?? "";
       if (sid.startsWith("node-")) movingNodeIds.add(sid.slice("node-".length));
     }
     params.dragHaloFilterRef.current =
@@ -527,8 +530,8 @@ export function initializeConstrainedGraphCanvas(params: CanvasInteractionsParam
 
   const flushHover = () => {
     hoverRafId = 0;
-    if (panState || pointerDown) return;
-    const obj = pendingHoverTarget?.closest?.("[data-layout-obj]")?.getAttribute("data-layout-obj") ?? null;
+    if (panState !== null || pointerDown) return;
+    const obj = pendingHoverTarget?.closest("[data-layout-obj]")?.getAttribute("data-layout-obj") ?? null;
     if (params.hoveredCellIdRef.current === obj) return;
     params.hoveredCellIdRef.current = obj;
     params.applyHighlightStateRef.current();
@@ -563,7 +566,7 @@ export function initializeConstrainedGraphCanvas(params: CanvasInteractionsParam
 
   const modelListener = (_s: unknown, evt: { getProperty: (k: string) => unknown }) => {
     if (!pointerDown || panState) return;
-    const changes = evt.getProperty("changes") as unknown;
+    const changes: unknown = evt.getProperty("changes");
     if (!Array.isArray(changes)) return;
     for (const c of changes) {
       if (!c || typeof c !== "object" || !("geometry" in (c as Record<string, unknown>))) continue;
@@ -579,7 +582,7 @@ export function initializeConstrainedGraphCanvas(params: CanvasInteractionsParam
     }
   };
   const model = graph.getDataModel();
-  (model as unknown as { addListener: (e: string, h: (...a: never[]) => void) => void }).addListener?.(
+  (model as unknown as { addListener?: (e: string, h: (...a: never[]) => void) => void }).addListener?.(
     InternalEvent.CHANGE,
     modelListener as never,
   );

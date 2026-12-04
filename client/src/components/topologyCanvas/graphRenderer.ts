@@ -95,7 +95,9 @@ export function applyHighlightDomState(
   }
 
   const prevHighlighted = refs.highlightedElsRef.current;
-  prevHighlighted.forEach((el) => el.classList.remove("is-highlighted"));
+  prevHighlighted.forEach((el) => {
+    el.classList.remove("is-highlighted");
+  });
   prevHighlighted.clear();
 
   const activeScene = refs.displayedSceneRef.current ?? refs.committedResultRef.current;
@@ -228,7 +230,7 @@ export function stampAndPublishDiagnostics(params: {
   const { container, graph, res, viewKind, refs, onApplyHighlight } = params;
   const view = graph.getView();
   const scale = view.scale || 1;
-  const tr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
+  const tr = (view.translate as unknown as { x: number; y: number } | null | undefined) ?? { x: 0, y: 0 };
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
   const worldToSvg = (p: Point2D): Point2D => ({
     x: (p.x + tr.x) * scale,
@@ -257,7 +259,7 @@ export function stampAndPublishDiagnostics(params: {
     onApplyHighlight();
   }
 
-  const endpointMasksScreen: Record<string, Array<{ nodeId: string; x: number; y: number; r: number }>> = {};
+  const endpointMasksScreen: Record<string, { nodeId: string; x: number; y: number; r: number }[]> = {};
   for (const e of res.edges) {
     const ps = worldToSvg(e.sourcePort.point);
     const pt = worldToSvg(e.targetPort.point);

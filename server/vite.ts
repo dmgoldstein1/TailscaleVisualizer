@@ -63,29 +63,31 @@ export async function setupVite(app: Express, server: Server) {
 
   app.use(vite.middlewares);
   // Catch-all middleware (no path = matches all, Express 4 & 5 compatible)
-  app.use(async (req, res, next) => {
-    const url = req.originalUrl;
+  app.use((req, res, next) => {
+    void (async () => {
+      const url = req.originalUrl;
 
-    try {
-      const clientTemplate = path.resolve(
-        import.meta.dirname,
-        "..",
-        "client",
-        "index.html",
-      );
+      try {
+        const clientTemplate = path.resolve(
+          import.meta.dirname,
+          "..",
+          "client",
+          "index.html",
+        );
 
-      // always reload the index.html file from disk incase it changes
-      const template = await fs.promises.readFile(clientTemplate, "utf-8");
-      const cacheBusted = template.replace(
-        `src="/src/main.tsx"`,
-        `src="/src/main.tsx?v=${randomUUID()}"`,
-      );
-      const page = await vite.transformIndexHtml(url, cacheBusted);
-      res.status(200).set({ "Content-Type": "text/html" }).end(page);
-    } catch (e) {
-      vite.ssrFixStacktrace(e as Error);
-      next(e);
-    }
+        // always reload the index.html file from disk incase it changes
+        const template = await fs.promises.readFile(clientTemplate, "utf-8");
+        const cacheBusted = template.replace(
+          `src="/src/main.tsx"`,
+          `src="/src/main.tsx?v=${randomUUID()}"`,
+        );
+        const page = await vite.transformIndexHtml(url, cacheBusted);
+        res.status(200).set({ "Content-Type": "text/html" }).end(page);
+      } catch (e) {
+        vite.ssrFixStacktrace(e as Error);
+        next(e);
+      }
+    })().catch(next);
   });
 }
 

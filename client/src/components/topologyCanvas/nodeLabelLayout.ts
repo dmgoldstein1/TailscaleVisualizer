@@ -47,7 +47,7 @@ export function rectClearsRoundedNode(
   const r = NODE_ARC_FRACTION * Math.min(w, h);
   if (r <= 0) return true;
   const safeR = Math.max(0, r - margin);
-  const corners: Array<[boolean, number, number, number, number]> = [
+  const corners: [boolean, number, number, number, number][] = [
     [x0 < r && y0 < r, x0, y0, r, r],
     [x1 > w - r && y0 < r, x1, y0, w - r, r],
     [x0 < r && y1 > h - r, x0, y1, r, h - r],
@@ -193,7 +193,7 @@ function findBestDpEntry(
   k: number,
   end: number,
   n: number,
-  prevRow: Array<DpEntry | null>,
+  prevRow: (DpEntry | null)[],
   tokens: string[],
   segText: string[][],
   segWidth: number[][],
@@ -227,8 +227,8 @@ function dpLongPartitions(
 ): TitlePartition[] {
   const n = tokens.length;
   const { segText, segWidth } = buildSegmentTables(tokens, measurer);
-  const dp: Array<Array<DpEntry | null>> = Array.from({ length: maxLines + 1 }, () =>
-    Array<DpEntry | null>(n + 1).fill(null),
+  const dp: (DpEntry | null)[][] = Array.from({ length: maxLines + 1 }, () =>
+    Array.from({ length: n + 1 }, (): DpEntry | null => null),
   );
   dp[0][0] = { maxW: 0, sumSq: 0, lines: [], colonSplit: false };
 
@@ -493,5 +493,8 @@ export function computeNodeLabelAndLoop(
       };
     }
   }
-  return bestChoice!.result;
+  if (!bestChoice) {
+    throw new Error("No label partition candidates evaluated");
+  }
+  return bestChoice.result;
 }

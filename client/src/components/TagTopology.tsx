@@ -130,7 +130,12 @@ export const TagTopology = memo(function TagTopology({
         }}
       />
 
-      <Dialog open={selectedTag !== null} onOpenChange={() => setSelectedTag(null)}>
+      <Dialog
+        open={selectedTag !== null}
+        onOpenChange={() => {
+          setSelectedTag(null);
+        }}
+      >
         <DialogContent className="sm:max-w-md" showCloseButton={false}>
           <DialogHeader>
             <DialogTitle className="flex items-center justify-between">
@@ -145,7 +150,13 @@ export const TagTopology = memo(function TagTopology({
                   {selectedMembers.length}
                 </Badge>
               </span>
-              <Button variant="ghost" size="icon" onClick={() => setSelectedTag(null)}>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => {
+                  setSelectedTag(null);
+                }}
+              >
                 <X className="h-4 w-4" />
               </Button>
             </DialogTitle>
@@ -200,7 +211,9 @@ export const TagTopology = memo(function TagTopology({
                     <button
                       key={device.id}
                       type="button"
-                      onClick={() => onDeviceClick(device)}
+                      onClick={() => {
+                        onDeviceClick(device);
+                      }}
                       className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-muted/50 transition-colors"
                     >
                       <span className="flex-1 min-w-0">

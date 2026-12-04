@@ -146,9 +146,15 @@ export function TopologyLegendBar(props: {
                 key={spec.specKey}
                 type="button"
                 data-legend-spec={spec.specKey}
-                onMouseEnter={() => onHoverSpec(spec.specKey)}
-                onMouseLeave={() => onHoverSpec(null)}
-                onClick={() => onTogglePinSpec(spec.specKey)}
+                onMouseEnter={() => {
+                  onHoverSpec(spec.specKey);
+                }}
+                onMouseLeave={() => {
+                  onHoverSpec(null);
+                }}
+                onClick={() => {
+                  onTogglePinSpec(spec.specKey);
+                }}
                 className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 transition-colors hover:bg-muted/60 ${
                   isPinned ? "bg-muted text-foreground ring-1 ring-border font-medium" : ""
                 }`}
@@ -171,9 +177,15 @@ export function TopologyLegendBar(props: {
             <button
               type="button"
               data-legend-spec="bundle"
-              onMouseEnter={() => onHoverSpec("bundle")}
-              onMouseLeave={() => onHoverSpec(null)}
-              onClick={() => onTogglePinSpec("bundle")}
+              onMouseEnter={() => {
+                onHoverSpec("bundle");
+              }}
+              onMouseLeave={() => {
+                onHoverSpec(null);
+              }}
+              onClick={() => {
+                onTogglePinSpec("bundle");
+              }}
               className={`inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 transition-colors hover:bg-muted/60 ${
                 pinnedLegendSpec === "bundle" ? "bg-muted text-foreground ring-1 ring-border font-medium" : ""
               }`}

@@ -320,7 +320,9 @@ export default function Dashboard() {
               variant="outline"
               size="icon"
               className="relative"
-              onClick={() => setPolicyOpen(true)}
+              onClick={() => {
+                setPolicyOpen(true);
+              }}
               title="Tailnet policy analysis"
             >
               <ShieldCheck className="h-4 w-4" />
@@ -337,7 +339,9 @@ export default function Dashboard() {
             <Button
               variant="outline"
               size="icon"
-              onClick={() => refreshMutation.mutate()}
+              onClick={() => {
+                refreshMutation.mutate();
+              }}
               disabled={refreshMutation.isPending}
               title="Refresh from Tailscale API"
             >
@@ -349,7 +353,9 @@ export default function Dashboard() {
             <Button
               variant="outline"
               size="icon"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => {
+                setSettingsOpen(true);
+              }}
               title="Tailscale connection settings"
             >
               <Settings className="h-4 w-4" />
@@ -529,7 +535,9 @@ export default function Dashboard() {
                         <button
                           key={device.id}
                           type="button"
-                          onClick={() => setSelectedDevice(device)}
+                          onClick={() => {
+                            setSelectedDevice(device);
+                          }}
                           className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-muted/50 transition-colors"
                         >
                           <span className="flex-1 min-w-0">
@@ -571,7 +579,9 @@ export default function Dashboard() {
           <DeviceModal
             device={selectedDevice}
             isOpen={true}
-            onClose={() => setSelectedDevice(null)}
+            onClose={() => {
+              setSelectedDevice(null);
+            }}
           />
         </Suspense>
       ) : null}
@@ -581,7 +591,9 @@ export default function Dashboard() {
         <Suspense fallback={null}>
           <TailscaleSettingsDialog
             isOpen={true}
-            onClose={() => setSettingsOpen(false)}
+            onClose={() => {
+              setSettingsOpen(false);
+            }}
           />
         </Suspense>
       ) : null}
@@ -591,7 +603,9 @@ export default function Dashboard() {
         <Suspense fallback={null}>
           <PolicyPanel
             isOpen={true}
-            onClose={() => setPolicyOpen(false)}
+            onClose={() => {
+              setPolicyOpen(false);
+            }}
             state={policyState}
           />
         </Suspense>

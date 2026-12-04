@@ -61,13 +61,13 @@ function nearestCrossingSpacing(sorted: number[], val: number): number {
 export function resolveCrossingsForScene(res: LayoutResult): CachedResolvedCrossing[] {
   if (res.validation.crossings.length === 0) return [];
   const edgeById = new Map(res.edges.map((e) => [e.id, e]));
-  const raw: Array<{
+  const raw: {
     e1: LayoutResult["edges"][number];
     e2: LayoutResult["edges"][number];
     hEdge: LayoutResult["edges"][number];
     vEdge: LayoutResult["edges"][number];
     pt: Point2D;
-  }> = [];
+  }[] = [];
   const hCrossXs = new Map<string, number[]>();
   const vCrossYs = new Map<string, number[]>();
 
@@ -202,7 +202,7 @@ function emitHaloBucket(
   const solidByStyle = new Map<string, { color: string; sw: string; parts: string[] }>();
   const dashedByStyle = new Map<
     string,
-    { color: string; sw: string; dash: string; lines: Array<[number, number, number]> }
+    { color: string; sw: string; dash: string; lines: [number, number, number][] }
   >();
 
   for (const row of rowsMap.values()) {
@@ -284,7 +284,7 @@ export function renderBatchedCrossingHalos(
   const svgRoot = container.querySelector("svg");
   if (!svgRoot) return;
   const existingLayer = svgRoot.querySelector<SVGGElement>('g[data-layout-kind="crossing-halos"]');
-  if (filter.hidden || !showGaps || !isOrthoScene || crossings.length === 0) {
+  if (filter.hidden === true || !showGaps || !isOrthoScene || crossings.length === 0) {
     existingLayer?.remove();
     return;
   }
@@ -294,7 +294,7 @@ export function renderBatchedCrossingHalos(
 
   const view = graph.getView();
   const scale = view.scale || 1;
-  const tr = (view.translate as unknown as { x: number; y: number }) ?? { x: 0, y: 0 };
+  const tr = (view.translate as unknown as { x: number; y: number } | null | undefined) ?? { x: 0, y: 0 };
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
   const svgOriginX = svgRoot.getBoundingClientRect().left;
   const baseBreakGap = Math.max(1.5, 2.2 * scale);
@@ -305,7 +305,8 @@ export function renderBatchedCrossingHalos(
   haloLayer.setAttribute("transform", "translate(0.5,0.5)");
 
   const { excludeNodeIds, activeEdgeIds, activeLegendSpec } = filter;
-  const hasHighlight = Boolean(activeLegendSpec || (activeEdgeIds && activeEdgeIds.size > 0));
+  const hasHighlight =
+    Boolean(activeLegendSpec) || Boolean(activeEdgeIds && activeEdgeIds.size > 0);
   const activeSpansByRow = new Map<string, CrossingSpan[]>();
   const dimmedSpansByRow = hasHighlight ? new Map<string, CrossingSpan[]>() : null;
 

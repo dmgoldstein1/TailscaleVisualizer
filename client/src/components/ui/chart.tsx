@@ -18,9 +18,9 @@ export type ChartConfig = {
   );
 };
 
-type ChartContextProps = {
+interface ChartContextProps {
   config: ChartConfig;
-};
+}
 
 const ChartContext = React.createContext<ChartContextProps | null>(null);
 
@@ -34,6 +34,43 @@ function useChart() {
   return context;
 }
 
+const SAFE_CSS_IDENT = /^[A-Za-z0-9_-]+$/;
+const UNSAFE_CSS_VALUE = /[{};<>\\\r\n]|url\s*\(|expression\s*\(/i;
+
+const ChartStyle = ({ id, config }: { id: string; config: ChartConfig }) => {
+  const colorConfig = Object.entries(config).filter(
+    ([, itemConfig]) => Boolean(itemConfig.theme) || Boolean(itemConfig.color),
+  );
+  const safeId = id.replace(/[^A-Za-z0-9_-]/g, "");
+
+  if (!colorConfig.length || !safeId) {
+    return null;
+  }
+
+  const cssText = Object.entries(THEMES)
+    .map(([theme, prefix]) => {
+      const declarations = colorConfig
+        .map(([key, itemConfig]) => {
+          if (!SAFE_CSS_IDENT.test(key)) return null;
+          const themeColor =
+            itemConfig.theme?.[theme as keyof typeof itemConfig.theme];
+          const color =
+            themeColor && themeColor.length > 0 ? themeColor : itemConfig.color;
+          if (!color || UNSAFE_CSS_VALUE.test(color)) return null;
+          return `  --color-${key}: ${color};`;
+        })
+        .filter(Boolean)
+        .join("\n");
+      return declarations
+        ? `\n${prefix} [data-chart=${safeId}] {\n${declarations}\n}\n`
+        : "";
+    })
+    .filter(Boolean)
+    .join("\n");
+
+  return cssText ? <style>{cssText}</style> : null;
+};
+
 const ChartContainer = React.forwardRef<
   HTMLDivElement,
   React.ComponentProps<"div"> & {
@@ -44,7 +81,8 @@ const ChartContainer = React.forwardRef<
   }
 >(({ id, className, children, config, ...props }, ref) => {
   const uniqueId = React.useId();
-  const chartId = `chart-${id || uniqueId.replace(/:/g, "")}`;
+  const resolvedId = id && id.length > 0 ? id : uniqueId.replace(/:/g, "");
+  const chartId = `chart-${resolvedId}`;
 
   const contextValue = React.useMemo(() => ({ config }), [config]);
 
@@ -69,51 +107,66 @@ const ChartContainer = React.forwardRef<
 });
 ChartContainer.displayName = "Chart";
 
-const SAFE_CSS_IDENT = /^[A-Za-z0-9_-]+$/;
-const UNSAFE_CSS_VALUE = /[{};<>\\\r\n]|url\s*\(|expression\s*\(/i;
-
-const ChartStyle = ({ id, config }: { id: string; config: ChartConfig }) => {
-  const colorConfig = Object.entries(config).filter(
-    ([, itemConfig]) => itemConfig.theme || itemConfig.color,
-  );
-  const safeId = id.replace(/[^A-Za-z0-9_-]/g, "");
-
-  if (!colorConfig.length || !safeId) {
-    return null;
-  }
-
-  const cssText = Object.entries(THEMES)
-    .map(([theme, prefix]) => {
-      const declarations = colorConfig
-        .map(([key, itemConfig]) => {
-          if (!SAFE_CSS_IDENT.test(key)) return null;
-          const color =
-            itemConfig.theme?.[theme as keyof typeof itemConfig.theme] ||
-            itemConfig.color;
-          if (!color || UNSAFE_CSS_VALUE.test(color)) return null;
-          return `  --color-${key}: ${color};`;
-        })
-        .filter(Boolean)
-        .join("\n");
-      return declarations
-        ? `\n${prefix} [data-chart=${safeId}] {\n${declarations}\n}\n`
-        : "";
-    })
-    .filter(Boolean)
-    .join("\n");
-
-  return cssText ? <style>{cssText}</style> : null;
-};
-
 const ChartTooltip = RechartsPrimitive.Tooltip;
 
-type TooltipEntry = {
+interface TooltipEntry {
   name?: unknown;
   dataKey?: unknown;
   value?: unknown;
   color?: string;
   payload?: Record<string, unknown> & { fill?: unknown };
-};
+}
+
+function resolveChartKey(...candidates: unknown[]): string {
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.length > 0) {
+      return candidate;
+    }
+    if (typeof candidate === "number" && Number.isFinite(candidate)) {
+      return String(candidate);
+    }
+  }
+  return "value";
+}
+
+// Helper to extract item config from a payload.
+function getPayloadConfigFromPayload(
+  config: ChartConfig,
+  payload: unknown,
+  key: string,
+) {
+  if (typeof payload !== "object" || payload === null) {
+    return undefined;
+  }
+
+  const payloadPayload =
+    "payload" in payload &&
+    typeof payload.payload === "object" &&
+    payload.payload !== null
+      ? payload.payload
+      : undefined;
+
+  let configLabelKey: string = key;
+
+  if (
+    key in payload &&
+    typeof payload[key as keyof typeof payload] === "string"
+  ) {
+    configLabelKey = payload[key as keyof typeof payload] as string;
+  } else if (
+    payloadPayload &&
+    key in payloadPayload &&
+    typeof payloadPayload[key as keyof typeof payloadPayload] === "string"
+  ) {
+    configLabelKey = payloadPayload[
+      key as keyof typeof payloadPayload
+    ] as string;
+  }
+
+  return configLabelKey in config
+    ? config[configLabelKey]
+    : config[key];
+}
 
 const ChartTooltipContent = React.forwardRef<
   HTMLDivElement,
@@ -167,11 +220,17 @@ const ChartTooltipContent = React.forwardRef<
       }
 
       const [item] = payload;
-      const key = `${labelKey || item.dataKey || item.name || "value"}`;
+      const key = resolveChartKey(labelKey, item.dataKey, item.name);
       const itemConfig = getPayloadConfigFromPayload(config, item, key);
+      const labelEntry =
+        !labelKey &&
+        typeof label === "string" &&
+        Object.prototype.hasOwnProperty.call(config, label)
+          ? config[label]
+          : undefined;
       const value =
         !labelKey && typeof label === "string"
-          ? config[label as keyof typeof config]?.label || label
+          ? (labelEntry?.label ?? label)
           : itemConfig?.label;
 
       if (labelFormatter) {
@@ -214,7 +273,7 @@ const ChartTooltipContent = React.forwardRef<
         {!nestLabel ? tooltipLabel : null}
         <div className="grid gap-1.5">
           {payload.map((item: TooltipEntry, index: number) => {
-            const key = `${nameKey || item.name || item.dataKey || "value"}`;
+            const key = resolveChartKey(nameKey, item.name, item.dataKey);
             const itemConfig = getPayloadConfigFromPayload(config, item, key);
             const rawPayload =
               item.payload && typeof item.payload === "object"
@@ -224,7 +283,8 @@ const ChartTooltipContent = React.forwardRef<
               typeof rawPayload?.fill === "string"
                 ? rawPayload.fill
                 : undefined;
-            const indicatorColor = color || fill || item.color;
+            const indicatorColor =
+              color ?? (fill && fill.length > 0 ? fill : undefined) ?? item.color;
 
             return (
               <div
@@ -302,11 +362,11 @@ const ChartLegend = RechartsPrimitive.Legend;
 const ChartLegendContent = React.forwardRef<
   HTMLDivElement,
   React.ComponentProps<"div"> & {
-    payload?: Array<{
+    payload?: {
       value?: unknown;
       dataKey?: unknown;
       color?: string;
-    }>;
+    }[];
     verticalAlign?: "top" | "bottom";
     hideIcon?: boolean;
     nameKey?: string;
@@ -332,7 +392,7 @@ const ChartLegendContent = React.forwardRef<
         )}
       >
         {payload.map((item) => {
-          const key = `${nameKey || item.dataKey || "value"}`;
+          const key = resolveChartKey(nameKey, item.dataKey);
           const itemConfig = getPayloadConfigFromPayload(config, item, key);
 
           return (
@@ -361,45 +421,6 @@ const ChartLegendContent = React.forwardRef<
   },
 );
 ChartLegendContent.displayName = "ChartLegend";
-
-// Helper to extract item config from a payload.
-function getPayloadConfigFromPayload(
-  config: ChartConfig,
-  payload: unknown,
-  key: string,
-) {
-  if (typeof payload !== "object" || payload === null) {
-    return undefined;
-  }
-
-  const payloadPayload =
-    "payload" in payload &&
-    typeof payload.payload === "object" &&
-    payload.payload !== null
-      ? payload.payload
-      : undefined;
-
-  let configLabelKey: string = key;
-
-  if (
-    key in payload &&
-    typeof payload[key as keyof typeof payload] === "string"
-  ) {
-    configLabelKey = payload[key as keyof typeof payload] as string;
-  } else if (
-    payloadPayload &&
-    key in payloadPayload &&
-    typeof payloadPayload[key as keyof typeof payloadPayload] === "string"
-  ) {
-    configLabelKey = payloadPayload[
-      key as keyof typeof payloadPayload
-    ] as string;
-  }
-
-  return configLabelKey in config
-    ? config[configLabelKey]
-    : config[key as keyof typeof config];
-}
 
 export {
   ChartContainer,
