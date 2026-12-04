@@ -4,13 +4,11 @@ Real-time web app that visualizes your Tailscale network: interactive topology m
 
 ## Container image
 
-Production image is built from a **Docker Hardened Image**:
+Production image is built on **Google Distroless Node.js 24**:
 
-- Base: `dhi.io/node:24-alpine` (runtime), built with `dhi.io/node:24-alpine-dev`
-- Runs as non-root `node` (uid 1000), no shell in the final image
-- `docker scout`: **0 critical / 0 high** vulnerabilities
-
-> First pull may ask you to authenticate once: `docker login dhi.io` (any Docker ID works; the image has a public entitlement).
+- Base: `gcr.io/distroless/nodejs24-debian13:nonroot` (runtime), built with `node:24-trixie-slim`
+- Runs as non-root uid `65532` (`nonroot`), with no shell or package manager in the final image
+- No registry login required
 
 ## Prerequisites
 
@@ -97,7 +95,7 @@ docker compose down            # or: docker stop tailscale-viz && docker rm tail
 docker compose up --build -d   # rebuild after pulling new code
 ```
 
-> Note: `docker-start.sh` and `docker-compose.grafana.yml` in this repo still reference the old `6000:3000` port mapping and are **not** the supported path — use `docker-compose.yml` (5000:5000) above. The Grafana stack is optional/legacy; the app's own `/metrics` endpoint is what you scrape (see below).
+> Note: The legacy Grafana stack is archived under `DEPRECATED/grafana/`; the app's own `/metrics` endpoint is what Prometheus scrapes (see below). `./docker-start.sh` picks a free host port starting at `5000` and enables `--profile policy` automatically when the sibling analyzer checkout is present.
 
 ## Using the dashboard
 
@@ -118,12 +116,17 @@ Browser-entered credentials live in server memory only — a container restart c
 
 ### Views
 
-- **Network Topology** tab — interactive map of devices and connections. Zoom in/out, reset view, click a node for details.
-- **Device Chart** tab — status donut and per-type bars (live, follows search), plus a compact device list; click a row for details.
+- **Network Topology** tab — interactive constrained topology canvas (`@maxgraph/core`) supporting smooth curved and orthogonal (90°) edge routing, crossing gap indicators, ACL rule color/legend filtering, `.drawio` XML export/import, manual node dragging with persistent anchors, zoom/pan, and device click-through.
+- **Tag Topology** tab — policy-centric view collapsing devices into their assigned and policy-defined tags, with shared protocol color parity and member device inspection on click.
+- **Device Chart** tab — per-tag and per-type device breakdowns (live, follows search/filters), plus a compact device list; click a row for details.
 - **Header** — live connection dot (green = WebSocket connected), tailnet name (coordinator hostname, device domain, or configured tailnet — never the demo fallback with real data), device search (name/hostname/IP), **policy shield button (opens the analyzer)**, refresh button (re-pulls from the Tailscale API), **settings (gear) button for entering Tailscale API key or OAuth client credentials in the browser**, dark/light toggle, notifications bell (static count).
-- **Sidebar** — online/offline/unstable counts, status filters, device-type counts, live recent-activity feed (seeded from current devices, appended on every WebSocket device update).
-- **Device modal** — click any device: status, IP, last seen, OS, hostname, tags. SSH/Ping buttons are stubs (they only log; no connection is opened).
+- **Sidebar** — device-type and tag filters, device visibility toggles, and live recent-activity feed (seeded from current devices, appended on every WebSocket device update).
+- **Device modal** — click any device: hostname, IP, OS, tags, and last seen.
 - **Policy panel** (shield icon) — analyzes the live HuJSON policy with the sibling `tailscale_access_controls` engine: findings by severity, tag reachability, every comment with line numbers, the quarantine guard checked against the live device inventory, and a comment-preserving editor with local analyze / Tailscale validate / optional apply.
+
+## Historical planning & verification artifacts
+
+Historical design specifications, graph-drawing and OAuth research notes, phase reports, verification snapshots, and screenshots are archived under [`PlanningArtifacts/`](PlanningArtifacts/README.md). They are excluded from production Docker builds via `.dockerignore`.
 
 ## Policy analysis
 
@@ -142,7 +145,7 @@ grammar and 59 rules in TypeScript. The analyzer is the single source of truth;
   `TAILSCALE_POLICY_PYTHON`.
 - **HTTP sidecar mode** — set `POLICY_ENGINE_URL` (e.g.
   `http://policy-engine:8787`) and run the stdlib service
-  (`scripts/policy_service.py`). This is how the Python-free DHI web image gets
+  (`scripts/policy_service.py`). This is how the Python-free Distroless web image gets
   analysis:
 
   ```bash
@@ -276,11 +279,10 @@ Stack: React 19 + Vite 8 + Tailwind 4 frontend; Express 5 + `ws` backend; in-mem
 
 - **Git**: real credentials live only in `.env` (or an `*.env` credentials file such as `oauth_read_only.env`), which is git-ignored (along with `*.pem`, `*.key`, `secrets/`). Only `*.example` placeholder files are tracked. Run `npm run setup:hooks` once per clone to block secret-bearing commits locally (pre-commit hook → `npm run check:secrets`, which fails on anything resembling a real key/token), and CI (`.github/workflows/secret-scan.yml`) enforces the same check on every push/PR.
 - **Browser-entered keys**: the settings dialog stores the API key or OAuth client secret in server memory only, never writes it to disk, never logs it, and the status API exposes at most its last 4 characters.
-- **Docker image**: `.dockerignore` excludes all `.env*` files, the `Dockerfile` sets no secret `ARG`/`ENV`, and the final image contains only `dist/`, `node_modules/`, and `package.json` (verified — no `.env` in `/app`, no secrets in image config).
+- **Docker image**: `.dockerignore` excludes all `.env*` files, the `Dockerfile` sets no secret `ARG`/`ENV`, and the final image contains only `dist/`, `node_modules/`, `package.json`, and `tailscale-devices.json` (verified — no `.env` in `/app`, no secrets in image config).
 
 ## Troubleshooting
 
 - **Empty dashboard / demo data**: normal without any credential (`TAILSCALE_API_KEY`, OAuth env vars/`TAILSCALE_OAUTH_FILE`, or browser-entered). Check `GET /api/debug/tailscale` — `permission_denied` means the credential lacks `devices:read` (a read-only OAuth client has it); `unauthorized` means bad key/secret/tailnet.
 - **Container unhealthy**: the probe hits `/api/network/stats` inside the container. Check `docker logs`, and confirm nothing else occupies host port 5000.
-- **`dhi.io` pull fails**: run `docker login dhi.io` once, then retry the build.
 - **WebSocket shows disconnected**: the UI connects to `/ws` on the same host — serve the frontend from the container (don't open `dist/public` files directly) and check for proxies stripping Upgrade headers.

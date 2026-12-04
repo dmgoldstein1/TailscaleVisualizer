@@ -65,7 +65,12 @@ function severityLabel(counts: Record<PolicySeverity, number> | undefined) {
 }
 
 function FindingRow({ finding }: { finding: PolicyFinding }) {
-  const style = SEVERITY_STYLES[finding.severity] ?? SEVERITY_STYLES.info;
+  const style = Object.prototype.hasOwnProperty.call(
+    SEVERITY_STYLES,
+    finding.severity,
+  )
+    ? SEVERITY_STYLES[finding.severity]
+    : SEVERITY_STYLES.info;
   const Icon = style.icon;
   return (
     <div className="rounded-md border bg-card p-3">
@@ -130,6 +135,34 @@ function ReachabilityRow({ row }: { row: PolicyReachability }) {
         <div>
           <span className="text-muted-foreground">Reachable from: </span>
           {row.reachable_from.length > 0 ? row.reachable_from.join(", ") : "nothing"}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EmptyAnalysis({ state }: { state: PolicyState | undefined }) {
+  return (
+    <div className="rounded-md border bg-card p-6">
+      <div className="flex items-start gap-3">
+        <Info className="mt-0.5 h-5 w-5 text-muted-foreground" />
+        <div className="space-y-1 text-sm">
+          <p className="font-medium">No policy analysis yet</p>
+          <p className="text-muted-foreground">
+            {state?.available
+              ? "The live policy was loaded but the analyzer did not produce a report."
+              : "Connect with Tailscale credentials to load the live policy, or paste a policy in the Policy tab and choose Analyze draft."}
+          </p>
+          {state?.error ? (
+            <p className="text-destructive">{state.error}</p>
+          ) : null}
+          {state?.warnings?.length ? (
+            <ul className="list-disc pl-4 text-xs text-muted-foreground">
+              {state.warnings.map((warning, index) => (
+                <li key={index}>{warning}</li>
+              ))}
+            </ul>
+          ) : null}
         </div>
       </div>
     </div>
@@ -301,7 +334,12 @@ export function PolicyPanel({ isOpen, onClose, state }: PolicyPanelProps) {
     applyMutation.isPending;
 
   return (
-    <Sheet open={isOpen} onOpenChange={(open) => !open && onClose()}>
+    <Sheet
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
       <SheetContent
         side="right"
         className="flex w-full flex-col gap-0 p-0 sm:max-w-2xl lg:max-w-4xl"
@@ -550,7 +588,9 @@ export function PolicyPanel({ isOpen, onClose, state }: PolicyPanelProps) {
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   size="sm"
-                  onClick={() => checkMutation.mutate()}
+                  onClick={() => {
+                    checkMutation.mutate();
+                  }}
                   disabled={busy || !draft.trim()}
                 >
                   <RefreshCw
@@ -564,7 +604,9 @@ export function PolicyPanel({ isOpen, onClose, state }: PolicyPanelProps) {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => formatMutation.mutate()}
+                  onClick={() => {
+                    formatMutation.mutate();
+                  }}
                   disabled={busy || !draft.trim()}
                 >
                   <Sparkles className="mr-1.5 h-3.5 w-3.5" />
@@ -583,7 +625,9 @@ export function PolicyPanel({ isOpen, onClose, state }: PolicyPanelProps) {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => validateMutation.mutate()}
+                    onClick={() => {
+                      validateMutation.mutate();
+                    }}
                     disabled={busy || !draft.trim()}
                   >
                     <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />
@@ -591,7 +635,9 @@ export function PolicyPanel({ isOpen, onClose, state }: PolicyPanelProps) {
                   </Button>
                   <Button
                     size="sm"
-                    onClick={() => applyMutation.mutate()}
+                    onClick={() => {
+                      applyMutation.mutate();
+                    }}
                     disabled={busy || !draft.trim() || !state?.writable}
                     title={
                       state?.writable
@@ -668,33 +714,5 @@ export function PolicyPanel({ isOpen, onClose, state }: PolicyPanelProps) {
         </Tabs>
       </SheetContent>
     </Sheet>
-  );
-}
-
-function EmptyAnalysis({ state }: { state: PolicyState | undefined }) {
-  return (
-    <div className="rounded-md border bg-card p-6">
-      <div className="flex items-start gap-3">
-        <Info className="mt-0.5 h-5 w-5 text-muted-foreground" />
-        <div className="space-y-1 text-sm">
-          <p className="font-medium">No policy analysis yet</p>
-          <p className="text-muted-foreground">
-            {state?.available
-              ? "The live policy was loaded but the analyzer did not produce a report."
-              : "Connect with Tailscale credentials to load the live policy, or paste a policy in the Policy tab and choose Analyze draft."}
-          </p>
-          {state?.error ? (
-            <p className="text-destructive">{state.error}</p>
-          ) : null}
-          {state?.warnings?.length ? (
-            <ul className="list-disc pl-4 text-xs text-muted-foreground">
-              {state.warnings.map((warning, index) => (
-                <li key={index}>{warning}</li>
-              ))}
-            </ul>
-          ) : null}
-        </div>
-      </div>
-    </div>
   );
 }

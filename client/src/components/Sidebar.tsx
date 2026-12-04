@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { PanelLeftClose } from "lucide-react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Badge } from "@/components/ui/badge";
@@ -49,12 +49,6 @@ interface SidebarProps {
   onCollapse?: () => void;
 }
 
-function statusDot(status: string): string {
-  if (status === "connected") return "bg-connected-green";
-  if (status === "unstable") return "bg-warning-yellow";
-  return "bg-muted-foreground";
-}
-
 function FacetRow({
   id,
   checked,
@@ -77,7 +71,9 @@ function FacetRow({
       <Checkbox
         id={id}
         checked={checked}
-        onCheckedChange={(c) => onChecked(c === true)}
+        onCheckedChange={(c) => {
+          onChecked(c === true);
+        }}
       />
       <label
         htmlFor={id}
@@ -94,7 +90,7 @@ function FacetRow({
   );
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   devices,
   aclLinks,
   filters,
@@ -103,44 +99,39 @@ export function Sidebar({
   definedTags,
   onCollapse,
 }: SidebarProps) {
-  const patch = (p: Partial<TopologyNodeFilters>) =>
+  const patch = (p: Partial<TopologyNodeFilters>) => {
     onChange({ ...filters, ...p });
+  };
 
   const toggleId = (list: number[], id: number) =>
     list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
 
-  const toggleTag = (tag: string) =>
+  const toggleTag = (tag: string) => {
     patch({
       hiddenTags: filters.hiddenTags.includes(tag)
         ? filters.hiddenTags.filter((t) => t !== tag)
         : [...filters.hiddenTags, tag],
     });
+  };
 
   const counts = useMemo(() => {
-    const status: Record<string, number> = {
-      connected: 0,
-      disconnected: 0,
-      unstable: 0,
-    };
     const type: Record<string, number> = {
       desktop: 0,
       mobile: 0,
       server: 0,
     };
-    const tag: Record<string, number> = {};
+    const tag: Partial<Record<string, number>> = {};
     let untagged = 0;
     for (const d of devices) {
-      if (d.status in status) status[d.status] += 1;
-      else status.disconnected += 1;
       if (d.deviceType in type) type[d.deviceType] += 1;
       const tags = d.tags ?? [];
       if (tags.length === 0) untagged += 1;
       for (const t of tags) tag[t] = (tag[t] ?? 0) + 1;
     }
-    return { status, type, tag, untagged };
+    return { type, tag, untagged };
   }, [devices]);
 
-  const tags = useMemo(() => {
+  const tags = useMemo<string[]>(() => {
     const set = new Set(distinctTags(devices));
     for (const t of definedTags) {
       const tag = t.trim();
@@ -227,7 +218,9 @@ export function Sidebar({
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => onChange(defaultNodeFilters())}
+              onClick={() => {
+                onChange(defaultNodeFilters());
+              }}
               title="Reset all node filters"
             >
               Reset
@@ -255,7 +248,9 @@ export function Sidebar({
             <div className="flex gap-1 text-xs">
               <button
                 type="button"
-                onClick={() => patch({ hiddenIds: [] })}
+                onClick={() => {
+                  patch({ hiddenIds: [] });
+                }}
                 className="text-muted-foreground hover:text-foreground"
               >
                 Show all
@@ -263,9 +258,9 @@ export function Sidebar({
               <span className="text-muted-foreground">·</span>
               <button
                 type="button"
-                onClick={() =>
-                  patch({ hiddenIds: devices.map((d) => d.id) })
-                }
+                onClick={() => {
+                  patch({ hiddenIds: devices.map((d) => d.id) });
+                }}
                 className="text-muted-foreground hover:text-foreground"
               >
                 Hide all
@@ -280,10 +275,12 @@ export function Sidebar({
                 <div
                   key={d.id}
                   title={`${shortDeviceName(d.name)} (${d.ipAddress})`}
-                  onMouseEnter={() => setHoveredId(d.id)}
-                  onMouseLeave={() =>
-                    setHoveredId((prev) => (prev === d.id ? null : prev))
-                  }
+                  onMouseEnter={() => {
+                    setHoveredId(d.id);
+                  }}
+                  onMouseLeave={() => {
+                    setHoveredId((prev) => (prev === d.id ? null : prev));
+                  }}
                   className={`flex items-center space-x-2 rounded-md px-1 py-1 hover:bg-muted/50 ${
                     visible ? "" : "opacity-50"
                   }`}
@@ -291,12 +288,9 @@ export function Sidebar({
                   <Checkbox
                     id={`node-filter-node-${d.id}`}
                     checked={included}
-                    onCheckedChange={() =>
-                      patch({ hiddenIds: toggleId(filters.hiddenIds, d.id) })
-                    }
-                  />
-                  <span
-                    className={`h-2 w-2 rounded-full shrink-0 ${statusDot(d.status)}`}
+                    onCheckedChange={() => {
+                      patch({ hiddenIds: toggleId(filters.hiddenIds, d.id) });
+                    }}
                   />
                   <label
                     htmlFor={`node-filter-node-${d.id}`}
@@ -312,45 +306,6 @@ export function Sidebar({
 
         <Separator />
 
-        {/* Status */}
-        <div className="space-y-3">
-          <h3 className="text-md font-medium">Status</h3>
-          <div className="space-y-2">
-            <FacetRow
-              id="node-filter-online"
-              checked={filters.showConnected}
-              onChecked={(c) => patch({ showConnected: c })}
-              label="Online"
-              count={counts.status.connected}
-              dimmed={!lit(hovered?.status === "connected")}
-            />
-            <FacetRow
-              id="node-filter-offline"
-              checked={filters.showDisconnected}
-              onChecked={(c) => patch({ showDisconnected: c })}
-              label="Offline"
-              count={counts.status.disconnected}
-              dimmed={
-                !lit(
-                  hovered !== null &&
-                    hovered.status !== "connected" &&
-                    hovered.status !== "unstable",
-                )
-              }
-            />
-            <FacetRow
-              id="node-filter-unstable"
-              checked={filters.showUnstable}
-              onChecked={(c) => patch({ showUnstable: c })}
-              label="Unstable"
-              count={counts.status.unstable}
-              dimmed={!lit(hovered?.status === "unstable")}
-            />
-          </div>
-        </div>
-
-        <Separator />
-
         {/* Device type */}
         <div className="space-y-3">
           <h3 className="text-md font-medium">Device type</h3>
@@ -358,7 +313,9 @@ export function Sidebar({
             <FacetRow
               id="node-filter-desktop"
               checked={filters.showDesktop}
-              onChecked={(c) => patch({ showDesktop: c })}
+              onChecked={(c) => {
+                patch({ showDesktop: c });
+              }}
               label="Desktop"
               count={counts.type.desktop}
               dimmed={!lit(hovered?.deviceType === "desktop")}
@@ -366,7 +323,9 @@ export function Sidebar({
             <FacetRow
               id="node-filter-mobile"
               checked={filters.showMobile}
-              onChecked={(c) => patch({ showMobile: c })}
+              onChecked={(c) => {
+                patch({ showMobile: c });
+              }}
               label="Mobile"
               count={counts.type.mobile}
               dimmed={!lit(hovered?.deviceType === "mobile")}
@@ -374,7 +333,9 @@ export function Sidebar({
             <FacetRow
               id="node-filter-server"
               checked={filters.showServer}
-              onChecked={(c) => patch({ showServer: c })}
+              onChecked={(c) => {
+                patch({ showServer: c });
+              }}
               label="Server"
               count={counts.type.server}
               dimmed={!lit(hovered?.deviceType === "server")}
@@ -393,12 +354,14 @@ export function Sidebar({
             </p>
           ) : (
             <div className="space-y-2">
-              {tags.map((t) => (
+              {tags.map((t: string) => (
                 <FacetRow
                   key={t}
                   id={`node-filter-tag-${t}`}
                   checked={!filters.hiddenTags.includes(t)}
-                  onChecked={() => toggleTag(t)}
+                  onChecked={() => {
+                    toggleTag(t);
+                  }}
                   label={shortTagName(t)}
                   count={counts.tag[t] ?? 0}
                   dimmed={!lit(hoverTags.has(t))}
@@ -408,7 +371,9 @@ export function Sidebar({
                 <FacetRow
                   id="node-filter-tag-untagged"
                   checked={!filters.hiddenTags.includes(UNTAGGED)}
-                  onChecked={() => toggleTag(UNTAGGED)}
+                  onChecked={() => {
+                    toggleTag(UNTAGGED);
+                  }}
                   label={
                     <span className="italic text-muted-foreground">
                       {UNTAGGED}
@@ -492,15 +457,15 @@ export function Sidebar({
             <div className="flex items-center gap-2 pl-6">
               <Select
                 value={conn.proto}
-                onValueChange={(v) =>
+                onValueChange={(v) => {
                   patch({
                     connection: {
                       kind: "port",
                       proto: v as "tcp" | "udp",
                       port: conn.port,
                     },
-                  })
-                }
+                  });
+                }}
               >
                 <SelectTrigger
                   aria-label="Port protocol"
@@ -515,15 +480,15 @@ export function Sidebar({
               </Select>
               <Input
                 value={conn.port}
-                onChange={(e) =>
+                onChange={(e) => {
                   patch({
                     connection: {
                       kind: "port",
                       proto: conn.proto,
                       port: e.target.value.replace(/[^0-9]/g, "").slice(0, 5),
                     },
-                  })
-                }
+                  });
+                }}
                 placeholder="443"
                 inputMode="numeric"
                 aria-label="Port number"
@@ -539,4 +504,4 @@ export function Sidebar({
       </div>
     </div>
   );
-}
+});

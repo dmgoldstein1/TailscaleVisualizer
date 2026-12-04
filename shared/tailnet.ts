@@ -11,8 +11,21 @@
  *   your-tailnet.ts.net         -> your-tailnet.ts.net (unchanged)
  *   your-tailnet                -> your-tailnet (unchanged)
  */
+function trimTrailingDotSlashSpace(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const ch = value[end - 1];
+    if (ch === "." || ch === "/" || /\s/.test(ch)) {
+      end--;
+    } else {
+      break;
+    }
+  }
+  return value.slice(0, end);
+}
+
 export function parseTailnetInput(raw: string): string {
-  const cleaned = raw.trim().toLowerCase().replace(/[./\s]+$/, "");
+  const cleaned = trimTrailingDotSlashSpace(raw.trim().toLowerCase());
   if (!cleaned) return "";
   const TS_NET_SUFFIX = ".ts.net";
   if (!cleaned.endsWith(TS_NET_SUFFIX)) return cleaned;

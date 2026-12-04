@@ -24,3 +24,13 @@ grafana
 prometheus
 attached_assets
 scripts
+.layout-verification
+PlanningArtifacts
+DEPRECATED
+.codacy.yml
+.codacy
+.stylelintrc.json
+.shots
+.screenshots
+*.env
+.data

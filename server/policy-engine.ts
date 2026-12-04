@@ -29,14 +29,15 @@ const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 16;
 
-interface EngineLocation {
-  mode: "local" | "http";
-  root?: string;
-  bridge?: string;
-  cli?: string;
-  url?: string;
-  python: string;
-}
+type EngineLocation =
+  | { mode: "http"; url: string; python: string }
+  | {
+      mode: "local";
+      root: string;
+      bridge: string;
+      cli: string;
+      python: string;
+    };
 
 interface CachedAnalysis {
   value: PolicyAnalysisResult;
@@ -49,9 +50,31 @@ export function hashPolicy(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function firstExisting(candidates: Array<string | undefined>): string | null {
+function firstExisting(candidates: (string | undefined)[]): string | null {
   for (const candidate of candidates) {
     if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end--;
+  }
+  return value.slice(0, end);
+}
+
+function parseHttpUrl(raw: string | undefined): string | null {
+  const trimmed = raw ? trimTrailingSlashes(raw.trim()) : "";
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return trimmed;
+    }
+  } catch {
+    // Ignore malformed POLICY_ENGINE_URL and fall back to local python bridge.
   }
   return null;
 }
@@ -61,8 +84,9 @@ function firstExisting(candidates: Array<string | undefined>): string | null {
  * the web app (vendored `policy-engine/`) and then at the sibling checkout.
  */
 function locateEngine(): EngineLocation | null {
-  const url = process.env.POLICY_ENGINE_URL?.trim().replace(/\/+$/, "");
-  const python = process.env.TAILSCALE_POLICY_PYTHON?.trim() || "python3";
+  const url = parseHttpUrl(process.env.POLICY_ENGINE_URL);
+  const rawPython = process.env.TAILSCALE_POLICY_PYTHON?.trim();
+  const python = rawPython && rawPython.length > 0 ? rawPython : "python3";
   if (url) {
     return { mode: "http", url, python };
   }
@@ -94,7 +118,7 @@ export function getPolicyEngineStatus(): PolicyEngineStatus {
     };
   }
   if (engine.mode === "http") {
-    return { mode: "http", detail: engine.url!, contract: CONTRACT_VERSION };
+    return { mode: "http", detail: engine.url, contract: CONTRACT_VERSION };
   }
   return {
     mode: "local",
@@ -150,19 +174,20 @@ function runProcess(
     let stderr = "";
     let outputBytes = 0;
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       fn();
     };
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       child.kill("SIGKILL");
-      finish(() =>
-        reject(new Error(`policy engine timed out after ${timeoutMs}ms`)),
-      );
+      finish(() => {
+        reject(new Error(`policy engine timed out after ${timeoutMs}ms`));
+      });
     }, timeoutMs);
 
     child.stdout.setEncoding("utf8");
@@ -171,7 +196,9 @@ function runProcess(
       outputBytes += Buffer.byteLength(chunk);
       if (outputBytes > MAX_OUTPUT_BYTES) {
         child.kill("SIGKILL");
-        finish(() => reject(new Error("policy engine output exceeded 8 MB")));
+        finish(() => {
+          reject(new Error("policy engine output exceeded 8 MB"));
+        });
         return;
       }
       stdout += chunk;
@@ -180,21 +207,26 @@ function runProcess(
       if (stderr.length < 200_000) stderr += chunk;
     });
     child.on("error", (error) => {
-      finish(() =>
+      finish(() => {
         reject(
           new Error(
             `could not run ${command}: ${error.message}. ` +
               "Install Python 3 or set TAILSCALE_POLICY_PYTHON.",
           ),
-        ),
-      );
+        );
+      });
     });
     child.on("close", (code) => {
-      finish(() => resolve({ code, stdout, stderr }));
+      finish(() => {
+        resolve({ code, stdout, stderr });
+      });
     });
 
-    child.stdin.on("error", () => {
-      // The child may exit before reading stdin; the close handler reports it.
+    child.stdin.on("error", (err: NodeJS.ErrnoException) => {
+      // The child may exit before reading stdin (EPIPE); the close handler reports it.
+      if (err.code !== "EPIPE" && stderr.length < 200_000) {
+        stderr += err.message;
+      }
     });
     child.stdin.end(input);
   });
@@ -227,7 +259,9 @@ async function analyzeOverHttp(
   payload: string,
 ): Promise<PolicyAnalysisResult> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ANALYZE_TIMEOUT_MS);
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, ANALYZE_TIMEOUT_MS);
   try {
     const response = await fetch(`${url}/analyze`, {
       method: "POST",
@@ -289,13 +323,13 @@ export async function analyzePolicy(
 
   let result: PolicyAnalysisResult;
   if (engine.mode === "http") {
-    result = await analyzeOverHttp(engine.url!, payload);
+    result = await analyzeOverHttp(engine.url, payload);
   } else {
     const process = await runProcess(
       engine.python,
-      [engine.bridge!],
+      [engine.bridge],
       payload,
-      engine.root!,
+      engine.root,
       ANALYZE_TIMEOUT_MS,
     );
     if (!process.stdout.trim()) {
@@ -344,9 +378,9 @@ export async function formatPolicy(policyText: string): Promise<FormatResult> {
     fs.writeFileSync(file, policyText, "utf8");
     const result = await runProcess(
       engine.python,
-      [engine.cli!, "format", file, "--stdout"],
+      [engine.cli, "format", file, "--stdout"],
       "",
-      engine.root!,
+      engine.root,
       FORMAT_TIMEOUT_MS,
     );
     if (result.code !== 0) {

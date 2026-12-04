@@ -1,4 +1,11 @@
-import type { Express, Request, Response } from "express";
+import { randomInt } from "node:crypto";
+import type {
+  Express,
+  NextFunction,
+  Request,
+  RequestHandler,
+  Response,
+} from "express";
 import { createServer, type Server } from "http";
 import { WebSocketServer, WebSocket } from "ws";
 import { storage } from "./storage";
@@ -84,12 +91,22 @@ function parseId(req: Request, res: Response): number | null {
   return parsed.data.id;
 }
 
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>,
+): RequestHandler {
+  return (req, res, next) => {
+    void fn(req, res, next).catch((err: unknown) => {
+      next(err);
+    });
+  };
+}
+
 /** Escape Prometheus label values per exposition format. */
 function escapePromLabel(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
 }
 
-export async function registerRoutes(app: Express): Promise<Server> {
+export function registerRoutes(app: Express): Server {
   const httpServer = createServer(app);
 
   // WebSocket server for real-time updates. Uses noServer mode with an
@@ -133,7 +150,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           );
         }
       })
-      .catch((error) => {
+      .catch((error: unknown) => {
         console.error("Failed to send initial topology:", error);
       });
 
@@ -150,17 +167,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Broadcast updates to all connected clients
   function broadcastUpdate(update: DeviceUpdate) {
     const message = JSON.stringify(update);
-    clients.forEach((ws) => {
+    for (const ws of clients) {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(message);
       }
-    });
+    }
   }
 
   // API Routes
 
   // Get network topology
-  app.get("/api/network/topology", async (_req, res) => {
+  app.get("/api/network/topology", asyncHandler(async (_req, res) => {
     try {
       const topology = await storage.getNetworkTopology();
       res.json(topology);
@@ -168,33 +185,33 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Failed to fetch topology:", error);
       res.status(500).json({ error: "Failed to fetch network topology" });
     }
-  });
+  }));
 
   // Get ACL-permitted device links (directed pairs from the tailnet
   // policy file). Empty with an explanatory warning when no policy is
   // available (demo data, manual imports, or fetch failures).
-  app.get("/api/network/acl", async (_req, res) => {
+  app.get("/api/network/acl", asyncHandler(async (_req, res) => {
     try {
       res.json(await storage.getAclState());
     } catch (error) {
       console.error("Failed to fetch ACL links:", error);
       res.status(500).json({ error: "Failed to fetch ACL links" });
     }
-  });
+  }));
 
   // Live policy state: raw HuJSON, analysis, comments, quarantine, engine.
-  app.get("/api/policy", async (_req, res) => {
+  app.get("/api/policy", asyncHandler(async (_req, res) => {
     try {
       res.json(await storage.getPolicyState());
     } catch (error) {
       console.error("Failed to fetch policy state:", error);
       res.status(500).json({ error: "Failed to fetch policy state" });
     }
-  });
+  }));
 
   // Analyze the live policy or a draft (body.text). Pure local analysis;
   // never writes to Tailscale. `fresh` bypasses the in-process cache.
-  app.post("/api/policy/check", async (req, res) => {
+  app.post("/api/policy/check", asyncHandler(async (req, res) => {
     try {
       const parsed = policyCheckSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -226,11 +243,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Failed to analyze policy:", message);
       res.status(500).json({ error: "Failed to analyze policy", detail: message });
     }
-  });
+  }));
 
   // Reformat HuJSON in place (returned as text), preserving comments via
   // the upstream hujsonfmt. Refuses rather than dropping comments.
-  app.post("/api/policy/format", async (req, res) => {
+  app.post("/api/policy/format", asyncHandler(async (req, res) => {
     try {
       const parsed = policyTextSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -247,11 +264,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const message = error instanceof Error ? error.message : String(error);
       res.status(500).json({ error: "Failed to format policy", detail: message });
     }
-  });
+  }));
 
   // Validate + run policy tests against Tailscale without changing the
   // live policy. Requires a credential with policy_file read access.
-  app.post("/api/policy/validate", async (req, res) => {
+  app.post("/api/policy/validate", asyncHandler(async (req, res) => {
     try {
       const parsed = policyTextSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -268,12 +285,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const message = error instanceof Error ? error.message : String(error);
       res.status(502).json({ ok: false, message });
     }
-  });
+  }));
 
   // Apply a policy. Deliberately gated: requires ALLOW_POLICY_WRITE=true
   // and an explicit `confirm: true`, and sends If-Match when an ETag is
   // supplied so a concurrent edit becomes a 412 instead of a silent overwrite.
-  app.post("/api/policy/apply", async (req, res) => {
+  app.post("/api/policy/apply", asyncHandler(async (req, res) => {
     try {
       if (process.env.ALLOW_POLICY_WRITE !== "true") {
         res.status(403).json({
@@ -284,7 +301,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return;
       }
       const parsed = policyApplySchema.safeParse(req.body ?? {});
-      if (!parsed.success || parsed.data.confirm !== true) {
+      if (!parsed.success || !parsed.data.confirm) {
         res.status(400).json({
           error: "Invalid apply request",
           detail: "Body must include the policy text and confirm: true.",
@@ -313,10 +330,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         error instanceof TailscaleApiError && error.status === 412 ? 412 : 502;
       res.status(status).json({ ok: false, message });
     }
-  });
+  }));
 
   // Get all devices
-  app.get("/api/devices", async (_req, res) => {
+  app.get("/api/devices", asyncHandler(async (_req, res) => {
     try {
       const devices = await storage.getDevices();
       res.json(devices);
@@ -324,10 +341,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Failed to fetch devices:", error);
       res.status(500).json({ error: "Failed to fetch devices" });
     }
-  });
+  }));
 
   // Get specific device
-  app.get("/api/devices/:id", async (req, res) => {
+  app.get("/api/devices/:id", asyncHandler(async (req, res) => {
     try {
       const id = parseId(req, res);
       if (id === null) return;
@@ -341,10 +358,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Failed to fetch device:", error);
       res.status(500).json({ error: "Failed to fetch device" });
     }
-  });
+  }));
 
   // Update device status
-  app.patch("/api/devices/:id", async (req, res) => {
+  app.patch("/api/devices/:id", asyncHandler(async (req, res) => {
     try {
       const id = parseId(req, res);
       if (id === null) return;
@@ -385,10 +402,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Failed to update device:", error);
       res.status(500).json({ error: "Failed to update device" });
     }
-  });
+  }));
 
   // Create new device
-  app.post("/api/devices", async (req, res) => {
+  app.post("/api/devices", asyncHandler(async (req, res) => {
     try {
       const parsed = insertDeviceSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -420,10 +437,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         res.status(500).json({ error: "Failed to create device" });
       }
     }
-  });
+  }));
 
   // Delete device
-  app.delete("/api/devices/:id", async (req, res) => {
+  app.delete("/api/devices/:id", asyncHandler(async (req, res) => {
     try {
       const id = parseId(req, res);
       if (id === null) return;
@@ -449,10 +466,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Failed to delete device:", error);
       res.status(500).json({ error: "Failed to delete device" });
     }
-  });
+  }));
 
   // Get network stats
-  app.get("/api/network/stats", async (_req, res) => {
+  app.get("/api/network/stats", asyncHandler(async (_req, res) => {
     try {
       const stats = await storage.getNetworkStats();
       res.json(stats);
@@ -460,10 +477,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Failed to fetch stats:", error);
       res.status(500).json({ error: "Failed to fetch network stats" });
     }
-  });
+  }));
 
   // Simulate device status changes (for demo purposes)
-  app.post("/api/network/simulate", async (_req, res) => {
+  app.post("/api/network/simulate", asyncHandler(async (_req, res) => {
     try {
       const devices = await storage.getDevices();
       if (devices.length === 0) {
@@ -471,7 +488,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return;
       }
       const randomDevice =
-        devices[Math.floor(Math.random() * devices.length)];
+        devices[randomInt(0, devices.length)];
       if (!randomDevice) {
         res.status(404).json({ error: "No devices to simulate" });
         return;
@@ -481,7 +498,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const currentStatus = randomDevice.status;
       const alternatives = statuses.filter((s) => s !== currentStatus);
       const newStatus =
-        alternatives[Math.floor(Math.random() * alternatives.length)] ??
+        alternatives[randomInt(0, alternatives.length)] ??
         "connected";
 
       const updatedDevice = await storage.updateDevice(randomDevice.id, {
@@ -503,10 +520,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Failed to simulate device change:", error);
       res.status(500).json({ error: "Failed to simulate device change" });
     }
-  });
+  }));
 
   // Refresh data from Tailscale API
-  app.post("/api/network/refresh", async (_req, res) => {
+  app.post("/api/network/refresh", asyncHandler(async (_req, res) => {
     try {
       await storage.refreshFromTailscale();
 
@@ -524,10 +541,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         details: error instanceof Error ? error.message : "Unknown error",
       });
     }
-  });
+  }));
 
   // Debug endpoint to test API key permissions
-  app.get("/api/debug/tailscale", async (_req, res) => {
+  app.get("/api/debug/tailscale", asyncHandler(async (_req, res) => {
     try {
       const client = getTailscaleClient();
 
@@ -575,7 +592,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
             : "unknown",
       });
     }
-  });
+  }));
 
   // Current credential status for the GUI settings dialog.
   // The secret itself is never returned — only its last 4 characters.
@@ -586,7 +603,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Save credentials entered in the browser GUI. They are verified
   // against the live Tailscale API (OAuth clients via a real token
   // exchange) before they are stored.
-  app.put("/api/config/tailscale", async (req, res) => {
+  app.put("/api/config/tailscale", asyncHandler(async (req, res) => {
     const parsed = tailscaleCredentialsSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -643,10 +660,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         details: message,
       });
     }
-  });
+  }));
 
   // Forget browser-entered credentials and revert to environment/demo mode.
-  app.delete("/api/config/tailscale", async (_req, res) => {
+  app.delete("/api/config/tailscale", asyncHandler(async (_req, res) => {
     try {
       clearBrowserTailscaleConfig();
       resetTailscaleClient();
@@ -667,10 +684,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         details: message,
       });
     }
-  });
+  }));
 
   // Manual device import endpoint
-  app.post("/api/devices/import", async (req, res) => {
+  app.post("/api/devices/import", asyncHandler(async (req, res) => {
     try {
       const devices = await importFromTailscaleExport(
         JSON.stringify(req.body),
@@ -699,10 +716,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         details: message,
       });
     }
-  });
+  }));
 
   // Metrics endpoint for Prometheus/Grafana
-  app.get("/metrics", async (_req, res) => {
+  app.get("/metrics", asyncHandler(async (_req, res) => {
     try {
       const stats = await storage.getNetworkStats();
       const devices = await storage.getDevices();
@@ -768,7 +785,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Error generating metrics:", error);
       res.status(500).json({ error: "Failed to generate metrics" });
     }
-  });
+  }));
 
   // Periodic simulation of network changes (demo mode only — skipped with real data).
   // Stored so it doesn't keep the process alive in tests; cleared on server close.
@@ -787,17 +804,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
 
         // Randomly change device status
-        if (Math.random() < 0.3) {
+        if (randomInt(0, 10) < 3) {
           // 30% chance
           const randomDevice =
-            devices[Math.floor(Math.random() * devices.length)];
+            devices[randomInt(0, devices.length)];
           if (!randomDevice) return;
 
           const statuses = ["connected", "disconnected", "unstable"];
           const currentStatus = randomDevice.status;
           const alternatives = statuses.filter((s) => s !== currentStatus);
           const newStatus =
-            alternatives[Math.floor(Math.random() * alternatives.length)] ??
+            alternatives[randomInt(0, alternatives.length)] ??
             "connected";
 
           const updatedDevice = await storage.updateDevice(randomDevice.id, {
@@ -838,10 +855,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
   const POLL_MAX_DELAY_MS = 60_000;
   let pollFailures = 0;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let runPoll: (() => Promise<void>) | null = null;
 
   const scheduleNextPoll = (delayMs: number): void => {
     if (pollTimer !== undefined) clearTimeout(pollTimer);
-    pollTimer = setTimeout(() => void pollOnce(), delayMs);
+    pollTimer = setTimeout(() => {
+      void runPoll?.();
+    }, delayMs);
     if (typeof pollTimer.unref === "function") pollTimer.unref();
   };
 
@@ -879,7 +899,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           // re-resolve the permitted links (best effort, never throws).
           await storage.refreshAclFromTailscale();
         }
-        if (!changed && !membershipChanged) {
+        if (!changed) {
           scheduleNextPoll(POLL_BASE_DELAY_MS);
           return;
         }
@@ -891,14 +911,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
         error instanceof TailscaleApiError ? error.retryAfterMs : null;
       const delayMs = pollDelayAfterFailure(retryAfterMs);
       console.error(
-        `Periodic Tailscale refresh failed (retry in ${(delayMs / 1000).toFixed(1)}s):`,
-        error instanceof Error ? error.message : error,
+        "Periodic Tailscale refresh failed (retry in %ss): %s",
+        (delayMs / 1000).toFixed(1),
+        error instanceof Error ? error.message : String(error),
       );
       scheduleNextPoll(delayMs);
       return;
     }
     scheduleNextPoll(POLL_BASE_DELAY_MS);
   };
+  runPoll = pollOnce;
 
   scheduleNextPoll(POLL_BASE_DELAY_MS);
   httpServer.on("close", () => {

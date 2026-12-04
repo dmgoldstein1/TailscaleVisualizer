@@ -27,3 +27,4 @@ npm-debug.log*
 migrations
 .shots/
 .screenshots/
+.layout-verification/

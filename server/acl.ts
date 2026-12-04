@@ -18,20 +18,11 @@
 import type { TailscaleDevice } from "./tailscale";
 import type { AclLink, TagLink } from "@shared/schema";
 
-export interface AclPolicyFile {
-  acls?: AclRule[];
-  grants?: GrantRule[];
-  ssh?: SshRule[];
-  groups?: Record<string, string[]>;
-  hosts?: Record<string, string | string[]>;
-  tagOwners?: Record<string, string[]>;
-}
-
 /** `ssh` section entries: who may open an SSH session where, and as which local users. */
 export interface SshRule {
   action?: string;
-  src: string[];
-  dst: string[];
+  src?: string[];
+  dst?: string[];
   users?: string[];
 }
 
@@ -46,11 +37,20 @@ export interface AclRule {
 }
 
 export interface GrantRule {
-  src: string[];
-  dst: string[];
+  src?: string[];
+  dst?: string[];
   /** Network destinations, e.g. ["*:*"] or ["tcp:443"]. Absent for caps-only grants. */
   ip?: string[];
   caps?: unknown;
+}
+
+export interface AclPolicyFile {
+  acls?: AclRule[];
+  grants?: GrantRule[];
+  ssh?: SshRule[];
+  groups?: Record<string, string[]>;
+  hosts?: Record<string, string | string[]>;
+  tagOwners?: Record<string, string[]>;
 }
 
 export interface AclExpansion {
@@ -150,29 +150,34 @@ export function expandAclToLinks(
     }
   };
 
+  const safeTrimLower = (v: string | undefined): string =>
+    (v ?? "").trim().toLowerCase();
+
   const lite: DeviceLite[] = devices.map((d) => ({
     id: d.id,
-    user: (d.user ?? "").trim().toLowerCase(),
+    user: safeTrimLower(d.user),
     tags: (d.tags ?? []).map((t) => t.trim().toLowerCase()),
     ips: (d.addresses ?? []).map(normalizeIp).filter(Boolean),
-    hostname: (d.hostname ?? "").trim().toLowerCase(),
-    name: (d.name ?? "").trim().toLowerCase(),
-    isExternal: d.isExternal === true,
+    hostname: safeTrimLower(d.hostname),
+    name: safeTrimLower(d.name),
+    isExternal: Boolean(d.isExternal),
   }));
   const byUser = new Map<string, DeviceLite[]>();
   const byTag = new Map<string, DeviceLite[]>();
   for (const d of lite) {
     if (d.user) {
-      if (!byUser.has(d.user)) byUser.set(d.user, []);
-      byUser.get(d.user)!.push(d);
+      const userList = byUser.get(d.user) ?? [];
+      userList.push(d);
+      byUser.set(d.user, userList);
     }
     for (const t of d.tags) {
-      if (!byTag.has(t)) byTag.set(t, []);
-      byTag.get(t)!.push(d);
+      const tagList = byTag.get(t) ?? [];
+      tagList.push(d);
+      byTag.set(t, tagList);
     }
   }
-  const groups = policy?.groups ?? {};
-  const hosts = policy?.hosts ?? {};
+  const groups: Partial<Record<string, string[]>> = policy?.groups ?? {};
+  const hosts: Partial<Record<string, string | string[]>> = policy?.hosts ?? {};
   // Tags declared in tagOwners (lowercased): a rule naming one is
   // resolvable even when no device currently carries it — it expands
   // to zero links, honestly, instead of an "unresolvable" warning.

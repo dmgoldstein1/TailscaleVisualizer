@@ -102,8 +102,9 @@ function writePersistedCredentials(
     );
   } catch (error) {
     console.error(
-      `Could not persist browser Tailscale credentials to ${BROWSER_CREDS_FILE}:`,
-      error instanceof Error ? error.message : error,
+      "Could not persist browser Tailscale credentials to %s: %s",
+      BROWSER_CREDS_FILE,
+      error instanceof Error ? error.message : String(error),
     );
   }
 }

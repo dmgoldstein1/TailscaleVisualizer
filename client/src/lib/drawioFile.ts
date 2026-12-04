@@ -145,7 +145,9 @@ export function exportModelToDrawioXml(graph: Graph): string {
       xml += `          <mxGeometry ${gAttrs.join(" ")}>\n`;
       xml += `            <Array as="points">\n`;
       for (const p of wps) {
-        xml += `              <mxPoint x="${p.x}" y="${p.y}" />\n`;
+        if (Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          xml += `              <mxPoint x="${p.x}" y="${p.y}" />\n`;
+        }
       }
       xml += `            </Array>\n`;
       xml += `          </mxGeometry>\n`;
@@ -184,50 +186,4 @@ export function extractMxGraphModel(input: string): string {
 export interface EdgeWaypoint {
   x: number;
   y: number;
-}
-
-const WAYPOINT_STORE_KEY = "maxgraph-edge-waypoints-v3";
-const MAX_STORED_POINTS = 12;
-
-/** User-arranged edge waypoints, keyed by stable edge id. Survives reloads. */
-export function loadEdgeWaypoints(): Record<string, EdgeWaypoint[]> {
-  try {
-    const raw = localStorage.getItem(WAYPOINT_STORE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const out: Record<string, EdgeWaypoint[]> = {};
-    for (const [id, pts] of Object.entries(parsed)) {
-      if (!Array.isArray(pts) || pts.length === 0 || pts.length > MAX_STORED_POINTS) continue;
-      const clean = pts.filter(
-        (p): p is EdgeWaypoint =>
-          !!p &&
-          typeof (p as EdgeWaypoint).x === "number" &&
-          typeof (p as EdgeWaypoint).y === "number" &&
-          Number.isFinite((p as EdgeWaypoint).x) &&
-          Number.isFinite((p as EdgeWaypoint).y),
-      );
-      if (clean.length === pts.length) out[id] = clean;
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-/** Persist user-arranged edge waypoints (overwrites the previous map). */
-export function saveEdgeWaypoints(map: Record<string, EdgeWaypoint[]>): void {
-  try {
-    localStorage.setItem(WAYPOINT_STORE_KEY, JSON.stringify(map));
-  } catch {
-    // Private browsing etc. — waypoints simply don't persist.
-  }
-}
-
-/** Drop all persisted waypoints (fresh draft requested). */
-export function clearEdgeWaypoints(): void {
-  try {
-    localStorage.removeItem(WAYPOINT_STORE_KEY);
-  } catch {
-    // Nothing to clear.
-  }
 }

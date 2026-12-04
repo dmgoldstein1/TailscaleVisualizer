@@ -4,7 +4,7 @@ import {
   aclSpecUnrestricted,
   groupAclSpecs,
   isSshSpec,
-} from "./graphLayouts";
+} from "./aclSpecs";
 import { UNTAGGED } from "./nodeFilters";
 
 /**

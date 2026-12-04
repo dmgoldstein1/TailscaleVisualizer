@@ -1,33 +1,30 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ThemeProviderContext, type Theme } from "@/hooks/use-theme";
 
-type Theme = "dark" | "light";
-
-type ThemeProviderProps = {
+interface ThemeProviderProps {
   children: React.ReactNode;
   defaultTheme?: Theme;
-};
+}
 
-type ThemeProviderState = {
-  theme: Theme;
-  setTheme: (theme: Theme) => void;
-  toggleTheme: () => void;
-};
-
-const initialState: ThemeProviderState = {
-  theme: "dark",
-  setTheme: () => null,
-  toggleTheme: () => null,
-};
-
-const ThemeProviderContext = createContext<ThemeProviderState>(initialState);
+function readStoredTheme(fallback: Theme): Theme {
+  try {
+    const stored = localStorage.getItem("theme");
+    if (stored === "light" || stored === "dark") {
+      return stored;
+    }
+  } catch {
+    // Storage unavailable: keep default theme.
+  }
+  return fallback;
+}
 
 export function ThemeProvider({
   children,
   defaultTheme = "dark",
   ...props
 }: ThemeProviderProps) {
-  const [theme, setTheme] = useState<Theme>(
-    () => (localStorage.getItem("theme") as Theme) || defaultTheme,
+  const [theme, setThemeState] = useState<Theme>(() =>
+    readStoredTheme(defaultTheme),
   );
 
   useEffect(() => {
@@ -36,18 +33,35 @@ export function ThemeProvider({
     root.classList.add(theme);
   }, [theme]);
 
-  const value = {
-    theme,
-    setTheme: (theme: Theme) => {
-      localStorage.setItem("theme", theme);
-      setTheme(theme);
-    },
-    toggleTheme: () => {
-      const newTheme = theme === "light" ? "dark" : "light";
-      localStorage.setItem("theme", newTheme);
-      setTheme(newTheme);
-    },
-  };
+  const setTheme = useCallback((nextTheme: Theme) => {
+    try {
+      localStorage.setItem("theme", nextTheme);
+    } catch {
+      // Ignore storage write errors.
+    }
+    setThemeState(nextTheme);
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setThemeState((prev) => {
+      const nextTheme: Theme = prev === "light" ? "dark" : "light";
+      try {
+        localStorage.setItem("theme", nextTheme);
+      } catch {
+        // Ignore storage write errors.
+      }
+      return nextTheme;
+    });
+  }, []);
+
+  const value = useMemo(
+    () => ({
+      theme,
+      setTheme,
+      toggleTheme,
+    }),
+    [theme, setTheme, toggleTheme],
+  );
 
   return (
     <ThemeProviderContext.Provider {...props} value={value}>
@@ -55,12 +69,3 @@ export function ThemeProvider({
     </ThemeProviderContext.Provider>
   );
 }
-
-export const useTheme = () => {
-  const context = useContext(ThemeProviderContext);
-
-  if (context === undefined)
-    throw new Error("useTheme must be used within a ThemeProvider");
-
-  return context;
-};

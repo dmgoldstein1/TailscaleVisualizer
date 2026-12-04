@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Tags, X } from "lucide-react";
 import { NetworkTopology, type NodeLoopLine } from "@/components/NetworkTopology";
 import { Button } from "@/components/ui/button";
@@ -10,7 +10,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { buildTagTopology, TAG_NODE_ID_BASE } from "@/lib/tagTopology";
-import { aclSpecLabel } from "@/lib/graphLayouts";
+import { aclSpecLabel } from "@/lib/aclSpecs";
 import { shortDeviceName, shortTagName } from "@/lib/networkUtils";
 import type { AclLink, Connection, Device, TagLink } from "@shared/schema";
 
@@ -33,12 +33,11 @@ interface TagTopologyProps {
    * Unioned with the device aggregation; null on older servers.
    */
   serverTagLinks?: TagLink[] | null;
+  /** Optional policy-wide ACL spec keys so protocol colors stay identical across views. */
+  globalSpecKeys?: string[];
   /** Open the device inspector for a member of a tag. */
   onDeviceClick: (device: Device) => void;
 }
-
-/** localStorage key for the Tag Topology Layout A/B presets. */
-export const TAG_LAYOUT_PRESET_KEY = "tailscale-viz-tag-layout-presets-v1";
 
 /**
  * Tag Topology: the same access-rule graph as Network Topology, but with
@@ -47,11 +46,11 @@ export const TAG_LAYOUT_PRESET_KEY = "tailscale-viz-tag-layout-presets-v1";
  * so every layout, edge color, tooltip, and interaction behaves exactly
  * like the device graph. Tags defined by the tailnet policy always get
  * a node, even when no device carries them. A small circular arrow inside
- * a tag node (top-right corner) shows the tag can communicate with itself
- * (all traffic, specific ports, and/or Tailscale SSH). Clicking a tag
- * lists its member devices.
+ * a tag node shows the tag can communicate with itself (all traffic,
+ * specific ports, and/or Tailscale SSH). Clicking a tag lists its member
+ * devices.
  */
-export function TagTopology({
+export const TagTopology = memo(function TagTopology({
   devices,
   connections,
   aclLinks,
@@ -59,6 +58,7 @@ export function TagTopology({
   aclUpdatedAt,
   definedTags,
   serverTagLinks = null,
+  globalSpecKeys,
   onDeviceClick,
 }: TagTopologyProps) {
   const hasAclData = aclUpdatedAt !== null;
@@ -115,16 +115,14 @@ export function TagTopology({
   return (
     <>
       <NetworkTopology
+        viewKind="tag"
         devices={tagDevices}
         connections={tagConnections}
         aclLinks={tagAclLinks}
         aclWarnings={aclWarnings}
         aclUpdatedAt={aclUpdatedAt}
-        presetStorageKey={TAG_LAYOUT_PRESET_KEY}
+        globalSpecKeys={globalSpecKeys}
         nodeLoops={nodeLoops}
-        // Unused tags have no mesh edges; pack them into a compact
-        // corner grid instead of scattering them across the canvas.
-        packIsolatedNodes
         onDeviceClick={(synthetic) => {
           const idx = synthetic.id - TAG_NODE_ID_BASE;
           const tag = tagDevices[idx]?.name;
@@ -132,7 +130,12 @@ export function TagTopology({
         }}
       />
 
-      <Dialog open={selectedTag !== null} onOpenChange={() => setSelectedTag(null)}>
+      <Dialog
+        open={selectedTag !== null}
+        onOpenChange={() => {
+          setSelectedTag(null);
+        }}
+      >
         <DialogContent className="sm:max-w-md" showCloseButton={false}>
           <DialogHeader>
             <DialogTitle className="flex items-center justify-between">
@@ -147,7 +150,13 @@ export function TagTopology({
                   {selectedMembers.length}
                 </Badge>
               </span>
-              <Button variant="ghost" size="icon" onClick={() => setSelectedTag(null)}>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => {
+                  setSelectedTag(null);
+                }}
+              >
                 <X className="h-4 w-4" />
               </Button>
             </DialogTitle>
@@ -185,12 +194,6 @@ export function TagTopology({
                   ))}
                 </div>
               )}
-              {selectedLoopback && selectedLoopback.intraMesh && hasAclData && (
-                <p className="text-xs text-muted-foreground leading-snug">
-                  Live mesh sessions exist between members
-                  {selectedLoopback.intraMeshActive ? " (active)." : " (inactive)."}
-                </p>
-              )}
             </div>
 
             <div className="space-y-2">
@@ -208,18 +211,11 @@ export function TagTopology({
                     <button
                       key={device.id}
                       type="button"
-                      onClick={() => onDeviceClick(device)}
+                      onClick={() => {
+                        onDeviceClick(device);
+                      }}
                       className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-muted/50 transition-colors"
                     >
-                      <span
-                        className={`h-2.5 w-2.5 rounded-full shrink-0 ${
-                          device.status === "connected"
-                            ? "bg-connected-green"
-                            : device.status === "unstable"
-                              ? "bg-warning-yellow"
-                              : "bg-muted-foreground"
-                        }`}
-                      />
                       <span className="flex-1 min-w-0">
                         <span className="block text-sm font-medium truncate">
                           {shortDeviceName(device.name)}
@@ -231,17 +227,8 @@ export function TagTopology({
                       <span className="hidden md:block text-xs font-mono text-muted-foreground">
                         {device.ipAddress}
                       </span>
-                      <Badge
-                        variant={
-                          device.status === "connected"
-                            ? "default"
-                            : device.status === "unstable"
-                              ? "destructive"
-                              : "secondary"
-                        }
-                        className="capitalize"
-                      >
-                        {device.status}
+                      <Badge variant="outline" className="capitalize shrink-0">
+                        {device.deviceType}
                       </Badge>
                     </button>
                   ))}
@@ -253,4 +240,4 @@ export function TagTopology({
       </Dialog>
     </>
   );
-}
+});

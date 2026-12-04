@@ -9,7 +9,6 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import type { Device } from "@shared/schema";
 import { shortDeviceName, shortTagName } from "@/lib/networkUtils";
-import { formatDistanceToNow } from "date-fns";
 
 interface DeviceModalProps {
   device: Device;
@@ -28,32 +27,6 @@ export function DeviceModal({ device, isOpen, onClose }: DeviceModalProps) {
         return <Server className="h-6 w-6" />;
       default:
         return <Monitor className="h-6 w-6" />;
-    }
-  };
-
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case "connected":
-        return "bg-connected-green";
-      case "unstable":
-        return "bg-warning-yellow";
-      case "disconnected":
-        return "bg-muted";
-      default:
-        return "bg-muted";
-    }
-  };
-
-  const getStatusVariant = (status: string) => {
-    switch (status) {
-      case "connected":
-        return "default";
-      case "unstable":
-        return "destructive";
-      case "disconnected":
-        return "secondary";
-      default:
-        return "secondary";
     }
   };
 
@@ -87,37 +60,9 @@ export function DeviceModal({ device, isOpen, onClose }: DeviceModalProps) {
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-1">
               <label className="text-sm font-medium text-muted-foreground">
-                Status
-              </label>
-              <div className="flex items-center space-x-2">
-                <div
-                  className={`w-2 h-2 rounded-full ${getStatusColor(device.status)}`}
-                />
-                <Badge
-                  variant={getStatusVariant(device.status)}
-                  className="capitalize"
-                >
-                  {device.status}
-                </Badge>
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-sm font-medium text-muted-foreground">
                 IP Address
               </label>
               <p className="text-sm font-mono">{device.ipAddress}</p>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-sm font-medium text-muted-foreground">
-                Last Seen
-              </label>
-              <p className="text-sm">
-                {formatDistanceToNow(new Date(device.lastSeen), {
-                  addSuffix: true,
-                })}
-              </p>
             </div>
 
             <div className="space-y-1">
@@ -151,7 +96,6 @@ export function DeviceModal({ device, isOpen, onClose }: DeviceModalProps) {
               </div>
             </div>
           )}
-
         </div>
       </DialogContent>
     </Dialog>

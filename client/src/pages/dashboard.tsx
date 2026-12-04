@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { Suspense, lazy, useState, useEffect, useCallback, useMemo } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Bell, Sun, Moon, Network, RefreshCw, Settings, ChartColumn, ChevronRight, ShieldCheck, Tags, PanelLeftOpen } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
@@ -16,14 +16,11 @@ import {
 import { NetworkTopology } from "@/components/NetworkTopology";
 import { TagTopology } from "@/components/TagTopology";
 import { Sidebar } from "@/components/Sidebar";
-import { DeviceModal } from "@/components/DeviceModal";
-import { DeviceChart } from "@/components/DeviceChart";
-import { TailscaleSettingsDialog } from "@/components/TailscaleSettingsDialog";
-import { PolicyPanel } from "@/components/PolicyPanel";
 import type { TailscaleConfigStatus } from "@/components/TailscaleSettingsDialog";
 import { useWebSocket } from "@/hooks/useWebSocket";
-import { useTheme } from "@/components/ThemeProvider";
-import { getTailnetDisplay, shortDeviceName } from "@/lib/networkUtils";
+import { useTheme } from "@/hooks/use-theme";
+import { getTailnetDisplay, shortDeviceName, shortTagName } from "@/lib/networkUtils";
+import { aclSpecKey } from "@/lib/aclSpecs";
 import { formatDistanceToNow } from "date-fns";
 import {
   activityFromUpdate,
@@ -34,11 +31,31 @@ import {
   filterConnections,
 } from "@/lib/nodeFilters";
 import type {
+  AclLink,
   Device,
   NetworkTopology as NetworkTopologyType,
   AclState,
   PolicyState,
 } from "@shared/schema";
+
+const DeviceModal = lazy(() =>
+  import("@/components/DeviceModal").then((m) => ({ default: m.DeviceModal })),
+);
+const DeviceChart = lazy(() =>
+  import("@/components/DeviceChart").then((m) => ({ default: m.DeviceChart })),
+);
+const TailscaleSettingsDialog = lazy(() =>
+  import("@/components/TailscaleSettingsDialog").then((m) => ({
+    default: m.TailscaleSettingsDialog,
+  })),
+);
+const PolicyPanel = lazy(() =>
+  import("@/components/PolicyPanel").then((m) => ({ default: m.PolicyPanel })),
+);
+
+const EMPTY_ACL_LINKS: AclLink[] = [];
+const EMPTY_WARNINGS: string[] = [];
+const EMPTY_TAGS: string[] = [];
 
 interface Notification {
   id: string;
@@ -47,6 +64,12 @@ interface Notification {
   time: string;
   read: boolean;
   variant: "info" | "success" | "destructive";
+}
+
+function randomHexId(): string {
+  const bytes = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export default function Dashboard() {
@@ -83,7 +106,7 @@ export default function Dashboard() {
         [
           {
             ...n,
-            id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            id: `${Date.now()}-${randomHexId()}`,
             time: new Date().toISOString(),
             read: false,
           },
@@ -154,7 +177,7 @@ export default function Dashboard() {
     },
   });
 
-  const { isConnected, lastMessage } = useWebSocket();
+  const { lastMessage } = useWebSocket();
 
   // Handle real-time updates
   useEffect(() => {
@@ -227,6 +250,19 @@ export default function Dashboard() {
     );
   }, [aclState, nodeFilters.hiddenTags]);
 
+  // Union of all ACL spec keys across device links and tag links so every
+  // protocol/port keeps identical colors between Network and Tag Topology.
+  const globalAclSpecKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const l of aclState?.links ?? []) {
+      keys.add(aclSpecKey(l.proto, l.ports));
+    }
+    for (const l of aclState?.tagLinks ?? []) {
+      keys.add(aclSpecKey(l.proto, l.ports));
+    }
+    return [...keys];
+  }, [aclState]);
+
   if (!topology) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
@@ -239,10 +275,13 @@ export default function Dashboard() {
   }
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden bg-background">
+    <Tabs
+      defaultValue="topology"
+      className="h-screen flex flex-col gap-0 overflow-hidden bg-background"
+    >
       {/* Header */}
-      <header className="shrink-0 border-b bg-card/50 backdrop-blur supports-[backdrop-filter]:bg-card/50">
-        <div className="flex h-16 items-center px-6">
+      <header className="shrink-0 border-b bg-card/95">
+        <div className="flex h-16 items-center px-6 gap-6">
             <div className="flex items-center space-x-4">
               <h1 className="text-xl font-semibold">Tailscale Network</h1>
               <div className="flex items-center space-x-2 text-sm text-muted-foreground">
@@ -257,19 +296,33 @@ export default function Dashboard() {
                       configStatus?.tailnet,
                     )}
               </span>
-              <div
-                className={`w-2 h-2 rounded-full ${isConnected ? "bg-connected-green" : "bg-error-red"}`}
-              />
-              <span>{isConnected ? "Connected" : "Disconnected"}</span>
             </div>
           </div>
+
+          {/* View tabs share the header row to leave more room for the chart */}
+          <TabsList className="inline-flex shrink-0 items-center w-fit">
+            <TabsTrigger value="topology" className="flex items-center justify-center space-x-2 px-3 whitespace-nowrap">
+              <Network className="h-4 w-4 shrink-0" />
+              <span>Network Topology</span>
+            </TabsTrigger>
+            <TabsTrigger value="tags" className="flex items-center justify-center space-x-2 px-3 whitespace-nowrap">
+              <Tags className="h-4 w-4 shrink-0" />
+              <span>Tag Topology</span>
+            </TabsTrigger>
+            <TabsTrigger value="chart" className="flex items-center justify-center space-x-2 px-3 whitespace-nowrap">
+              <ChartColumn className="h-4 w-4 shrink-0" />
+              <span>Device Chart</span>
+            </TabsTrigger>
+          </TabsList>
 
           <div className="flex items-center space-x-4 ml-auto">
             <Button
               variant="outline"
               size="icon"
               className="relative"
-              onClick={() => setPolicyOpen(true)}
+              onClick={() => {
+                setPolicyOpen(true);
+              }}
               title="Tailnet policy analysis"
             >
               <ShieldCheck className="h-4 w-4" />
@@ -286,7 +339,9 @@ export default function Dashboard() {
             <Button
               variant="outline"
               size="icon"
-              onClick={() => refreshMutation.mutate()}
+              onClick={() => {
+                refreshMutation.mutate();
+              }}
               disabled={refreshMutation.isPending}
               title="Refresh from Tailscale API"
             >
@@ -298,7 +353,9 @@ export default function Dashboard() {
             <Button
               variant="outline"
               size="icon"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => {
+                setSettingsOpen(true);
+              }}
               title="Tailscale connection settings"
             >
               <Settings className="h-4 w-4" />
@@ -410,81 +467,59 @@ export default function Dashboard() {
         ) : (
           <Sidebar
             devices={topology.devices}
-            aclLinks={aclState?.links ?? []}
+            aclLinks={aclState?.links ?? EMPTY_ACL_LINKS}
             filters={nodeFilters}
             onChange={setNodeFilters}
             visibleIds={visibleIds}
-            definedTags={aclState?.definedTags ?? []}
+            definedTags={aclState?.definedTags ?? EMPTY_TAGS}
             onCollapse={toggleSidebar}
           />
         )}
 
         {/* Main Content */}
-        <main className="flex-1 flex flex-col min-h-0">
-          <Tabs
-            defaultValue="topology"
-            className="w-full flex-1 min-h-0 flex flex-col"
-          >
-            {/* Tab Navigation */}
-            <div className="shrink-0 border-b bg-card/50 backdrop-blur supports-[backdrop-filter]:bg-card/50">
-              <div className="px-6 py-4">
-                <TabsList className="grid w-full grid-cols-3">
-                  <TabsTrigger
-                    value="topology"
-                    className="flex items-center space-x-2"
-                  >
-                    <Network className="h-4 w-4" />
-                    <span>Network Topology</span>
-                  </TabsTrigger>
-                  <TabsTrigger
-                    value="tags"
-                    className="flex items-center space-x-2"
-                  >
-                    <Tags className="h-4 w-4" />
-                    <span>Tag Topology</span>
-                  </TabsTrigger>
-                  <TabsTrigger
-                    value="chart"
-                    className="flex items-center space-x-2"
-                  >
-                    <ChartColumn className="h-4 w-4" />
-                    <span>Device Chart</span>
-                  </TabsTrigger>
-                </TabsList>
-              </div>
-            </div>
-
-            <TabsContent value="topology" className="mt-6 px-6 flex-1 min-h-0">
+        <main className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden">
+          <div className="w-full flex-1 min-h-0 min-w-0 flex flex-col">
+            <TabsContent value="topology" className="mt-3 px-6 pb-3 flex-1 min-h-0">
               <div className="h-full">
                 <NetworkTopology
                   devices={visibleDevices}
                   connections={visibleConnections}
-                  aclLinks={aclState?.links ?? []}
-                  aclWarnings={aclState?.warnings ?? []}
+                  aclLinks={aclState?.links ?? EMPTY_ACL_LINKS}
+                  aclWarnings={aclState?.warnings ?? EMPTY_WARNINGS}
                   aclUpdatedAt={aclState?.updatedAt ?? null}
+                  globalSpecKeys={globalAclSpecKeys}
                   onDeviceClick={setSelectedDevice}
                 />
               </div>
             </TabsContent>
 
-            <TabsContent value="tags" className="mt-6 px-6 flex-1 min-h-0">
+            <TabsContent value="tags" className="mt-3 px-6 pb-3 flex-1 min-h-0">
               <div className="h-full">
                 <TagTopology
                   devices={visibleDevices}
                   connections={visibleConnections}
-                  aclLinks={aclState?.links ?? []}
-                  aclWarnings={aclState?.warnings ?? []}
+                  aclLinks={aclState?.links ?? EMPTY_ACL_LINKS}
+                  aclWarnings={aclState?.warnings ?? EMPTY_WARNINGS}
                   aclUpdatedAt={aclState?.updatedAt ?? null}
                   definedTags={visibleDefinedTags}
                   serverTagLinks={aclState?.tagLinks ?? null}
+                  globalSpecKeys={globalAclSpecKeys}
                   onDeviceClick={setSelectedDevice}
                 />
               </div>
             </TabsContent>
 
-            <TabsContent value="chart" className="mt-6 px-6 flex-1 min-h-0">
+            <TabsContent value="chart" className="mt-3 px-6 pb-3 flex-1 min-h-0">
               <div className="p-6 space-y-4 h-full overflow-y-auto">
-                <DeviceChart devices={visibleDevices} />
+                <Suspense
+                  fallback={
+                    <div className="h-[240px] flex items-center justify-center text-sm text-muted-foreground">
+                      Loading charts…
+                    </div>
+                  }
+                >
+                  <DeviceChart devices={visibleDevices} />
+                </Suspense>
 
                 <div className="space-y-2">
                   <h3 className="text-md font-medium">
@@ -500,18 +535,11 @@ export default function Dashboard() {
                         <button
                           key={device.id}
                           type="button"
-                          onClick={() => setSelectedDevice(device)}
+                          onClick={() => {
+                            setSelectedDevice(device);
+                          }}
                           className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-muted/50 transition-colors"
                         >
-                          <span
-                            className={`h-2.5 w-2.5 rounded-full shrink-0 ${
-                              device.status === "connected"
-                                ? "bg-connected-green"
-                                : device.status === "unstable"
-                                  ? "bg-warning-yellow"
-                                  : "bg-muted-foreground"
-                            }`}
-                          />
                           <span className="flex-1 min-w-0">
                             <span className="block text-sm font-medium truncate">
                               {shortDeviceName(device.name)}
@@ -526,18 +554,13 @@ export default function Dashboard() {
                           <span className="hidden sm:block text-xs text-muted-foreground capitalize">
                             {device.deviceType} • {device.os}
                           </span>
-                          <Badge
-                            variant={
-                              device.status === "connected"
-                                ? "default"
-                                : device.status === "unstable"
-                                  ? "destructive"
-                                  : "secondary"
-                            }
-                            className="capitalize"
-                          >
-                            {device.status}
-                          </Badge>
+                          <span className="hidden lg:flex flex-wrap gap-1 justify-end max-w-[220px]">
+                            {(device.tags ?? []).map((t) => (
+                              <Badge key={t} variant="outline" className="text-[11px]">
+                                {shortTagName(t)}
+                              </Badge>
+                            ))}
+                          </span>
                           <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
                         </button>
                       ))}
@@ -546,31 +569,47 @@ export default function Dashboard() {
                 </div>
               </div>
             </TabsContent>
-          </Tabs>
+          </div>
         </main>
       </div>
 
       {/* Device Details Modal */}
       {selectedDevice ? (
-        <DeviceModal
-          device={selectedDevice}
-          isOpen={true}
-          onClose={() => setSelectedDevice(null)}
-        />
+        <Suspense fallback={null}>
+          <DeviceModal
+            device={selectedDevice}
+            isOpen={true}
+            onClose={() => {
+              setSelectedDevice(null);
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {/* Tailscale connection settings */}
-      <TailscaleSettingsDialog
-        isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-      />
+      {settingsOpen ? (
+        <Suspense fallback={null}>
+          <TailscaleSettingsDialog
+            isOpen={true}
+            onClose={() => {
+              setSettingsOpen(false);
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Tailnet policy analysis */}
-      <PolicyPanel
-        isOpen={policyOpen}
-        onClose={() => setPolicyOpen(false)}
-        state={policyState}
-      />
-    </div>
+      {policyOpen ? (
+        <Suspense fallback={null}>
+          <PolicyPanel
+            isOpen={true}
+            onClose={() => {
+              setPolicyOpen(false);
+            }}
+            state={policyState}
+          />
+        </Suspense>
+      ) : null}
+    </Tabs>
   );
 }

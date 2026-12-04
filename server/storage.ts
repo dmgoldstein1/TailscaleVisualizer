@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import type {
   AclLink,
   AclState,
@@ -66,8 +67,8 @@ export interface IStorage {
 }
 
 export class MemStorage implements IStorage {
-  private devices: Map<number, Device> = new Map();
-  private connections: Map<number, Connection> = new Map();
+  private devices = new Map<number, Device>();
+  private connections = new Map<number, Connection>();
   private networkStats: NetworkStats;
   private currentDeviceId = 1;
   private currentConnectionId = 1;
@@ -115,7 +116,7 @@ export class MemStorage implements IStorage {
     // Initialize with sample network topology.
     // Constructor can't be async, so track readiness via `ready` instead of
     // a floating promise (prevents race: requests before init see empty state).
-    this.ready = this.initializeSampleData().catch((error) => {
+    this.ready = this.initializeSampleData().catch((error: unknown) => {
       console.error("Failed to initialize storage:", error);
     });
   }
@@ -130,8 +131,9 @@ export class MemStorage implements IStorage {
         await this.syncWithTailscale();
         console.log("Successfully synchronized with Tailscale API");
         return;
-      } catch (error: any) {
-        if (error.message?.includes('403')) {
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes('403')) {
           console.error("\n🔐 TAILSCALE API ERROR: 403 Forbidden");
           console.error("Your credentials lack required permissions.");
           console.error("\n✅ SOLUTION:");
@@ -144,7 +146,7 @@ export class MemStorage implements IStorage {
           console.error("   (or an OAuth client with the matching scopes)");
           console.error("4. Update your TAILSCALE_API_KEY / OAuth credentials");
           console.error("5. Restart the application\n");
-        } else if (error.message?.includes('401')) {
+        } else if (message.includes('401')) {
           console.error("\n🔑 TAILSCALE API ERROR: 401 Unauthorized");
           console.error("Invalid API key, OAuth client, or tailnet name.");
           console.error("\n✅ SOLUTION:");
@@ -353,19 +355,19 @@ export class MemStorage implements IStorage {
     }
   }
 
-  async getAclState(): Promise<AclState> {
-    return {
+  getAclState(): Promise<AclState> {
+    return Promise.resolve({
       links: [...this.aclLinks],
       warnings: [...this.aclWarnings],
       updatedAt: this.aclUpdatedAt ? this.aclUpdatedAt.toISOString() : null,
       definedTags: [...this.definedTags],
       tagLinks: this.tagLinks.map((l) => ({ ...l })),
-    };
+    });
   }
 
-  async getPolicyState(): Promise<PolicyState> {
+  getPolicyState(): Promise<PolicyState> {
     const engine = getPolicyEngineStatus();
-    return {
+    return Promise.resolve({
       available: this.policyText !== null,
       source: this.policySource,
       updatedAt: this.policyUpdatedAt
@@ -379,7 +381,7 @@ export class MemStorage implements IStorage {
       warnings: [...this.policyWarnings],
       engine,
       writable: process.env.ALLOW_POLICY_WRITE === "true",
-    };
+    });
   }
 
   async analyzePolicyText(
@@ -430,7 +432,7 @@ export class MemStorage implements IStorage {
       void this.refreshAclFromTailscale();
     }, 5_000);
     // Never keep the process alive for a retry (tests, CLI tools).
-    this.policyRetry.unref?.();
+    this.policyRetry.unref();
   }
 
   private clearPolicyRetry(): void {
@@ -569,23 +571,25 @@ export class MemStorage implements IStorage {
     await this.updateNetworkStats({});
   }
 
-  async getDevices(): Promise<Device[]> {
-    return Array.from(this.devices.values());
+  getDevices(): Promise<Device[]> {
+    return Promise.resolve(Array.from(this.devices.values()));
   }
 
-  async getDevice(id: number): Promise<Device | undefined> {
-    return this.devices.get(id);
+  getDevice(id: number): Promise<Device | undefined> {
+    return Promise.resolve(this.devices.get(id));
   }
 
-  async getDeviceByTailscaleId(
+  getDeviceByTailscaleId(
     tailscaleId: string,
   ): Promise<Device | undefined> {
-    return Array.from(this.devices.values()).find(
-      (d) => d.tailscaleId === tailscaleId,
+    return Promise.resolve(
+      Array.from(this.devices.values()).find(
+        (d) => d.tailscaleId === tailscaleId,
+      ),
     );
   }
 
-  async createDevice(insertDevice: InsertDevice): Promise<Device> {
+  createDevice(insertDevice: InsertDevice): Promise<Device> {
     const id = this.currentDeviceId++;
     const device: Device = {
       id,
@@ -599,23 +603,25 @@ export class MemStorage implements IStorage {
       lastSeen: new Date(),
       tags: insertDevice.tags || [],
       isCoordinator: insertDevice.isCoordinator || false,
-      x: Math.random() * 800 + 100,
-      y: Math.random() * 600 + 100,
+      x: randomInt(100, 901),
+      y: randomInt(100, 701),
     };
     this.devices.set(id, device);
-    return device;
+    return Promise.resolve(device);
   }
 
-  async updateDevice(id: number, updates: Partial<Device>): Promise<Device> {
+  updateDevice(id: number, updates: Partial<Device>): Promise<Device> {
     const device = this.devices.get(id);
-    if (!device) throw new Error(`Device with id ${id} not found`);
+    if (!device) {
+      return Promise.reject(new Error(`Device with id ${id} not found`));
+    }
 
     const updatedDevice = { ...device, ...updates, lastSeen: new Date() };
     this.devices.set(id, updatedDevice);
-    return updatedDevice;
+    return Promise.resolve(updatedDevice);
   }
 
-  async deleteDevice(id: number): Promise<void> {
+  deleteDevice(id: number): Promise<void> {
     this.devices.delete(id);
     // Also delete related connections
     const connectionsToDelete: number[] = [];
@@ -627,13 +633,14 @@ export class MemStorage implements IStorage {
     for (const connId of connectionsToDelete) {
       this.connections.delete(connId);
     }
+    return Promise.resolve();
   }
 
-  async getConnections(): Promise<Connection[]> {
-    return Array.from(this.connections.values());
+  getConnections(): Promise<Connection[]> {
+    return Promise.resolve(Array.from(this.connections.values()));
   }
 
-  async createConnection(
+  createConnection(
     insertConnection: InsertConnection,
   ): Promise<Connection> {
     const id = this.currentConnectionId++;
@@ -643,15 +650,17 @@ export class MemStorage implements IStorage {
       lastUpdated: new Date(),
     };
     this.connections.set(id, connection);
-    return connection;
+    return Promise.resolve(connection);
   }
 
-  async updateConnection(
+  updateConnection(
     id: number,
     updates: Partial<Connection>,
   ): Promise<Connection> {
     const connection = this.connections.get(id);
-    if (!connection) throw new Error(`Connection with id ${id} not found`);
+    if (!connection) {
+      return Promise.reject(new Error(`Connection with id ${id} not found`));
+    }
 
     const updatedConnection = {
       ...connection,
@@ -659,15 +668,16 @@ export class MemStorage implements IStorage {
       lastUpdated: new Date(),
     };
     this.connections.set(id, updatedConnection);
-    return updatedConnection;
+    return Promise.resolve(updatedConnection);
   }
 
-  async deleteConnection(id: number): Promise<void> {
+  deleteConnection(id: number): Promise<void> {
     this.connections.delete(id);
+    return Promise.resolve();
   }
 
-  async getNetworkStats(): Promise<NetworkStats> {
-    return this.networkStats;
+  getNetworkStats(): Promise<NetworkStats> {
+    return Promise.resolve(this.networkStats);
   }
 
   async updateNetworkStats(

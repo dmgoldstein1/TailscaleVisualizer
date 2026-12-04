@@ -13,9 +13,26 @@
 
 export const LIVE_TAILSCALE_API_BASE_URL = "https://api.tailscale.com/api/v2";
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end--;
+  }
+  return value.slice(0, end);
+}
+
 function normalizeBaseUrl(raw: string | undefined | null): string {
-  const trimmed = raw?.trim().replace(/\/+$/, "");
-  return trimmed ? trimmed : LIVE_TAILSCALE_API_BASE_URL;
+  const trimmed = raw ? trimTrailingSlashes(raw.trim()) : "";
+  if (!trimmed) return LIVE_TAILSCALE_API_BASE_URL;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return trimmed;
+    }
+  } catch {
+    // Invalid URL falls back to default live Tailscale API base URL.
+  }
+  return LIVE_TAILSCALE_API_BASE_URL;
 }
 
 /** Effective base URL the server uses for Tailscale API calls. */

@@ -208,7 +208,9 @@ export function TailscaleSettingsDialog({
               className="flex-1"
               aria-checked={authType === "apiKey"}
               role="radio"
-              onClick={() => setAuthType("apiKey")}
+              onClick={() => {
+                setAuthType("apiKey");
+              }}
             >
               API key
             </Button>
@@ -219,7 +221,9 @@ export function TailscaleSettingsDialog({
               className="flex-1"
               aria-checked={authType === "oauth"}
               role="radio"
-              onClick={() => setAuthType("oauth")}
+              onClick={() => {
+                setAuthType("oauth");
+              }}
             >
               OAuth client
             </Button>
@@ -232,7 +236,9 @@ export function TailscaleSettingsDialog({
                 id="tailscale-api-key"
                 type={showSecret ? "text" : "password"}
                 value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
+                onChange={(e) => {
+                  setApiKey(e.target.value);
+                }}
                 placeholder="tskey-api-…"
                 autoComplete="off"
                 spellCheck={false}
@@ -241,7 +247,9 @@ export function TailscaleSettingsDialog({
                 <Checkbox
                   id="show-tailscale-secret"
                   checked={showSecret}
-                  onCheckedChange={(checked) => setShowSecret(checked === true)}
+                  onCheckedChange={(checked) => {
+                    setShowSecret(checked === true);
+                  }}
                 />
                 <label htmlFor="show-tailscale-secret" className="text-sm">
                   Make secret visible
@@ -256,7 +264,9 @@ export function TailscaleSettingsDialog({
                   id="tailscale-oauth-client-id"
                   type="text"
                   value={clientId}
-                  onChange={(e) => setClientId(e.target.value)}
+                  onChange={(e) => {
+                    setClientId(e.target.value);
+                  }}
                   placeholder="your-oauth-client-id"
                   autoComplete="off"
                   spellCheck={false}
@@ -270,7 +280,9 @@ export function TailscaleSettingsDialog({
                   id="tailscale-oauth-client-secret"
                   type={showSecret ? "text" : "password"}
                   value={clientSecret}
-                  onChange={(e) => setClientSecret(e.target.value)}
+                  onChange={(e) => {
+                    setClientSecret(e.target.value);
+                  }}
                   placeholder="tskey-client-…"
                   autoComplete="off"
                   spellCheck={false}
@@ -279,9 +291,9 @@ export function TailscaleSettingsDialog({
                   <Checkbox
                     id="show-tailscale-secret"
                     checked={showSecret}
-                    onCheckedChange={(checked) =>
-                      setShowSecret(checked === true)
-                    }
+                    onCheckedChange={(checked) => {
+                      setShowSecret(checked === true);
+                    }}
                   />
                   <label htmlFor="show-tailscale-secret" className="text-sm">
                     Make secret visible
@@ -302,7 +314,9 @@ export function TailscaleSettingsDialog({
               id="tailscale-tailnet"
               type="text"
               value={tailnet}
-              onChange={(e) => setTailnet(e.target.value)}
+              onChange={(e) => {
+                setTailnet(e.target.value);
+              }}
               placeholder={
                 authType === "oauth"
                   ? "optional for OAuth (defaults to the token's tailnet)"
@@ -337,7 +351,9 @@ export function TailscaleSettingsDialog({
             <Button
               className="flex-1"
               disabled={!canSave}
-              onClick={() => saveMutation.mutate()}
+              onClick={() => {
+                saveMutation.mutate();
+              }}
             >
               {showSecret ? (
                 <Eye className="h-4 w-4 mr-2" />
@@ -350,7 +366,9 @@ export function TailscaleSettingsDialog({
               <Button
                 variant="outline"
                 disabled={clearMutation.isPending}
-                onClick={() => clearMutation.mutate()}
+                onClick={() => {
+                  clearMutation.mutate();
+                }}
               >
                 Forget
               </Button>

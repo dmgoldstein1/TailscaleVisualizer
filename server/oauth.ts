@@ -90,7 +90,7 @@ export function parseOAuthCredentialsFile(
 
     // Shape 1: a bare label line whose value is the next non-empty line.
     const label = raw.toLowerCase().replace(/[^a-z0-9]/g, "");
-    const nextLine = lines[i + 1];
+    const nextLine = i + 1 < lines.length ? lines[i + 1] : undefined;
     const value =
       nextLine === undefined
         ? ""
@@ -164,7 +164,9 @@ export class OAuthTokenSource {
 
   private async fetchToken(): Promise<string> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), TOKEN_TIMEOUT_MS);
+    const timeout = setTimeout(() => {
+      controller.abort();
+    }, TOKEN_TIMEOUT_MS);
     try {
       const response = await fetch(TOKEN_ENDPOINT, {
         method: "POST",

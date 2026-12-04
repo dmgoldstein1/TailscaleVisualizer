@@ -29,10 +29,13 @@ export class TailscaleManualImporter {
         hostname: device.hostname,
         tailscaleId: `manual-${index + 1}`,
         ipAddress: device.ipAddress,
-        deviceType: device.deviceType || this.guessDeviceType(device.name),
-        os: device.os || 'Unknown',
+        deviceType:
+          device.deviceType && device.deviceType.length > 0
+            ? device.deviceType
+            : this.guessDeviceType(device.name),
+        os: device.os && device.os.length > 0 ? device.os : 'Unknown',
         status: getTailscaleDeviceStatus({ online: device.online }),
-        tags: device.tags || [],
+        tags: device.tags ?? [],
         isCoordinator: index === 0 // First device is coordinator
       }));
     } catch (error) {
@@ -49,7 +52,7 @@ export class TailscaleManualImporter {
     return 'other';
   }
 
-  async saveDevicesToFile(devices: Array<Record<string, unknown>>): Promise<void> {
+  async saveDevicesToFile(devices: Record<string, unknown>[]): Promise<void> {
     const config: ManualTailscaleConfig = {
       devices: devices.map((d) => ({
         name: String(d.name ?? "unknown"),
@@ -69,10 +72,10 @@ export class TailscaleManualImporter {
 }
 
 // Alternative: Import from Tailscale export
-export async function importFromTailscaleExport(exportData: string): Promise<InsertDevice[]> {
+export function importFromTailscaleExport(exportData: string): Promise<InsertDevice[]> {
   try {
     const data = JSON.parse(exportData) as {
-      devices?: Array<Record<string, unknown>>;
+      devices?: Record<string, unknown>[];
       Peers?: Record<string, Record<string, unknown>>;
     };
     const devices: InsertDevice[] = [];
@@ -129,9 +132,9 @@ export async function importFromTailscaleExport(exportData: string): Promise<Ins
       });
     }
 
-    return devices;
+    return Promise.resolve(devices);
   } catch (error) {
     console.error('Failed to parse Tailscale export:', error);
-    throw new Error('Invalid Tailscale export format');
+    return Promise.reject(new Error('Invalid Tailscale export format'));
   }
 }

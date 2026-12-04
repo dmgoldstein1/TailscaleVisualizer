@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unit tests for the ACL-specific-edge helpers (client/src/lib/graphLayouts.ts).
+ * Unit tests for the ACL-specific-edge helpers (client/src/lib/aclSpecs.ts).
  * Run with: npx tsx scripts/verify-acl-specs.mjs
  */
 import {
@@ -11,7 +11,7 @@ import {
   assignAclSpecColors,
   parallelEdgeOffset,
   shiftPairPerpendicular,
-} from "../client/src/lib/graphLayouts.ts";
+} from "../client/src/lib/aclSpecs.ts";
 
 let fails = 0;
 /** Check actual equals expected (deepStrictEqual for objects). */

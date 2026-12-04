@@ -27,7 +27,6 @@
   --radius: 0.5rem;
 
   /* Custom Tailscale colors */
-  --tailscale-blue: hsl(217, 91%, 60%);
   --connected-green: hsl(158, 64%, 52%);
   --warning-yellow: hsl(43, 96%, 56%);
   --error-red: hsl(0, 84%, 60%);
@@ -67,65 +66,6 @@
 }
 
 @layer components {
-  .network-node {
-    transition:
-      transform 0.2s ease-in-out,
-      opacity 0.22s ease-in-out;
-    cursor: pointer;
-    /* Scale about the node's own center. Without this, CSS transforms
-       on SVG elements default to the viewBox origin, so :hover would
-       fling the node away from the cursor instead of growing in place. */
-    transform-box: fill-box;
-    transform-origin: center;
-  }
-
-  /* Halo behind SVG labels so lines crossing under text stay legible.
-     (Deconfliction in graphLayouts.placeLabels prevents text/text and
-     text/node overlaps; the halo handles text/line crossings.) */
-  .svg-text-halo {
-    paint-order: stroke;
-    stroke: var(--background);
-    stroke-width: 4px;
-    stroke-linejoin: round;
-  }
-
-  .network-node:hover {
-    transform: scale(1.1);
-  }
-
-  .network-connection {
-    transition: opacity 0.22s ease-in-out;
-  }
-
-  .network-badge {
-    transition: opacity 0.22s ease-in-out;
-  }
-
-  .status-indicator {
-    transition: all 0.3s ease-in-out;
-  }
-
-  .status-connected {
-    color: var(--connected-green);
-  }
-
-  .status-disconnected {
-    color: hsl(240, 5%, 65%);
-  }
-
-  .status-unstable {
-    color: var(--warning-yellow);
-    animation: pulse 2s infinite;
-  }
-
-  .bg-tailscale-blue {
-    background-color: var(--tailscale-blue);
-  }
-
-  .text-tailscale-blue {
-    color: var(--tailscale-blue);
-  }
-
   .bg-connected-green {
     background-color: var(--connected-green);
   }
@@ -149,14 +89,26 @@
   .text-error-red {
     color: var(--error-red);
   }
-}
 
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 1;
+  /* High-FPS topology hover/legend isolation (avoids Gecko SVG filter blur surfaces) */
+  .topology-canvas-svg[data-highlight-mode="hover"] g[data-layout-kind="edge"]:not(.is-highlighted) {
+    opacity: 0.12;
   }
-  50% {
-    opacity: 0.5;
+
+  .topology-canvas-svg[data-highlight-mode="legend"] g[data-layout-kind="edge"]:not(.is-highlighted) {
+    opacity: 0.14;
+  }
+
+  .topology-canvas-svg[data-highlight-mode="hover"] g[data-layout-kind="node"]:not(.is-highlighted) {
+    opacity: 0.45;
+  }
+
+  .topology-canvas-svg[data-highlight-mode="legend"] g[data-layout-kind="node"]:not(.is-highlighted) {
+    opacity: 0.55;
+  }
+
+  .topology-canvas-svg[data-highlight-mode] g[data-layout-kind="edge"].is-highlighted,
+  .topology-canvas-svg[data-highlight-mode] g[data-layout-kind="node"].is-highlighted {
+    opacity: 1;
   }
 }
