@@ -480,15 +480,15 @@ export const Sidebar = memo(function Sidebar({
               </Select>
               <Input
                 value={conn.port}
-                onChange={(e) =>
+                onChange={(e) => {
                   patch({
                     connection: {
                       kind: "port",
                       proto: conn.proto,
                       port: e.target.value.replace(/[^0-9]/g, "").slice(0, 5),
                     },
-                  })
-                }
+                  });
+                }}
                 placeholder="443"
                 inputMode="numeric"
                 aria-label="Port number"
