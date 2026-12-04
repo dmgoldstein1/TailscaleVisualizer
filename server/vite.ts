@@ -12,7 +12,9 @@ export function log(message: string, source = "express") {
     hour12: true,
   });
 
-  console.log(`${formattedTime} [${source}] ${message}`);
+  const safeSource = String(source).replace(/\r|\n/g, " ");
+  const safeMessage = String(message).replace(/\r|\n/g, " ");
+  console.log("%s [%s] %s", formattedTime, safeSource, safeMessage);
 }
 
 export async function setupVite(app: Express, server: Server) {

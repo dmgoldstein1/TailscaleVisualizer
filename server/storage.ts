@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import type {
   AclLink,
   AclState,
@@ -599,8 +600,8 @@ export class MemStorage implements IStorage {
       lastSeen: new Date(),
       tags: insertDevice.tags || [],
       isCoordinator: insertDevice.isCoordinator || false,
-      x: Math.random() * 800 + 100,
-      y: Math.random() * 600 + 100,
+      x: randomInt(100, 901),
+      y: randomInt(100, 701),
     };
     this.devices.set(id, device);
     return device;

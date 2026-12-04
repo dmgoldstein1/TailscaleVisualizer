@@ -18,15 +18,6 @@
 import type { TailscaleDevice } from "./tailscale";
 import type { AclLink, TagLink } from "@shared/schema";
 
-export interface AclPolicyFile {
-  acls?: AclRule[];
-  grants?: GrantRule[];
-  ssh?: SshRule[];
-  groups?: Record<string, string[]>;
-  hosts?: Record<string, string | string[]>;
-  tagOwners?: Record<string, string[]>;
-}
-
 /** `ssh` section entries: who may open an SSH session where, and as which local users. */
 export interface SshRule {
   action?: string;
@@ -51,6 +42,15 @@ export interface GrantRule {
   /** Network destinations, e.g. ["*:*"] or ["tcp:443"]. Absent for caps-only grants. */
   ip?: string[];
   caps?: unknown;
+}
+
+export interface AclPolicyFile {
+  acls?: AclRule[];
+  grants?: GrantRule[];
+  ssh?: SshRule[];
+  groups?: Record<string, string[]>;
+  hosts?: Record<string, string | string[]>;
+  tagOwners?: Record<string, string[]>;
 }
 
 export interface AclExpansion {

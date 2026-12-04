@@ -30,36 +30,45 @@ export function getCachedScene(key: string): CachedSceneEntry | undefined {
   return entry;
 }
 
+function updateExistingSceneEntry(
+  entry: CachedSceneEntry,
+  solved: LayoutResult,
+  routed: LayoutResult | null,
+  labelCacheKey?: string,
+): CachedSceneEntry {
+  entry.solved = solved;
+  if (!routed) return entry;
+  if (!entry.routedBase) entry.routedBase = routed;
+  if (labelCacheKey) entry.routedLabeled.set(labelCacheKey, routed);
+  return entry;
+}
+
+function evictOverflowScenes(): void {
+  while (sceneCache.size > SCENE_CACHE_MAX) {
+    const oldestKey = sceneCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    sceneCache.delete(oldestKey);
+  }
+}
+
 export function putCachedScene(
   key: string,
   solved: LayoutResult,
   routed: LayoutResult | null,
   labelCacheKey?: string,
 ): CachedSceneEntry {
-  let entry = sceneCache.get(key);
-  if (entry) {
-    sceneCache.delete(key);
-    entry.solved = solved;
-    if (routed) {
-      if (!entry.routedBase) entry.routedBase = routed;
-      if (labelCacheKey) entry.routedLabeled.set(labelCacheKey, routed);
-    }
-  } else {
-    entry = {
-      solved,
-      routedBase: routed,
-      routedLabeled: new Map(),
-    };
-    if (routed && labelCacheKey) {
-      entry.routedLabeled.set(labelCacheKey, routed);
-    }
-  }
+  const existing = sceneCache.get(key);
+  if (existing) sceneCache.delete(key);
+  const entry = existing
+    ? updateExistingSceneEntry(existing, solved, routed, labelCacheKey)
+    : updateExistingSceneEntry(
+        { solved, routedBase: routed, routedLabeled: new Map() },
+        solved,
+        routed,
+        labelCacheKey,
+      );
   sceneCache.set(key, entry);
-  while (sceneCache.size > SCENE_CACHE_MAX) {
-    const oldestKey = sceneCache.keys().next().value;
-    if (oldestKey !== undefined) sceneCache.delete(oldestKey);
-    else break;
-  }
+  evictOverflowScenes();
   return entry;
 }
 

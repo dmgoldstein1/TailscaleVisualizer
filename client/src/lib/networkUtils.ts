@@ -22,8 +22,8 @@ export function createNetworkGraph(
   const nodes: NetworkNode[] = devices.map((device) => ({
     id: device.id.toString(),
     device,
-    x: device.x || Math.random() * 800,
-    y: device.y || Math.random() * 600,
+    x: device.x ?? ((device.id * 97) % 800),
+    y: device.y ?? ((device.id * 61) % 600),
   }));
 
   const links: NetworkLink[] = connections.map((connection) => ({

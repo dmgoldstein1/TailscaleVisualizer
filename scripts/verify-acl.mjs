@@ -113,7 +113,7 @@ const pairs = (r) => r.links.map((l) => `${l.fromTailscaleId}>${l.toTailscaleId}
         { action: "accept", src: ["a"], dst: ["b:22"] },
       ],
     },
-    [dev("a"), dev("b")],
+    ds,
   );
   eq("provenance kept, self dropped", r.links.map((l) => `${l.fromTailscaleId}>${l.toTailscaleId} ${l.via} ${l.ports}`).sort(), [
     "a>b acls[0] *",

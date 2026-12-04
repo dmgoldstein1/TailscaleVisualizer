@@ -46,8 +46,10 @@ const ChartContainer = React.forwardRef<
   const uniqueId = React.useId();
   const chartId = `chart-${id || uniqueId.replace(/:/g, "")}`;
 
+  const contextValue = React.useMemo(() => ({ config }), [config]);
+
   return (
-    <ChartContext.Provider value={{ config }}>
+    <ChartContext.Provider value={contextValue}>
       <div
         data-chart={chartId}
         ref={ref}
@@ -67,37 +69,40 @@ const ChartContainer = React.forwardRef<
 });
 ChartContainer.displayName = "Chart";
 
+const SAFE_CSS_IDENT = /^[A-Za-z0-9_-]+$/;
+const UNSAFE_CSS_VALUE = /[{};<>\\\r\n]|url\s*\(|expression\s*\(/i;
+
 const ChartStyle = ({ id, config }: { id: string; config: ChartConfig }) => {
   const colorConfig = Object.entries(config).filter(
-    ([, config]) => config.theme || config.color,
+    ([, itemConfig]) => itemConfig.theme || itemConfig.color,
   );
+  const safeId = id.replace(/[^A-Za-z0-9_-]/g, "");
 
-  if (!colorConfig.length) {
+  if (!colorConfig.length || !safeId) {
     return null;
   }
 
-  return (
-    <style
-      dangerouslySetInnerHTML={{
-        __html: Object.entries(THEMES)
-          .map(
-            ([theme, prefix]) => `
-${prefix} [data-chart=${id}] {
-${colorConfig
-  .map(([key, itemConfig]) => {
-    const color =
-      itemConfig.theme?.[theme as keyof typeof itemConfig.theme] ||
-      itemConfig.color;
-    return color ? `  --color-${key}: ${color};` : null;
-  })
-  .join("\n")}
-}
-`,
-          )
-          .join("\n"),
-      }}
-    />
-  );
+  const cssText = Object.entries(THEMES)
+    .map(([theme, prefix]) => {
+      const declarations = colorConfig
+        .map(([key, itemConfig]) => {
+          if (!SAFE_CSS_IDENT.test(key)) return null;
+          const color =
+            itemConfig.theme?.[theme as keyof typeof itemConfig.theme] ||
+            itemConfig.color;
+          if (!color || UNSAFE_CSS_VALUE.test(color)) return null;
+          return `  --color-${key}: ${color};`;
+        })
+        .filter(Boolean)
+        .join("\n");
+      return declarations
+        ? `\n${prefix} [data-chart=${safeId}] {\n${declarations}\n}\n`
+        : "";
+    })
+    .filter(Boolean)
+    .join("\n");
+
+  return cssText ? <style>{cssText}</style> : null;
 };
 
 const ChartTooltip = RechartsPrimitive.Tooltip;

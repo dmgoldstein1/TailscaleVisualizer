@@ -18,7 +18,7 @@ import { TagTopology } from "@/components/TagTopology";
 import { Sidebar } from "@/components/Sidebar";
 import type { TailscaleConfigStatus } from "@/components/TailscaleSettingsDialog";
 import { useWebSocket } from "@/hooks/useWebSocket";
-import { useTheme } from "@/components/ThemeProvider";
+import { useTheme } from "@/hooks/use-theme";
 import { getTailnetDisplay, shortDeviceName, shortTagName } from "@/lib/networkUtils";
 import { aclSpecKey } from "@/lib/aclSpecs";
 import { formatDistanceToNow } from "date-fns";
@@ -66,6 +66,12 @@ interface Notification {
   variant: "info" | "success" | "destructive";
 }
 
+function randomHexId(): string {
+  const bytes = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export default function Dashboard() {
   const { theme, toggleTheme } = useTheme();
   const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
@@ -100,7 +106,7 @@ export default function Dashboard() {
         [
           {
             ...n,
-            id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            id: `${Date.now()}-${randomHexId()}`,
             time: new Date().toISOString(),
             read: false,
           },

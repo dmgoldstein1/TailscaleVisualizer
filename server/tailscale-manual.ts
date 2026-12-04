@@ -32,7 +32,7 @@ export class TailscaleManualImporter {
         deviceType: device.deviceType || this.guessDeviceType(device.name),
         os: device.os || 'Unknown',
         status: getTailscaleDeviceStatus({ online: device.online }),
-        tags: device.tags || [],
+        tags: device.tags ?? [],
         isCoordinator: index === 0 // First device is coordinator
       }));
     } catch (error) {

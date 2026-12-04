@@ -1,0 +1,6 @@
+---
+exclude_paths:
+  - "DEPRECATED/**"
+  - "PlanningArtifacts/**"
+  - "package-lock.json"
+  - "scripts/layout-verification/**"

@@ -137,6 +137,107 @@ export function flattenQuad(
   return out;
 }
 
+function flattenCurvedPoints(
+  allPts: Point2D[],
+  flatErrorBound: number,
+): { segments: FlattenedSegment[]; totalLength: number } {
+  const segments: FlattenedSegment[] = [];
+  let s = 0;
+  for (const q of maxGraphCurveQuads(allPts)) {
+    for (const piece of flattenQuad(q, flatErrorBound)) {
+      const len = dist(piece.a, piece.b);
+      if (len < 1e-9) continue;
+      const tm = 0.5 * (piece.t0 + piece.t1);
+      segments.push({
+        a: piece.a,
+        b: piece.b,
+        tangent: evalQuadTangent(q, tm),
+        s0: s,
+        s1: s + len,
+        quad: q,
+        t0: piece.t0,
+        t1: piece.t1,
+      });
+      s += len;
+    }
+  }
+  return { segments, totalLength: s };
+}
+
+function flattenLinearPoints(allPts: Point2D[]): {
+  segments: FlattenedSegment[];
+  totalLength: number;
+} {
+  const segments: FlattenedSegment[] = [];
+  let s = 0;
+  for (let i = 0; i < allPts.length - 1; i++) {
+    const a = allPts[i];
+    const b = allPts[i + 1];
+    const len = dist(a, b);
+    if (len < 1e-9) continue;
+    segments.push({
+      a,
+      b,
+      tangent: normalize(b.x - a.x, b.y - a.y),
+      s0: s,
+      s1: s + len,
+    });
+    s += len;
+  }
+  return { segments, totalLength: s };
+}
+
+function buildArrowPolygon(
+  edge: RoutedEdge,
+  segments: FlattenedSegment[],
+): Point2D[] {
+  if (!edge.directed || edge.arrowLength <= 0 || edge.arrowWidth <= 0 || segments.length === 0) {
+    return [];
+  }
+  const lastSeg = segments[segments.length - 1];
+  const dir = lastSeg.quad ? evalQuadTangent(lastSeg.quad, 1.0) : lastSeg.tangent;
+  const tip = edge.targetPort.point;
+  const perp = { x: -dir.y, y: dir.x };
+  const hw = edge.arrowWidth * 0.5;
+  const base: Point2D = {
+    x: tip.x - dir.x * edge.arrowLength,
+    y: tip.y - dir.y * edge.arrowLength,
+  };
+  return [
+    tip,
+    { x: base.x + perp.x * hw, y: base.y + perp.y * hw },
+    { x: base.x - perp.x * hw, y: base.y - perp.y * hw },
+  ];
+}
+
+function computePointsBBox(
+  segments: FlattenedSegment[],
+  arrowPoly: Point2D[],
+  fallback: Point2D,
+): Rect2D {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const expand = (p: Point2D) => {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  };
+  for (const seg of segments) {
+    expand(seg.a);
+    expand(seg.b);
+  }
+  for (const p of arrowPoly) {
+    expand(p);
+  }
+  if (!Number.isFinite(minX)) {
+    return { x: fallback.x, y: fallback.y, width: 0, height: 0 };
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
 /**
  * Flatten a RoutedEdge into verified segments + arrowhead triangle polygon.
  */
@@ -149,100 +250,20 @@ export function flattenRoutedEdge(
     ...edge.waypoints,
     edge.targetPort.point,
   ];
-  const segments: FlattenedSegment[] = [];
-  let s = 0;
-  let flatError = 0;
-
-  if (edge.routeKind === "curved" && allPts.length >= 3) {
-    flatError = flatErrorBound;
-    const quads = maxGraphCurveQuads(allPts);
-    for (const q of quads) {
-      for (const piece of flattenQuad(q, flatErrorBound)) {
-        const len = dist(piece.a, piece.b);
-        if (len < 1e-9) continue;
-        const tm = 0.5 * (piece.t0 + piece.t1);
-        segments.push({
-          a: piece.a,
-          b: piece.b,
-          tangent: evalQuadTangent(q, tm),
-          s0: s,
-          s1: s + len,
-          quad: q,
-          t0: piece.t0,
-          t1: piece.t1,
-        });
-        s += len;
-      }
-    }
-  } else {
-    for (let i = 0; i < allPts.length - 1; i++) {
-      const a = allPts[i];
-      const b = allPts[i + 1];
-      const len = dist(a, b);
-      if (len < 1e-9) continue;
-      segments.push({
-        a,
-        b,
-        tangent: normalize(b.x - a.x, b.y - a.y),
-        s0: s,
-        s1: s + len,
-      });
-      s += len;
-    }
-  }
-
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const seg of segments) {
-    if (seg.a.x < minX) minX = seg.a.x;
-    if (seg.a.y < minY) minY = seg.a.y;
-    if (seg.a.x > maxX) maxX = seg.a.x;
-    if (seg.a.y > maxY) maxY = seg.a.y;
-    if (seg.b.x < minX) minX = seg.b.x;
-    if (seg.b.y < minY) minY = seg.b.y;
-    if (seg.b.x > maxX) maxX = seg.b.x;
-    if (seg.b.y > maxY) maxY = seg.b.y;
-  }
-  if (!Number.isFinite(minX)) {
-    minX = edge.sourcePort.point.x;
-    minY = edge.sourcePort.point.y;
-    maxX = minX;
-    maxY = minY;
-  }
-
-  // Compute arrowhead triangle at target port
-  const arrowPoly: Point2D[] = [];
-  if (edge.directed && edge.arrowLength > 0 && edge.arrowWidth > 0 && segments.length > 0) {
-    const lastSeg = segments[segments.length - 1];
-    const dir = lastSeg.quad
-      ? evalQuadTangent(lastSeg.quad, 1.0)
-      : lastSeg.tangent;
-    const tip = edge.targetPort.point;
-    const perp = { x: -dir.y, y: dir.x };
-    const hw = edge.arrowWidth * 0.5;
-    const base: Point2D = {
-      x: tip.x - dir.x * edge.arrowLength,
-      y: tip.y - dir.y * edge.arrowLength,
-    };
-    const pLeft: Point2D = { x: base.x + perp.x * hw, y: base.y + perp.y * hw };
-    const pRight: Point2D = { x: base.x - perp.x * hw, y: base.y - perp.y * hw };
-    arrowPoly.push(tip, pLeft, pRight);
-    for (const p of arrowPoly) {
-      if (p.x < minX) minX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y > maxY) maxY = p.y;
-    }
-  }
+  const isCurved = edge.routeKind === "curved" && allPts.length >= 3;
+  const flatError = isCurved ? flatErrorBound : 0;
+  const { segments, totalLength } = isCurved
+    ? flattenCurvedPoints(allPts, flatErrorBound)
+    : flattenLinearPoints(allPts);
+  const arrowPoly = buildArrowPolygon(edge, segments);
+  const bbox = computePointsBBox(segments, arrowPoly, edge.sourcePort.point);
 
   return {
     edgeId: edge.id,
     segments,
-    totalLength: s,
+    totalLength,
     flatError,
-    bbox: { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
+    bbox,
     arrowPoly,
   };
 }
@@ -340,17 +361,22 @@ export function pointToRectDist(p: Point2D, r: Rect2D): number {
   return Math.hypot(dx, dy);
 }
 
+function pointInsideRect(p: Point2D, r: Rect2D): boolean {
+  return (
+    p.x >= r.x &&
+    p.x <= r.x + r.width &&
+    p.y >= r.y &&
+    p.y <= r.y + r.height
+  );
+}
+
 /** Distance from segment [a,b] to axis-aligned rectangle r (0 if intersecting/inside). */
 export function segmentToRectDist(a: Point2D, b: Point2D, r: Rect2D): number {
-  const r2 = r.x + r.width;
-  const b2 = r.y + r.height;
-  // Check if either endpoint is inside
-  if (
-    (a.x >= r.x && a.x <= r2 && a.y >= r.y && a.y <= b2) ||
-    (b.x >= r.x && b.x <= r2 && b.y >= r.y && b.y <= b2)
-  ) {
+  if (pointInsideRect(a, r) || pointInsideRect(b, r)) {
     return 0;
   }
+  const r2 = r.x + r.width;
+  const b2 = r.y + r.height;
   const corners: Point2D[] = [
     { x: r.x, y: r.y },
     { x: r2, y: r.y },
@@ -387,20 +413,29 @@ export function polyToSegmentDist(poly: Point2D[], a: Point2D, b: Point2D): numb
   return best;
 }
 
+function hasVertexInside(vertices: Point2D[], container: Point2D[]): boolean {
+  return vertices.some((p) => pointInPoly(p, container));
+}
+
+function minEdgeToPolyDist(a1: Point2D, a2: Point2D, p2: Point2D[]): number {
+  let best = Infinity;
+  for (let j = 0; j < p2.length; j++) {
+    const d = segmentToSegmentDist(a1, a2, p2[j], p2[(j + 1) % p2.length]).dist;
+    if (d === 0) return 0;
+    if (d < best) best = d;
+  }
+  return best;
+}
+
 /** Distance between two convex polygons (e.g., two arrowheads). */
 export function polyToPolyDist(p1: Point2D[], p2: Point2D[]): number {
   if (p1.length < 3 || p2.length < 3) return Infinity;
-  for (const p of p1) if (pointInPoly(p, p2)) return 0;
-  for (const p of p2) if (pointInPoly(p, p1)) return 0;
+  if (hasVertexInside(p1, p2) || hasVertexInside(p2, p1)) return 0;
   let best = Infinity;
   for (let i = 0; i < p1.length; i++) {
-    const a1 = p1[i];
-    const a2 = p1[(i + 1) % p1.length];
-    for (let j = 0; j < p2.length; j++) {
-      const d = segmentToSegmentDist(a1, a2, p2[j], p2[(j + 1) % p2.length]).dist;
-      if (d === 0) return 0;
-      if (d < best) best = d;
-    }
+    const d = minEdgeToPolyDist(p1[i], p1[(i + 1) % p1.length], p2);
+    if (d === 0) return 0;
+    if (d < best) best = d;
   }
   return best;
 }

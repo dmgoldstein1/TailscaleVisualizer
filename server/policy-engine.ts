@@ -56,12 +56,34 @@ function firstExisting(candidates: Array<string | undefined>): string | null {
   return null;
 }
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end--;
+  }
+  return value.slice(0, end);
+}
+
+function parseHttpUrl(raw: string | undefined): string | null {
+  const trimmed = raw ? trimTrailingSlashes(raw.trim()) : "";
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return trimmed;
+    }
+  } catch {
+    // Ignore malformed POLICY_ENGINE_URL and fall back to local python bridge.
+  }
+  return null;
+}
+
 /**
  * Locate the analyzer. `TAILSCALE_POLICY_ROOT` wins; otherwise look next to
  * the web app (vendored `policy-engine/`) and then at the sibling checkout.
  */
 function locateEngine(): EngineLocation | null {
-  const url = process.env.POLICY_ENGINE_URL?.trim().replace(/\/+$/, "");
+  const url = parseHttpUrl(process.env.POLICY_ENGINE_URL);
   const python = process.env.TAILSCALE_POLICY_PYTHON?.trim() || "python3";
   if (url) {
     return { mode: "http", url, python };

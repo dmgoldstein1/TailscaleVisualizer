@@ -52,6 +52,8 @@ interface State {
 
 const toastTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
 
+let enqueueDispatch: (action: Action) => void = () => {};
+
 const addToRemoveQueue = (toastId: string) => {
   if (toastTimeouts.has(toastId)) {
     return;
@@ -59,7 +61,7 @@ const addToRemoveQueue = (toastId: string) => {
 
   const timeout = setTimeout(() => {
     toastTimeouts.delete(toastId);
-    dispatch({
+    enqueueDispatch({
       type: "REMOVE_TOAST",
       toastId: toastId,
     });
@@ -120,6 +122,8 @@ export const reducer = (state: State, action: Action): State => {
         ...state,
         toasts: state.toasts.filter((t) => t.id !== action.toastId),
       };
+    default:
+      return state;
   }
 };
 
@@ -133,6 +137,8 @@ function dispatch(action: Action) {
     listener(memoryState);
   });
 }
+
+enqueueDispatch = dispatch;
 
 type Toast = Omit<ToasterToast, "id">;
 

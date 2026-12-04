@@ -145,7 +145,9 @@ export function exportModelToDrawioXml(graph: Graph): string {
       xml += `          <mxGeometry ${gAttrs.join(" ")}>\n`;
       xml += `            <Array as="points">\n`;
       for (const p of wps) {
-        xml += `              <mxPoint x="${p.x}" y="${p.y}" />\n`;
+        if (Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          xml += `              <mxPoint x="${p.x}" y="${p.y}" />\n`;
+        }
       }
       xml += `            </Array>\n`;
       xml += `          </mxGeometry>\n`;

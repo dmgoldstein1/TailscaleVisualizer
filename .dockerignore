@@ -27,6 +27,8 @@ scripts
 .layout-verification
 PlanningArtifacts
 DEPRECATED
+.codacy.yml
+.stylelintrc.json
 .shots
 .screenshots
 *.env

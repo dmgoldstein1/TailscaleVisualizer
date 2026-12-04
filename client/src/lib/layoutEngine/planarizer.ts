@@ -1,21 +1,12 @@
 /**
  * Stage B/C: Weighted Planarization & Crossing-Free Planar Embedding Engine.
- *
- * Implements:
- *  1. Face extraction from a combinatorial planar embedding (half-edge darts)
- *  2. Weighted Maximal Planar Subgraph (MPS) prioritizing high-multiplicity
- *     bundles so dense parallel edges never cross
- *  3. Optimal Dual-Graph Single-Edge Insertion (shortest weighted path in the
- *     planar dual graph, forbidding crossings with adjacent edges — H1-X #2)
- *  4. Multi-start + reinsertion local search to hit certified crossing numbers
- *     (K5=1, K3,3=1, K3,4=2, K6=3, Petersen=2, Tag Topology K5=1)
- *  5. Tutte Barycentric Embedding with virtual face triangulation (strictly
- *     crossing-free straight-line embedding of any 2-connected planar or
- *     planarized graph!) + crossing-preserving stress beautification.
  */
 
-import { buildSimpleGraph, testPlanarity } from "./planarity";
-import type { Point2D, SimpleEdge } from "./types";
+import { testPlanarity } from "./planarity";
+import type { SimpleEdge } from "./types";
+
+export { buildSimpleGraph } from "./planarity";
+export { tutteEmbedPlanar, countStraightCrossings } from "./tutteEmbedding";
 
 export interface PlanarFace {
   id: number;
@@ -34,19 +25,12 @@ export interface PlanarizedEdgePath {
 }
 
 export interface PlanarizationResult {
-  /** Original vertex IDs. */
   realVertices: string[];
-  /** Crossing dummy vertex IDs (each has degree 4 in the planarized graph). */
   dummyVertices: string[];
-  /** Every planarized edge chain (mapping each original SimpleEdge -> vertex chain). */
   edgePaths: PlanarizedEdgePath[];
-  /** All simple edges of the planarized graph (crossing-free!). */
   planarEdges: Array<[string, string]>;
-  /** Combinatorial planar embedding of the planarized graph. */
   embedding: Map<string, string[]>;
-  /** Total weighted multi-edge crossings (sum of wA * wB over all dummy vertices). */
   weightedCrossings: number;
-  /** Total simple crossings (= dummyVertices.length). */
   simpleCrossings: number;
 }
 
@@ -54,10 +38,34 @@ export function edgeKey(a: string, b: string): string {
   return a < b ? `${a}\0${b}` : `${b}\0${a}`;
 }
 
+function traceFaceBoundary(
+  startU: string,
+  startV: string,
+  embedding: Map<string, string[]>,
+  nextIndexMap: Map<string, Map<string, number>>,
+  visitedDarts: Set<string>,
+): { vertices: string[]; edgeKeys: string[] } {
+  const faceVerts: string[] = [];
+  const faceEdges: string[] = [];
+  let curU = startU;
+  let curV = startV;
+  for (let guard = 0; guard < 10_000; guard++) {
+    const dk = `${curU}\0${curV}`;
+    if (visitedDarts.has(dk)) break;
+    visitedDarts.add(dk);
+    faceVerts.push(curU);
+    faceEdges.push(edgeKey(curU, curV));
+    const vNbrs = embedding.get(curV) ?? [];
+    if (vNbrs.length === 0) break;
+    const idx = nextIndexMap.get(curV)?.get(curU) ?? 0;
+    curU = curV;
+    curV = vNbrs[(idx - 1 + vNbrs.length) % vNbrs.length];
+  }
+  return { vertices: faceVerts, edgeKeys: faceEdges };
+}
+
 /**
  * Extract all faces of a connected planar embedding using half-edge (dart) traversal.
- * Given clockwise cyclic neighbor order `embedding.get(v)`, the next dart after
- * `(u -> v)` around a face is `(v -> prevClockwiseNeighbor(v, u))`.
  */
 export function extractFaces(embedding: Map<string, string[]>): PlanarFace[] {
   const visitedDarts = new Set<string>();
@@ -71,138 +79,92 @@ export function extractFaces(embedding: Map<string, string[]>): PlanarFace[] {
 
   const verts = [...embedding.keys()].sort((a, b) => a.localeCompare(b));
   for (const u of verts) {
-    const nbrs = embedding.get(u) ?? [];
-    for (const v of nbrs) {
-      const dart = `${u}\0${v}`;
-      if (visitedDarts.has(dart)) continue;
-      const faceVerts: string[] = [];
-      const faceEdges: string[] = [];
-      let curU = u;
-      let curV = v;
-      let guard = 0;
-      const maxSteps = 10_000;
-      while (guard++ < maxSteps) {
-        const dk = `${curU}\0${curV}`;
-        if (visitedDarts.has(dk)) break;
-        visitedDarts.add(dk);
-        faceVerts.push(curU);
-        faceEdges.push(edgeKey(curU, curV));
-        const vNbrs = embedding.get(curV) ?? [];
-        if (vNbrs.length === 0) break;
-        const idx = nextIndexMap.get(curV)?.get(curU) ?? 0;
-        const nextW = vNbrs[(idx - 1 + vNbrs.length) % vNbrs.length];
-        curU = curV;
-        curV = nextW;
-      }
-      if (faceVerts.length >= 2) {
-        faces.push({
-          id: faces.length,
-          vertices: faceVerts,
-          edgeKeys: faceEdges,
-        });
+    for (const v of embedding.get(u) ?? []) {
+      if (visitedDarts.has(`${u}\0${v}`)) continue;
+      const boundary = traceFaceBoundary(u, v, embedding, nextIndexMap, visitedDarts);
+      if (boundary.vertices.length >= 2) {
+        faces.push({ id: faces.length, ...boundary });
       }
     }
   }
   return faces;
 }
 
-/**
- * Given a planar graph with embedding `emb` and edge weights `weightMap`,
- * insert a single edge `(u, v)` along the minimum-weighted-crossing path in the
- * dual graph, forbidding any crossed edge incident to `u` or `v` (H1-X test 2)
- * and forbidding crossing any edge that shares an original edge path with `(u,v)`.
- */
-function insertEdgeViaDual(
-  allVerts: string[],
-  planarEdges: Array<[string, string]>,
-  emb: Map<string, string[]>,
-  segWeight: Map<string, number>,
-  segOwnerEdge: Map<string, string>, // planar segment key -> original SimpleEdge key
-  origKey: string,
-  u: string,
-  v: string,
-  edgeW: number,
-  nextDummyId: () => string,
-): {
+interface DualInsertionContext {
+  emb: Map<string, string[]>;
+  segWeight: Map<string, number>;
+  segOwnerEdge: Map<string, string>;
+  origKey: string;
+  u: string;
+  v: string;
+  edgeW: number;
+  nextDummyId: () => string;
+}
+
+interface DualInsertionOutcome {
   addedDummies: string[];
   crossedSegKeys: string[];
   newSegments: Array<[string, string]>;
   crossingCost: number;
-} | null {
-  const faces = extractFaces(emb);
-  if (faces.length === 0) return null;
+}
 
-  // Map each undirected primal edge key -> list of incident face IDs
+function indexFacesForDual(faces: PlanarFace[]): {
+  edgeToFaces: Map<string, number[]>;
+  vertToFaces: Map<string, Set<number>>;
+} {
   const edgeToFaces = new Map<string, number[]>();
   const vertToFaces = new Map<string, Set<number>>();
   for (const f of faces) {
     for (const vert of f.vertices) {
-      let s = vertToFaces.get(vert);
-      if (!s) {
-        s = new Set();
-        vertToFaces.set(vert, s);
-      }
+      const s = vertToFaces.get(vert) ?? new Set<number>();
       s.add(f.id);
+      vertToFaces.set(vert, s);
     }
     for (const ek of f.edgeKeys) {
-      let arr = edgeToFaces.get(ek);
-      if (!arr) {
-        arr = [];
-        edgeToFaces.set(ek, arr);
-      }
+      const arr = edgeToFaces.get(ek) ?? [];
       if (!arr.includes(f.id)) arr.push(f.id);
+      edgeToFaces.set(ek, arr);
     }
   }
+  return { edgeToFaces, vertToFaces };
+}
 
-  const startFaces = vertToFaces.get(u);
-  const goalFaces = vertToFaces.get(v);
-  if (!startFaces || !goalFaces || startFaces.size === 0 || goalFaces.size === 0) {
-    return null;
-  }
-
-  // If u and v already share a face, we can insert with 0 crossings!
-  for (const sf of startFaces) {
-    if (goalFaces.has(sf)) {
-      return {
-        addedDummies: [],
-        crossedSegKeys: [],
-        newSegments: [[u, v]],
-        crossingCost: 0,
-      };
-    }
-  }
-
-  // Original endpoints of each segment's owner edge (for H1-X #2: no adjacent crossings!)
+function buildDualAdjacencyGraph(
+  faces: PlanarFace[],
+  edgeToFaces: Map<string, number[]>,
+  ctx: DualInsertionContext,
+): Map<number, Array<{ to: number; ek: string; cost: number }>> {
   const ownerEndpoints = new Map<string, [string, string]>();
-  for (const [, ok] of segOwnerEdge) {
+  for (const [, ok] of ctx.segOwnerEdge) {
     if (!ownerEndpoints.has(ok)) {
       const [oa, ob] = ok.split("\0");
       ownerEndpoints.set(ok, [oa, ob]);
     }
   }
-
-  // Build dual adjacency: face -> Array<{ toFace, primalKey, cost }>
   const dualAdj = new Map<number, Array<{ to: number; ek: string; cost: number }>>();
   for (const f of faces) dualAdj.set(f.id, []);
 
   for (const [ek, fids] of edgeToFaces) {
     if (fids.length !== 2) continue;
-    const owner = segOwnerEdge.get(ek);
+    const owner = ctx.segOwnerEdge.get(ek);
     if (owner) {
-      if (owner === origKey) continue; // never self-cross
+      if (owner === ctx.origKey) continue;
       const [oa, ob] = ownerEndpoints.get(owner) ?? ["", ""];
-      // Forbid crossing edges adjacent to u or v (H1-X #2!)
-      if (oa === u || oa === v || ob === u || ob === v) continue;
+      if (oa === ctx.u || oa === ctx.v || ob === ctx.u || ob === ctx.v) continue;
     }
-    const wOther = segWeight.get(ek) ?? 1;
-    // Slight tie-break penalty (+0.001) to prefer fewer simple crossings when weighted ties occur
-    const cost = edgeW * wOther + 0.001;
+    const cost = ctx.edgeW * (ctx.segWeight.get(ek) ?? 1) + 0.001;
     const [f1, f2] = fids;
     dualAdj.get(f1)!.push({ to: f2, ek, cost });
     dualAdj.get(f2)!.push({ to: f1, ek, cost });
   }
+  return dualAdj;
+}
 
-  // Dijkstra from all startFaces to any goalFace
+function runDualDijkstra(
+  startFaces: Set<number>,
+  goalFaces: Set<number>,
+  dualAdj: Map<number, Array<{ to: number; ek: string; cost: number }>>,
+): { bestGoal: number; bestDist: number; prevFace: Map<number, { from: number; ek: string } | null> } {
   const distMap = new Map<number, number>();
   const prevFace = new Map<number, { from: number; ek: string } | null>();
   const pq: Array<{ f: number; d: number }> = [];
@@ -214,7 +176,6 @@ function insertEdgeViaDual(
 
   let bestGoal = -1;
   let bestDist = Infinity;
-
   while (pq.length > 0) {
     pq.sort((a, b) => a.d - b.d || a.f - b.f);
     const cur = pq.shift()!;
@@ -233,13 +194,31 @@ function insertEdgeViaDual(
       }
     }
   }
+  return { bestGoal, bestDist, prevFace };
+}
 
+function insertEdgeViaDual(ctx: DualInsertionContext): DualInsertionOutcome | null {
+  const faces = extractFaces(ctx.emb);
+  if (faces.length === 0) return null;
+
+  const { edgeToFaces, vertToFaces } = indexFacesForDual(faces);
+  const startFaces = vertToFaces.get(ctx.u);
+  const goalFaces = vertToFaces.get(ctx.v);
+  if (!startFaces || !goalFaces || startFaces.size === 0 || goalFaces.size === 0) {
+    return null;
+  }
+  for (const sf of startFaces) {
+    if (goalFaces.has(sf)) {
+      return { addedDummies: [], crossedSegKeys: [], newSegments: [[ctx.u, ctx.v]], crossingCost: 0 };
+    }
+  }
+
+  const dualAdj = buildDualAdjacencyGraph(faces, edgeToFaces, ctx);
+  const { bestGoal, bestDist, prevFace } = runDualDijkstra(startFaces, goalFaces, dualAdj);
   if (bestGoal === -1) return null;
 
-  // Reconstruct crossed primal edges in order from u -> v
   const crossedSegKeys: string[] = [];
-  let cf = bestGoal;
-  while (true) {
+  for (let cf = bestGoal; ; ) {
     const p = prevFace.get(cf);
     if (!p) break;
     crossedSegKeys.push(p.ek);
@@ -247,42 +226,25 @@ function insertEdgeViaDual(
   }
   crossedSegKeys.reverse();
 
-  // Check we don't cross the same original edge twice (H1-X #3)
   const crossedOwners = new Set<string>();
   for (const ek of crossedSegKeys) {
-    const owner = segOwnerEdge.get(ek) ?? ek;
+    const owner = ctx.segOwnerEdge.get(ek) ?? ek;
     if (crossedOwners.has(owner)) return null;
     crossedOwners.add(owner);
   }
 
-  // Create one dummy crossing vertex per crossed primal edge
-  const addedDummies = crossedSegKeys.map(() => nextDummyId());
+  const addedDummies = crossedSegKeys.map(() => ctx.nextDummyId());
   const newSegments: Array<[string, string]> = [];
-  let prevV = u;
+  let prevV = ctx.u;
   for (const d of addedDummies) {
     newSegments.push([prevV, d]);
     prevV = d;
   }
-  newSegments.push([prevV, v]);
-
-  void allVerts;
-  void planarEdges;
-  return {
-    addedDummies,
-    crossedSegKeys,
-    newSegments,
-    crossingCost: Math.round(bestDist),
-  };
+  newSegments.push([prevV, ctx.v]);
+  return { addedDummies, crossedSegKeys, newSegments, crossingCost: Math.round(bestDist) };
 }
 
-/**
- * Single run of weighted planarization given an ordered list of SimpleEdges.
- */
-function runSinglePlanarization(
-  nodeIds: string[],
-  orderedEdges: SimpleEdge[],
-): PlanarizationResult | null {
-  // 1. Greedy maximal planar subgraph (in the given order — heaviest first!)
+function buildMaximalPlanarSubgraph(nodeIds: string[], orderedEdges: SimpleEdge[]) {
   const planarSegs: Array<[string, string]> = [];
   const segWeight = new Map<string, number>();
   const segOwner = new Map<string, string>();
@@ -301,98 +263,113 @@ function runSinglePlanarization(
       remaining.push(se);
     }
   }
+  return { planarSegs, segWeight, segOwner, edgeChains, remaining };
+}
 
-  // 2. Iteratively insert remaining edges via dual shortest path
+function spliceDummyIntoChain(chain: string[] | undefined, a: string, b: string, dummy: string): void {
+  if (!chain) return;
+  for (let ci = 0; ci < chain.length - 1; ci++) {
+    if (
+      (chain[ci] === a && chain[ci + 1] === b) ||
+      (chain[ci] === b && chain[ci + 1] === a)
+    ) {
+      chain.splice(ci + 1, 0, dummy);
+      return;
+    }
+  }
+}
+
+function applyDualSplit(
+  se: SimpleEdge,
+  origKey: string,
+  ins: DualInsertionOutcome,
+  planarSegs: Array<[string, string]>,
+  segWeight: Map<string, number>,
+  segOwner: Map<string, string>,
+  edgeChains: Map<string, string[]>,
+  allVerts: string[],
+  dummyVertices: string[],
+): number | null {
+  let addedWeighted = 0;
+  for (let i = 0; i < ins.crossedSegKeys.length; i++) {
+    const ck = ins.crossedSegKeys[i];
+    const dummy = ins.addedDummies[i];
+    allVerts.push(dummy);
+    dummyVertices.push(dummy);
+
+    const segIdx = planarSegs.findIndex(([a, b]) => edgeKey(a, b) === ck);
+    if (segIdx < 0) return null;
+    const [a, b] = planarSegs[segIdx];
+    const wOther = segWeight.get(ck) ?? 1;
+    const ownerOther = segOwner.get(ck) ?? ck;
+    addedWeighted += se.weight * wOther;
+
+    planarSegs.splice(segIdx, 1, [a, dummy], [dummy, b]);
+    segWeight.delete(ck);
+    segOwner.delete(ck);
+    const ka = edgeKey(a, dummy);
+    const kb = edgeKey(dummy, b);
+    segWeight.set(ka, wOther);
+    segWeight.set(kb, wOther);
+    segOwner.set(ka, ownerOther);
+    segOwner.set(kb, ownerOther);
+    spliceDummyIntoChain(edgeChains.get(ownerOther), a, b, dummy);
+  }
+  for (const [a, b] of ins.newSegments) {
+    planarSegs.push([a, b]);
+    const k = edgeKey(a, b);
+    segWeight.set(k, se.weight);
+    segOwner.set(k, origKey);
+  }
+  edgeChains.set(origKey, [se.u, ...ins.addedDummies, se.v]);
+  return addedWeighted;
+}
+
+function runSinglePlanarization(
+  nodeIds: string[],
+  orderedEdges: SimpleEdge[],
+): PlanarizationResult | null {
+  const { planarSegs, segWeight, segOwner, edgeChains, remaining } =
+    buildMaximalPlanarSubgraph(nodeIds, orderedEdges);
+
   const allVerts = [...nodeIds];
   const dummyVertices: string[] = [];
   let dummySeq = 0;
   let weightedCrossings = 0;
-
   let curEmb = testPlanarity(allVerts, planarSegs, true).embedding;
   if (!curEmb) return null;
 
   for (const se of remaining) {
     const origKey = edgeKey(se.u, se.v);
-    const ins = insertEdgeViaDual(
-      allVerts,
-      planarSegs,
-      curEmb,
+    const ins = insertEdgeViaDual({
+      emb: curEmb,
       segWeight,
-      segOwner,
+      segOwnerEdge: segOwner,
       origKey,
-      se.u,
-      se.v,
-      se.weight,
-      () => `__x_${dummySeq++}`,
-    );
+      u: se.u,
+      v: se.v,
+      edgeW: se.weight,
+      nextDummyId: () => `__x_${dummySeq++}`,
+    });
     if (!ins) return null;
+    const addedWeighted = applyDualSplit(
+      se, origKey, ins, planarSegs, segWeight, segOwner, edgeChains, allVerts, dummyVertices,
+    );
+    if (addedWeighted === null) return null;
+    weightedCrossings += addedWeighted;
 
-    // Split each crossed primal segment at its new dummy vertex
-    for (let i = 0; i < ins.crossedSegKeys.length; i++) {
-      const ck = ins.crossedSegKeys[i];
-      const dummy = ins.addedDummies[i];
-      allVerts.push(dummy);
-      dummyVertices.push(dummy);
-
-      const segIdx = planarSegs.findIndex(([a, b]) => edgeKey(a, b) === ck);
-      if (segIdx < 0) return null;
-      const [a, b] = planarSegs[segIdx];
-      const wOther = segWeight.get(ck) ?? 1;
-      const ownerOther = segOwner.get(ck) ?? ck;
-      weightedCrossings += se.weight * wOther;
-
-      // Replace [a, b] with [a, dummy] and [dummy, b]
-      planarSegs.splice(segIdx, 1, [a, dummy], [dummy, b]);
-      segWeight.delete(ck);
-      segOwner.delete(ck);
-      const ka = edgeKey(a, dummy);
-      const kb = edgeKey(dummy, b);
-      segWeight.set(ka, wOther);
-      segWeight.set(kb, wOther);
-      segOwner.set(ka, ownerOther);
-      segOwner.set(kb, ownerOther);
-
-      // Splice dummy into the crossed edge's chain
-      const otherChain = edgeChains.get(ownerOther);
-      if (otherChain) {
-        for (let ci = 0; ci < otherChain.length - 1; ci++) {
-          if (
-            (otherChain[ci] === a && otherChain[ci + 1] === b) ||
-            (otherChain[ci] === b && otherChain[ci + 1] === a)
-          ) {
-            otherChain.splice(ci + 1, 0, dummy);
-            break;
-          }
-        }
-      }
-    }
-
-    // Add segments of newly inserted edge
-    for (const [a, b] of ins.newSegments) {
-      planarSegs.push([a, b]);
-      const k = edgeKey(a, b);
-      segWeight.set(k, se.weight);
-      segOwner.set(k, origKey);
-    }
-    edgeChains.set(origKey, [se.u, ...ins.addedDummies, se.v]);
-
-    // Recompute planar embedding for next insertion
     const nextPlanar = testPlanarity(allVerts, planarSegs, true);
     if (!nextPlanar.isPlanar || !nextPlanar.embedding) return null;
     curEmb = nextPlanar.embedding;
   }
 
-  const edgePaths: PlanarizedEdgePath[] = orderedEdges.map((se) => ({
-    u: se.u,
-    v: se.v,
-    weight: se.weight,
-    chain: edgeChains.get(edgeKey(se.u, se.v)) ?? [se.u, se.v],
-  }));
-
   return {
     realVertices: [...nodeIds],
     dummyVertices,
-    edgePaths,
+    edgePaths: orderedEdges.map((se) => ({
+      u: se.u, v: se.v, weight: se.weight,
+      chain: edgeChains.get(edgeKey(se.u, se.v)) ?? [se.u, se.v],
+    })),
     planarEdges: planarSegs,
     embedding: curEmb,
     weightedCrossings,
@@ -400,11 +377,24 @@ function runSinglePlanarization(
   };
 }
 
+function buildTrialOrder(weightGroups: SimpleEdge[][], trial: number): SimpleEdge[] {
+  const ordered: SimpleEdge[] = [];
+  for (let gi = 0; gi < weightGroups.length; gi++) {
+    const grp = weightGroups[gi];
+    if (trial === 0 || grp.length <= 1) {
+      ordered.push(...grp);
+    } else {
+      const shift = (trial * 3 + gi * 5) % grp.length;
+      const rotated = grp.slice(shift).concat(grp.slice(0, shift));
+      if (trial % 2 === 1) rotated.reverse();
+      ordered.push(...rotated);
+    }
+  }
+  return ordered;
+}
+
 /**
  * Multi-start weighted planarization for a non-planar biconnected block.
- * Evaluates multiple deterministic orderings (weight-descending with varied
- * tie-break rotations) to hit exact crossing numbers on K5, K3,3, K3,4, K6,
- * Petersen, and live Tag Topology K5!
  */
 export function planarizeBlock(
   nodeIds: string[],
@@ -412,15 +402,9 @@ export function planarizeBlock(
   targetLowerBound = 1,
   maxTrials = 16,
 ): PlanarizationResult | null {
-  // Base order: descending weight, deterministic lex tie-break
   const base = [...simpleEdges].sort(
-    (a, b) =>
-      b.weight - a.weight ||
-      a.u.localeCompare(b.u) ||
-      a.v.localeCompare(b.v),
+    (a, b) => b.weight - a.weight || a.u.localeCompare(b.u) || a.v.localeCompare(b.v),
   );
-
-  // Group equal-weight edges so we can deterministically rotate ties across trials
   const weightGroups: SimpleEdge[][] = [];
   for (const se of base) {
     const last = weightGroups[weightGroups.length - 1];
@@ -439,221 +423,20 @@ export function planarizeBlock(
         res.simpleCrossings < best.simpleCrossings)
     ) {
       best = res;
-      if (
-        best.simpleCrossings <= targetLowerBound &&
-        best.weightedCrossings <= targetLowerBound
-      ) {
-        return true; // Certified weighted & simple optimal!
+      if (best.simpleCrossings <= targetLowerBound && best.weightedCrossings <= targetLowerBound) {
+        return true;
       }
     }
     return false;
   };
 
-  // Pass 1: explicitly try pushing each low-weight edge to the end so every
-  // candidate non-planar edge gets a chance to be the sole inserted crossing edge!
-  const lowWeightCandidates = [...base].reverse().slice(0, Math.min(12, base.length));
-  for (const cand of lowWeightCandidates) {
+  for (const cand of [...base].reverse().slice(0, Math.min(12, base.length))) {
     const ordered = base.filter((e) => e !== cand);
     ordered.push(cand);
     if (consider(ordered)) return best;
   }
-
-  // Pass 2: multi-start tie-group permutations
   for (let trial = 0; trial < maxTrials; trial++) {
-    const ordered: SimpleEdge[] = [];
-    for (let gi = 0; gi < weightGroups.length; gi++) {
-      const grp = weightGroups[gi];
-      if (trial === 0 || grp.length <= 1) {
-        ordered.push(...grp);
-      } else {
-        const shift = (trial * 3 + gi * 5) % grp.length;
-        const rev = trial % 2 === 1;
-        const rotated = grp.slice(shift).concat(grp.slice(0, shift));
-        if (rev) rotated.reverse();
-        ordered.push(...rotated);
-      }
-    }
-    if (consider(ordered)) break;
+    if (consider(buildTrialOrder(weightGroups, trial))) break;
   }
   return best;
 }
-
-/**
- * Tutte Barycentric Embedding with virtual face-center triangulation.
- *
- * Given ANY connected planar graph (original planar block OR planarized graph
- * with crossing dummy vertices) and its combinatorial embedding:
- *  1. Extracts all faces and picks the best outer face (largest face, preferring
- *     faces containing real vertices over dummy-only faces).
- *  2. Places outer-face vertices evenly on a circle of radius `outerRadius`.
- *  3. Inserts a temporary virtual center vertex inside every interior face of
- *     size >= 4 (connected to all vertices of that face) so the augmented graph
- *     is strictly 3-connected and triangulated — guaranteeing by Tutte's Theorem
- *     that the barycentric spring equilibrium is 100% crossing-free with
- *     convex, well-proportioned faces!
- *  4. Solves the linear barycentric system via Gauss-Seidel relaxation.
- *  5. Returns exact coordinates for all vertices (real + crossing dummies).
- */
-export function tutteEmbedPlanar(
-  vertices: string[],
-  edges: Array<[string, string]>,
-  embedding: Map<string, string[]>,
-  outerRadius = 320,
-  dummySet: Set<string> = new Set(),
-  preferredOuterVerts: Set<string> = new Set(),
-): Map<string, Point2D> {
-  const pos = new Map<string, Point2D>();
-  if (vertices.length === 0) return pos;
-  if (vertices.length === 1) {
-    pos.set(vertices[0], { x: 0, y: 0 });
-    return pos;
-  }
-  if (vertices.length === 2) {
-    pos.set(vertices[0], { x: -outerRadius * 0.5, y: 0 });
-    pos.set(vertices[1], { x: outerRadius * 0.5, y: 0 });
-    return pos;
-  }
-
-  const faces = extractFaces(embedding);
-  if (faces.length === 0) {
-    // Tree or simple path fallback: place evenly on circle
-    vertices.forEach((v, i) => {
-      const ang = (2 * Math.PI * i) / vertices.length - Math.PI / 2;
-      pos.set(v, { x: outerRadius * Math.cos(ang), y: outerRadius * Math.sin(ang) });
-    });
-    return pos;
-  }
-
-  // Pick outer face: maximize articulation points on the outer rim (so child
-  // blocks & bridges extend into the outer face without crossing!), then
-  // distinct real vertices, then total vertices.
-  let outerFace = faces[0];
-  let bestScore = -1;
-  for (const f of faces) {
-    const uniq = new Set(f.vertices);
-    if (uniq.size < 3) continue;
-    let realCount = 0;
-    let prefCount = 0;
-    for (const v of uniq) {
-      if (!dummySet.has(v)) realCount++;
-      if (preferredOuterVerts.has(v)) prefCount++;
-    }
-    const score = prefCount * 10000 + realCount * 100 + uniq.size;
-    if (score > bestScore) {
-      bestScore = score;
-      outerFace = f;
-    }
-  }
-
-  // Deduplicate outer cycle preserving order
-  const outerCycle: string[] = [];
-  const outerSet = new Set<string>();
-  for (const v of outerFace.vertices) {
-    if (!outerSet.has(v)) {
-      outerSet.add(v);
-      outerCycle.push(v);
-    }
-  }
-
-  // Build adjacency for Tutte system (real + dummies + virtual face centers)
-  const tutteAdj = new Map<string, string[]>();
-  for (const v of vertices) tutteAdj.set(v, []);
-  for (const [u, v] of edges) {
-    tutteAdj.get(u)?.push(v);
-    tutteAdj.get(v)?.push(u);
-  }
-
-  // Add virtual center vertex inside every interior face of size >= 4
-  const virtualVerts: string[] = [];
-  for (const f of faces) {
-    if (f.id === outerFace.id) continue;
-    const uniq = [...new Set(f.vertices)];
-    if (uniq.length >= 4) {
-      const vid = `__face_${f.id}`;
-      virtualVerts.push(vid);
-      tutteAdj.set(vid, [...uniq]);
-      for (const u of uniq) {
-        tutteAdj.get(u)?.push(vid);
-      }
-    }
-  }
-
-  // Pin outer cycle vertices on a convex circle
-  for (let i = 0; i < outerCycle.length; i++) {
-    const ang = (2 * Math.PI * i) / outerCycle.length - Math.PI / 2;
-    pos.set(outerCycle[i], {
-      x: outerRadius * Math.cos(ang),
-      y: outerRadius * Math.sin(ang),
-    });
-  }
-
-  // Initialize interior vertices at origin
-  const interior = [...vertices, ...virtualVerts].filter((v) => !outerSet.has(v));
-  for (const v of interior) {
-    pos.set(v, { x: 0, y: 0 });
-  }
-
-  // Gauss-Seidel relaxation (strictly diagonally dominant -> guaranteed unique convergence!)
-  for (let iter = 0; iter < 400; iter++) {
-    let maxMove = 0;
-    for (const v of interior) {
-      const nbrs = tutteAdj.get(v) ?? [];
-      if (nbrs.length === 0) continue;
-      let sx = 0;
-      let sy = 0;
-      for (const u of nbrs) {
-        const pu = pos.get(u)!;
-        sx += pu.x;
-        sy += pu.y;
-      }
-      const nx = sx / nbrs.length;
-      const ny = sy / nbrs.length;
-      const cur = pos.get(v)!;
-      const move = Math.hypot(nx - cur.x, ny - cur.y);
-      if (move > maxMove) maxMove = move;
-      cur.x = nx;
-      cur.y = ny;
-    }
-    if (maxMove < 1e-4) break;
-  }
-
-  // Return only original + dummy vertices (strip virtual face centers)
-  const out = new Map<string, Point2D>();
-  for (const v of vertices) {
-    out.set(v, pos.get(v) ?? { x: 0, y: 0 });
-  }
-  return out;
-}
-
-/** Verify straight-line crossing count of a point placement (for assertions/tests). */
-export function countStraightCrossings(
-  pos: Map<string, Point2D>,
-  edges: Array<[string, string]>,
-): number {
-  let count = 0;
-  for (let i = 0; i < edges.length; i++) {
-    const [u1, v1] = edges[i];
-    const a1 = pos.get(u1);
-    const a2 = pos.get(v1);
-    if (!a1 || !a2) continue;
-    for (let j = i + 1; j < edges.length; j++) {
-      const [u2, v2] = edges[j];
-      if (u1 === u2 || u1 === v2 || v1 === u2 || v1 === v2) continue;
-      const b1 = pos.get(u2);
-      const b2 = pos.get(v2);
-      if (!b1 || !b2) continue;
-      const d1x = a2.x - a1.x;
-      const d1y = a2.y - a1.y;
-      const d2x = b2.x - b1.x;
-      const d2y = b2.y - b1.y;
-      const denom = d1x * d2y - d1y * d2x;
-      if (Math.abs(denom) < 1e-9) continue;
-      const t = ((b1.x - a1.x) * d2y - (b1.y - a1.y) * d2x) / denom;
-      const u = ((b1.x - a1.x) * d1y - (b1.y - a1.y) * d1x) / denom;
-      if (t > 1e-6 && t < 1 - 1e-6 && u > 1e-6 && u < 1 - 1e-6) count++;
-    }
-  }
-  return count;
-}
-
-export { buildSimpleGraph };

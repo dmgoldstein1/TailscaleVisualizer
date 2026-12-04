@@ -71,7 +71,9 @@ function FacetRow({
       <Checkbox
         id={id}
         checked={checked}
-        onCheckedChange={(c) => onChecked(c === true)}
+        onCheckedChange={(c) => {
+          onChecked(c === true);
+        }}
       />
       <label
         htmlFor={id}
@@ -97,8 +99,9 @@ export const Sidebar = memo(function Sidebar({
   definedTags,
   onCollapse,
 }: SidebarProps) {
-  const patch = (p: Partial<TopologyNodeFilters>) =>
+  const patch = (p: Partial<TopologyNodeFilters>) => {
     onChange({ ...filters, ...p });
+  };
 
   const toggleId = (list: number[], id: number) =>
     list.includes(id) ? list.filter((x) => x !== id) : [...list, id];

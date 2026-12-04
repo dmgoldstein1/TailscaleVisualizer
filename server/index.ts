@@ -90,7 +90,7 @@ app.use((req, res, next) => {
 });
 
 void (async () => {
-  const server = await registerRoutes(app);
+  const server = registerRoutes(app);
 
   // Central error handler — log, do NOT rethrow after responding
   // (throwing here would crash the process on handled errors)

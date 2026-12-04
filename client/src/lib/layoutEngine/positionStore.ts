@@ -89,32 +89,18 @@ function isValidEntry(v: unknown): v is StoredAnchorEntry {
   );
 }
 
-/** Read and validate persisted anchors for a view. Never throws. */
-export function loadPersistedAnchors(
+function syncMemoryCache(
   view: ViewKind,
-  storage: StorageLike | null = defaultStorage(),
-): AnchorLoadResult {
-  const key = anchorStorageKey(view);
-  if (!storage) {
-    return {
-      anchors: new Map(getMemoryMap(view)),
-      degraded: true,
-      warning: "Browser storage unavailable; using session memory for node positions.",
-    };
+  anchors: Map<string, StoredAnchorEntry>,
+): void {
+  const mem = getMemoryMap(view);
+  mem.clear();
+  for (const [k, v] of anchors) {
+    mem.set(k, v);
   }
-  let raw: string | null = null;
-  try {
-    raw = storage.getItem(key);
-  } catch (err) {
-    return {
-      anchors: new Map(getMemoryMap(view)),
-      degraded: true,
-      warning: `Storage read failed (${err instanceof Error ? err.message : "unknown"}); using session memory.`,
-    };
-  }
-  if (!raw) {
-    return { anchors: new Map(getMemoryMap(view)), degraded: false };
-  }
+}
+
+function parseAnchorDocument(raw: string): AnchorLoadResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
@@ -149,11 +135,72 @@ export function loadPersistedAnchors(
       }
     }
   }
-  // Sync memory cache
-  const mem = getMemoryMap(view);
-  mem.clear();
-  for (const [k, v] of map) mem.set(k, v);
   return { anchors: map, degraded: false };
+}
+
+/** Read and validate persisted anchors for a view. Never throws. */
+export function loadPersistedAnchors(
+  view: ViewKind,
+  storage: StorageLike | null = defaultStorage(),
+): AnchorLoadResult {
+  const key = anchorStorageKey(view);
+  if (!storage) {
+    return {
+      anchors: new Map(getMemoryMap(view)),
+      degraded: true,
+      warning: "Browser storage unavailable; using session memory for node positions.",
+    };
+  }
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(key);
+  } catch (err) {
+    return {
+      anchors: new Map(getMemoryMap(view)),
+      degraded: true,
+      warning: `Storage read failed (${err instanceof Error ? err.message : "unknown"}); using session memory.`,
+    };
+  }
+  if (!raw) {
+    return { anchors: new Map(getMemoryMap(view)), degraded: false };
+  }
+  const result = parseAnchorDocument(raw);
+  if (!result.warning) {
+    syncMemoryCache(view, result.anchors);
+  }
+  return result;
+}
+
+function pruneExcessAnchors(
+  map: Map<string, StoredAnchorEntry>,
+  presentNodeIds?: Set<string>,
+): void {
+  if (map.size <= MAX_STORED_ANCHORS) return;
+  const entries = [...map.entries()];
+  entries.sort((a, b) => {
+    const aPresent = presentNodeIds?.has(a[0]) ? 1 : 0;
+    const bPresent = presentNodeIds?.has(b[0]) ? 1 : 0;
+    if (aPresent !== bPresent) return aPresent - bPresent;
+    return a[1].updatedAt.localeCompare(b[1].updatedAt);
+  });
+  const toDrop = map.size - MAX_STORED_ANCHORS;
+  for (let i = 0; i < toDrop; i++) {
+    map.delete(entries[i][0]);
+  }
+}
+
+function hasNewerStoredSchema(storage: StorageLike, key: string): boolean {
+  try {
+    const existingRaw = storage.getItem(key);
+    if (!existingRaw) return false;
+    const parsed = JSON.parse(existingRaw) as { schemaVersion?: unknown };
+    return (
+      typeof parsed?.schemaVersion === "number" &&
+      parsed.schemaVersion > POSITION_SCHEMA_VERSION
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -174,24 +221,8 @@ export function savePersistedAnchor(
   const loaded = loadPersistedAnchors(view, storage);
   const map = new Map(loaded.anchors);
   map.set(nodeId, { x: pos.x, y: pos.y, updatedAt: nowIso });
-
-  // Bound storage size by pruning oldest absent entries first
-  if (map.size > MAX_STORED_ANCHORS) {
-    const entries = [...map.entries()];
-    entries.sort((a, b) => {
-      const aPresent = presentNodeIds?.has(a[0]) ? 1 : 0;
-      const bPresent = presentNodeIds?.has(b[0]) ? 1 : 0;
-      if (aPresent !== bPresent) return aPresent - bPresent; // absent pruned first
-      return a[1].updatedAt.localeCompare(b[1].updatedAt); // oldest first
-    });
-    const toDrop = map.size - MAX_STORED_ANCHORS;
-    for (let i = 0; i < toDrop; i++) map.delete(entries[i][0]);
-  }
-
-  // Always update session memory cache
-  const mem = getMemoryMap(view);
-  mem.clear();
-  for (const [k, v] of map) mem.set(k, v);
+  pruneExcessAnchors(map, presentNodeIds);
+  syncMemoryCache(view, map);
 
   if (!storage) {
     return {
@@ -202,24 +233,12 @@ export function savePersistedAnchor(
   }
 
   const key = anchorStorageKey(view);
-  // Never overwrite a newer schema version already stored in localStorage
-  try {
-    const existingRaw = storage.getItem(key);
-    if (existingRaw) {
-      const parsed = JSON.parse(existingRaw) as { schemaVersion?: unknown };
-      if (
-        typeof parsed?.schemaVersion === "number" &&
-        parsed.schemaVersion > POSITION_SCHEMA_VERSION
-      ) {
-        return {
-          ok: true,
-          degraded: true,
-          warning: "Newer layout schema exists in storage; kept drag in session memory.",
-        };
-      }
-    }
-  } catch {
-    // Malformed existing entry — safe to overwrite below.
+  if (hasNewerStoredSchema(storage, key)) {
+    return {
+      ok: true,
+      degraded: true,
+      warning: "Newer layout schema exists in storage; kept drag in session memory.",
+    };
   }
 
   const doc: StoredAnchorDocument = {

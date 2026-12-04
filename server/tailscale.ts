@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { InsertDevice, NetworkStats } from "@shared/schema";
 import type { AclPolicyFile } from "./acl";
 import {
@@ -49,7 +50,8 @@ export function computePollDelayMs(
   capMs = 60_000,
 ): number {
   const growth = Math.min(capMs, baseMs * 2 ** Math.max(0, failures - 1));
-  const jittered = growth / 2 + Math.random() * (growth / 2);
+  const unitRandom = randomBytes(4).readUInt32BE(0) / 0x100000000;
+  const jittered = growth / 2 + unitRandom * (growth / 2);
   return retryAfterMs == null ? jittered : Math.max(jittered, retryAfterMs);
 }
 

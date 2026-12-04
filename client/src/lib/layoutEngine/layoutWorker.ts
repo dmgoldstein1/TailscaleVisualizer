@@ -72,87 +72,96 @@ function estimateOrthoLabelFont(
   return Math.round(Math.min(12.5, Math.max(9.5, 9.5 / Math.max(0.74, estZoom))) * 2) / 2;
 }
 
+type TextMeasurer = ReturnType<typeof createSerializedTextMeasurer>;
+
+function routeIfOrthogonal(
+  solved: LayoutResult,
+  msg: LayoutWorkerSolveRequest | LayoutWorkerMoveRequest,
+  measurer: TextMeasurer,
+): LayoutResult | null {
+  if (msg.routingMode !== "orthogonal") return null;
+  return applyOrthogonalRouting(solved, {
+    showEdgeLabels: msg.orthoShowEdgeLabels,
+    measureTextWidth: (text, fontSize) =>
+      measurer.measureWidth(text, fontSize, false),
+    labelFontSize: estimateOrthoLabelFont(
+      solved,
+      msg.viewportWidth,
+      msg.viewportHeight,
+      msg.orthoLabelFontSize,
+    ),
+  });
+}
+
+function handleSolveRequest(
+  msg: LayoutWorkerSolveRequest,
+  measurer: TextMeasurer,
+): LayoutWorkerResponse {
+  const solved = solveLayout(msg.input, {
+    measurer,
+    showEdgeLabels: msg.showEdgeLabels,
+    runLocalRerouteCheck: msg.runLocalRerouteCheck,
+    routingMode: msg.routingMode,
+  });
+  return {
+    requestId: msg.requestId,
+    solved,
+    routed: routeIfOrthogonal(solved, msg, measurer),
+  };
+}
+
+function handleMoveRequest(
+  msg: LayoutWorkerMoveRequest,
+  measurer: TextMeasurer,
+): LayoutWorkerResponse {
+  const solved = applyUserNodeMove(
+    msg.input,
+    msg.currentResult,
+    msg.movedNodeId,
+    msg.dropCenter,
+    {
+      measurer,
+      showEdgeLabels: msg.showEdgeLabels,
+      routingMode: msg.routingMode,
+    },
+  );
+  return {
+    requestId: msg.requestId,
+    solved,
+    routed: routeIfOrthogonal(solved, msg, measurer),
+  };
+}
+
+function handleOrthoRequest(
+  msg: LayoutWorkerOrthoRequest,
+  measurer: TextMeasurer,
+): LayoutWorkerResponse {
+  const routed = applyOrthogonalRouting(msg.baseResult, {
+    showEdgeLabels: msg.orthoShowEdgeLabels,
+    measureTextWidth: (text, fontSize) =>
+      measurer.measureWidth(text, fontSize, false),
+    labelFontSize: msg.orthoLabelFontSize,
+  });
+  return {
+    requestId: msg.requestId,
+    solved: msg.baseResult,
+    routed,
+  };
+}
+
 self.onmessage = (evt: MessageEvent<LayoutWorkerRequest>) => {
   const msg = evt.data;
   try {
     const measurer = createSerializedTextMeasurer(msg.textWidths);
-
+    let resp: LayoutWorkerResponse;
     if (msg.type === "solve") {
-      const solved = solveLayout(msg.input, {
-        measurer,
-        showEdgeLabels: msg.showEdgeLabels,
-        runLocalRerouteCheck: msg.runLocalRerouteCheck,
-        routingMode: msg.routingMode,
-      });
-      const routed =
-        msg.routingMode === "orthogonal"
-          ? applyOrthogonalRouting(solved, {
-              showEdgeLabels: msg.orthoShowEdgeLabels,
-              measureTextWidth: (text, fontSize) => measurer.measureWidth(text, fontSize, false),
-              labelFontSize: estimateOrthoLabelFont(
-                solved,
-                msg.viewportWidth,
-                msg.viewportHeight,
-                msg.orthoLabelFontSize,
-              ),
-            })
-          : null;
-      const resp: LayoutWorkerResponse = {
-        requestId: msg.requestId,
-        solved,
-        routed,
-      };
-      self.postMessage(resp);
-      return;
+      resp = handleSolveRequest(msg, measurer);
+    } else if (msg.type === "move") {
+      resp = handleMoveRequest(msg, measurer);
+    } else {
+      resp = handleOrthoRequest(msg, measurer);
     }
-
-    if (msg.type === "move") {
-      const solved = applyUserNodeMove(
-        msg.input,
-        msg.currentResult,
-        msg.movedNodeId,
-        msg.dropCenter,
-        {
-          measurer,
-          showEdgeLabels: msg.showEdgeLabels,
-          routingMode: msg.routingMode,
-        },
-      );
-      const routed =
-        msg.routingMode === "orthogonal"
-          ? applyOrthogonalRouting(solved, {
-              showEdgeLabels: msg.orthoShowEdgeLabels,
-              measureTextWidth: (text, fontSize) => measurer.measureWidth(text, fontSize, false),
-              labelFontSize: estimateOrthoLabelFont(
-                solved,
-                msg.viewportWidth,
-                msg.viewportHeight,
-                msg.orthoLabelFontSize,
-              ),
-            })
-          : null;
-      const resp: LayoutWorkerResponse = {
-        requestId: msg.requestId,
-        solved,
-        routed,
-      };
-      self.postMessage(resp);
-      return;
-    }
-
-    if (msg.type === "orthogonal") {
-      const routed = applyOrthogonalRouting(msg.baseResult, {
-        showEdgeLabels: msg.orthoShowEdgeLabels,
-        measureTextWidth: (text, fontSize) => measurer.measureWidth(text, fontSize, false),
-        labelFontSize: msg.orthoLabelFontSize,
-      });
-      const resp: LayoutWorkerResponse = {
-        requestId: msg.requestId,
-        solved: msg.baseResult,
-        routed,
-      };
-      self.postMessage(resp);
-    }
+    self.postMessage(resp);
   } catch (err) {
     const resp: LayoutWorkerResponse = {
       requestId: msg.requestId,

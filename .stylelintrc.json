@@ -1,0 +1,22 @@
+{
+  "rules": {
+    "at-rule-no-unknown": [
+      true,
+      {
+        "ignoreAtRules": [
+          "config",
+          "custom-variant",
+          "theme",
+          "utility",
+          "variant",
+          "source",
+          "plugin",
+          "reference",
+          "tailwind",
+          "apply",
+          "layer"
+        ]
+      }
+    ]
+  }
+}

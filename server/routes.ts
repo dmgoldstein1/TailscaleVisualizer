@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import { createServer, type Server } from "http";
 import { WebSocketServer, WebSocket } from "ws";
@@ -89,7 +90,7 @@ function escapePromLabel(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
 }
 
-export async function registerRoutes(app: Express): Promise<Server> {
+export function registerRoutes(app: Express): Server {
   const httpServer = createServer(app);
 
   // WebSocket server for real-time updates. Uses noServer mode with an
@@ -150,11 +151,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Broadcast updates to all connected clients
   function broadcastUpdate(update: DeviceUpdate) {
     const message = JSON.stringify(update);
-    clients.forEach((ws) => {
+    for (const ws of clients) {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(message);
       }
-    });
+    }
   }
 
   // API Routes
@@ -471,7 +472,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return;
       }
       const randomDevice =
-        devices[Math.floor(Math.random() * devices.length)];
+        devices[randomInt(0, devices.length)];
       if (!randomDevice) {
         res.status(404).json({ error: "No devices to simulate" });
         return;
@@ -481,7 +482,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const currentStatus = randomDevice.status;
       const alternatives = statuses.filter((s) => s !== currentStatus);
       const newStatus =
-        alternatives[Math.floor(Math.random() * alternatives.length)] ??
+        alternatives[randomInt(0, alternatives.length)] ??
         "connected";
 
       const updatedDevice = await storage.updateDevice(randomDevice.id, {
@@ -787,17 +788,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
 
         // Randomly change device status
-        if (Math.random() < 0.3) {
+        if (randomInt(0, 10) < 3) {
           // 30% chance
           const randomDevice =
-            devices[Math.floor(Math.random() * devices.length)];
+            devices[randomInt(0, devices.length)];
           if (!randomDevice) return;
 
           const statuses = ["connected", "disconnected", "unstable"];
           const currentStatus = randomDevice.status;
           const alternatives = statuses.filter((s) => s !== currentStatus);
           const newStatus =
-            alternatives[Math.floor(Math.random() * alternatives.length)] ??
+            alternatives[randomInt(0, alternatives.length)] ??
             "connected";
 
           const updatedDevice = await storage.updateDevice(randomDevice.id, {
@@ -891,8 +892,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
         error instanceof TailscaleApiError ? error.retryAfterMs : null;
       const delayMs = pollDelayAfterFailure(retryAfterMs);
       console.error(
-        `Periodic Tailscale refresh failed (retry in ${(delayMs / 1000).toFixed(1)}s):`,
-        error instanceof Error ? error.message : error,
+        "Periodic Tailscale refresh failed (retry in %ss): %s",
+        (delayMs / 1000).toFixed(1),
+        error instanceof Error ? error.message : String(error),
       );
       scheduleNextPoll(delayMs);
       return;
